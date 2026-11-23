@@ -1,14 +1,12 @@
 import * as Tooltip from '@radix-ui/react-tooltip';
 import { useEffect, useRef, useState, type ComponentType, type ReactElement, type SVGProps } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
 import { getAppMenuItems, getParentMenuItemBySection } from '../app/menuConfig';
+import { useAuth } from '../shared/api/auth';
 import { useProject } from '../app/ProjectContext';
 import type { AppMenuItem, SectionId } from '../shared/types/navigation';
-import { useAuth } from '../shared/api/auth';
 import { deleteProject, type Project } from '../shared/api/projects';
 import { useToast } from '../shared/ui';
 import { readSidebarLayout, writeSidebarLayout, SIDEBAR_LAYOUT_EVENT, type SidebarLayout } from '../shared/ui/sidebarLayout';
-import BlockCreateProjectDialog from './BlockCreateProjectDialog';
 
 interface SidebarProps {
   activeSection: SectionId;
@@ -16,7 +14,7 @@ interface SidebarProps {
   onSectionChange: (section: SectionId) => void;
 }
 
-const navigationIcons: Record<SectionId, ComponentType<SVGProps<SVGSVGElement>>> = {
+export const navigationIcons: Record<SectionId, ComponentType<SVGProps<SVGSVGElement>>> = {
   dashboard: DashboardIcon,
   'project-summary': DashboardIcon,
   'bid-generation': BidGenerationIcon,
@@ -91,17 +89,6 @@ function Sidebar({ activeSection, developerMode, onSectionChange }: SidebarProps
     <aside className={`sidebar ${collapsed ? 'is-collapsed' : ''}`}>
       <div className="sidebar-surface" />
 
-      {!collapsed && <ProjectSwitcher onSectionChange={onSectionChange} />}
-
-      <button
-        type="button"
-        className="collapse-button"
-        onClick={() => writeSidebarLayout(collapsed ? 'classic' : 'compact')}
-        aria-label={collapsed ? '展开菜单' : '收起菜单'}
-      >
-        <ChevronIcon className={collapsed ? 'rotate-180' : ''} />
-      </button>
-
       <nav className="sidebar-nav" aria-label="主菜单">
         {menuItems.map((item) => {
           const Icon = navigationIcons[item.id];
@@ -130,7 +117,20 @@ function Sidebar({ activeSection, developerMode, onSectionChange }: SidebarProps
       </nav>
 
       <div className="sidebar-footer">
-        {collapsed ? wrapTooltip('设置', renderSettingsButton(activeSection, onSectionChange)) : renderSettingsButton(activeSection, onSectionChange)}
+        <button
+          type="button"
+          className="collapse-button"
+          aria-expanded={!collapsed}
+          aria-label={collapsed ? '展开菜单' : '收起菜单'}
+          title={collapsed ? '展开菜单' : '收起菜单'}
+          onClick={() => writeSidebarLayout(collapsed ? 'classic' : 'compact')}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M4 5h16M4 12h7M4 19h16" />
+            <path d={collapsed ? 'm15 9 3 3-3 3' : 'm18 9-3 3 3 3'} />
+          </svg>
+        </button>
+        {collapsed ? wrapTooltip('系统管理', renderSettingsButton(activeSection, onSectionChange)) : renderSettingsButton(activeSection, onSectionChange)}
       </div>
     </aside>
   );
@@ -147,15 +147,11 @@ async function openExternalUrl(url: string) {
   window.open(url, '_blank', 'noopener,noreferrer');
 }
 
-function ProjectSwitcher({ onSectionChange }: { onSectionChange: (section: SectionId) => void }) {
-  const { projects, activeProject, activeProjectId, switchTo, createAndSwitch, resolved } = useProject();
-  const { user } = useAuth();
+export function ProjectSwitcher({ onSectionChange }: { onSectionChange: (section: SectionId) => void }) {
+  const { projects, activeProject, activeProjectId, switchTo, resolved } = useProject();
   const { showToast } = useToast();
-  const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [blockProject, setBlockProject] = useState<Project | null>(null);
-  const [blockBusy, setBlockBusy] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
 
   // 点击外部关闭下拉。
@@ -167,80 +163,6 @@ function ProjectSwitcher({ onSectionChange }: { onSectionChange: (section: Secti
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
   }, [open]);
-
-  const firstIncomplete = () => {
-    const sorted = [...projects]
-      .filter((p) => p.isComplete === false)
-      .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
-    return sorted[0] ?? null;
-  };
-
-  const performCreate = async () => {
-    const name = window.prompt('请输入项目名称');
-    if (!name || !name.trim()) return;
-    setBusy(true);
-    try {
-      await createAndSwitch(name.trim());
-      await qc.invalidateQueries({ queryKey: ['projects', 'stats'] });
-      showToast('项目已创建', 'success');
-      setOpen(false);
-      onSectionChange('technical-plan');
-    } catch (err) {
-      const ex = err as { response?: { status?: number; data?: { conflictingProjectCode?: string } } };
-      if (ex.response?.status === 409 && ex.response.data?.conflictingProjectCode) {
-        const conflicting = projects.find((p) => p.projectCode === ex.response!.data!.conflictingProjectCode);
-        if (conflicting) {
-          setOpen(false);
-          setBlockProject(conflicting);
-          return;
-        }
-      }
-      showToast(`创建失败：${err instanceof Error ? err.message : String(err)}`, 'error');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCreate = () => {
-    // 第5点：普通用户存在未完成项目时禁止新建，弹阻断框。
-    if (user?.role !== 'admin') {
-      const incomplete = firstIncomplete();
-      if (incomplete) {
-        setOpen(false);
-        setBlockProject(incomplete);
-        return;
-      }
-    }
-    void performCreate();
-  };
-
-  const handleBlockContinue = async () => {
-    if (!blockProject) return;
-    try {
-      await switchTo(blockProject.id);
-      setBlockProject(null);
-      onSectionChange('technical-plan');
-    } catch (err) {
-      showToast(`切换失败：${err instanceof Error ? err.message : String(err)}`, 'error');
-    }
-  };
-
-  const handleBlockDelete = async () => {
-    if (!blockProject) return;
-    setBlockBusy(true);
-    try {
-      await deleteProject(blockProject.id);
-      await qc.invalidateQueries({ queryKey: ['projects'] });
-      await qc.invalidateQueries({ queryKey: ['projects', 'stats'] });
-      setBlockProject(null);
-      showToast('已删除未完成项目，可继续新建', 'success');
-      void performCreate();
-    } catch (err) {
-      showToast(`删除失败：${err instanceof Error ? err.message : String(err)}`, 'error');
-    } finally {
-      setBlockBusy(false);
-    }
-  };
 
   const handleSwitch = async (id: number) => {
     if (id === activeProjectId) {
@@ -296,25 +218,8 @@ function ProjectSwitcher({ onSectionChange }: { onSectionChange: (section: Secti
               <span className="project-switcher-option-code">{p.projectCode}</span>
             </button>
           ))}
-          <button
-            type="button"
-            className="project-switcher-create"
-            onClick={() => void handleCreate()}
-            disabled={busy}
-          >
-            + 新建项目
-          </button>
         </div>
       )}
-
-      <BlockCreateProjectDialog
-        open={!!blockProject}
-        conflictingProject={blockProject}
-        busy={blockBusy}
-        onContinue={() => { void handleBlockContinue(); }}
-        onDelete={() => { void handleBlockDelete(); }}
-        onCancel={() => setBlockProject(null)}
-      />
     </div>
   );
 }
@@ -328,13 +233,13 @@ function renderSettingsButton(activeSection: SectionId, onSectionChange: (sectio
       className={`settings-trigger ${isActive ? 'is-active' : ''}`}
       onClick={() => onSectionChange('settings')}
       aria-current={isActive ? 'page' : undefined}
-      aria-label="设置"
+      aria-label="系统管理"
     >
       <span className="nav-icon" aria-hidden="true">
         <GearIcon />
       </span>
       <span className="settings-copy">
-        <strong>设置</strong>
+        <strong>系统管理</strong>
         <small>模型与解析配置</small>
       </span>
     </button>
