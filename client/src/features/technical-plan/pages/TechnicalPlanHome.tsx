@@ -8,6 +8,7 @@ import AgentQuestionDialog from '../components/AgentQuestionDialog';
 import WordPreviewDialog from '../components/WordPreviewDialog';
 import { TemplatePreview } from '../../export-format/pages/ExportFormatPage';
 import { useTechnicalPlanWorkflow } from '../hooks/useTechnicalPlanWorkflow';
+import { useTechnicalPlanProgressFallback } from '../hooks/useTechnicalPlanProgressFallback';
 import { useBidAnalysisCatalog } from '../hooks/useBidAnalysisCatalog';
 import { FloatingToolbar, ToolbarArrowLeftIcon, ToolbarArrowRightIcon, ToolbarDocumentIcon, ToolbarOutlineIcon, useToast } from '../../../shared/ui';
 import { useProject } from '../../../app/ProjectContext';
@@ -25,6 +26,7 @@ import type { ResponseDeviationAvailability } from '../../response-deviation/typ
 import { writeResponseDeviationIntent } from '../../response-deviation/utils/navigationIntent';
 import { applyResponseFormatRules, extractResponseFormatRules } from '../utils/responseFormatRules';
 import { collectContentGenerationLeaves } from '../utils/contentGenerationTargets';
+import { hasRunningTechnicalPlanTask, trimTaskLogs } from '../utils/progressFallback';
 
 interface TechnicalPlanHomeProps {
   workflowKind: TechnicalPlanWorkflowKind;
@@ -135,18 +137,8 @@ const initialExportProgress: ExportProgressState = {
   mermaidCount: 0,
 };
 
-const MAX_UI_TASK_LOGS = 80;
-
 function hasOwnField<T extends object>(value: T, field: PropertyKey) {
   return Object.prototype.hasOwnProperty.call(value, field);
-}
-
-function trimTaskLogs(task?: BackgroundTaskState): BackgroundTaskState | undefined {
-  if (!task?.logs || task.logs.length <= MAX_UI_TASK_LOGS) {
-    return task;
-  }
-
-  return { ...task, logs: task.logs.slice(-MAX_UI_TASK_LOGS) };
 }
 
 function areRequiredBidAnalysisTasksReady(tasks: BidAnalysisTasks, requiredIds: string[]) {
@@ -164,11 +156,6 @@ function workflowKindFromSection(section?: string): TechnicalPlanWorkflowKind | 
 
 function workflowLabel(kind: TechnicalPlanWorkflowKind) {
   return kind === 'existing-plan-expansion' ? '已有方案扩写' : '生成技术方案';
-}
-
-function hasRunningTechnicalPlanTask(state: TechnicalPlanState) {
-  return [state.bidSectionExtractionTask, state.bidAnalysisTask, state.outlineGenerationTask, state.globalFactsTask, state.contentGenerationTask]
-    .some((task) => task?.status === 'running' || task?.status === 'pausing');
 }
 
 function hasWorkflowSpecificProgress(state: TechnicalPlanState) {
@@ -267,6 +254,15 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
   const { showToast } = useToast();
   const { activeProject, refresh: refreshProject } = useProject();
   const projectId = activeProject?.id ?? null;
+  const lastTaskSseAtRef = useRef(0);
+  useTechnicalPlanProgressFallback({
+    projectId,
+    enabled: hydrated,
+    state,
+    setState,
+    lastSseAtRef: lastTaskSseAtRef,
+    onContentGenerationSuccess: () => { void refreshProject(); },
+  });
   const bidderName = activeProject?.bidderName ?? '';
   const handleBidderNameChange = useCallback((value: string) => {
     if (!projectId) return Promise.resolve();
@@ -652,6 +648,7 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
     }
 
     const unsubscribe = window.yibiao.tasks.onTaskEvent<typeof state>((event) => {
+      lastTaskSseAtRef.current = Date.now();
       const taskType = (event.task as { type?: string } | undefined)?.type;
       const latestTask = trimTaskLogs(event.task as BackgroundTaskState | undefined);
       const technicalPlan = event.technicalPlanPatch || event.technicalPlan;

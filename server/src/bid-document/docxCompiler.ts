@@ -1314,6 +1314,452 @@ export function parseOfficialIndexTableSources(text: string): FixedTableSource[]
   return sources;
 }
 
+/** Parse HTML and markdown/pipe tables from generated section content. */
+export function parseGeneratedTableSources(text: string, title = ''): FixedTableSource[] {
+  const sources: FixedTableSource[] = [];
+  const seen = new Set<string>();
+  const fallbackTitle = String(title || '').trim();
+  const push = (source: FixedTableSource) => {
+    if (!source.headers.length || !source.rows.length) return;
+    const key = `${normalizeTemplateTitle(source.title || '')}::${source.headers.map(normalizeTableLabel).join('|')}::${source.rows.length}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    sources.push(source);
+  };
+
+  for (const table of collectHtmlTables(String(text || ''))) {
+    const parsed = parseHtmlTableMarkup(table.html);
+    if (!parsed) continue;
+    push({
+      title: inferGeneratedTableTitle(String(text || ''), table.start, fallbackTitle),
+      headers: parsed.headers,
+      rows: parsed.rows,
+    });
+  }
+
+  const lines = String(text || '').split(/\r?\n/);
+  let index = 0;
+  while (index < lines.length) {
+    const pipe = readPipeTable(lines, index);
+    if (!pipe) {
+      index += 1;
+      continue;
+    }
+    // Skip pipe tables that sit inside an already-captured HTML block.
+    const already = sources.some((source) => source.headers.map(normalizeTableLabel).join('|') === pipe.source.headers.map(normalizeTableLabel).join('|')
+      && source.rows.length === pipe.source.rows.length);
+    if (!already) {
+      const titleLine = nearbyGeneratedTitle(lines, pipe.start, fallbackTitle);
+      push({ ...pipe.source, title: titleLine || fallbackTitle });
+    }
+    index = pipe.end;
+  }
+  return sources;
+}
+
+/** Remove HTML/markdown tables and leftover table tags from generated prose. */
+export function stripGeneratedTablesFromText(text: string): string {
+  let output = String(text || '');
+  const ranges = collectHtmlTables(output)
+    .map((table) => ({ start: table.start, end: table.end }))
+    .sort((a, b) => b.start - a.start);
+  for (const range of ranges) {
+    output = `${output.slice(0, range.start)}\n${output.slice(range.end)}`;
+  }
+  const lines = output.split(/\r?\n/);
+  const kept: string[] = [];
+  let index = 0;
+  while (index < lines.length) {
+    const pipe = readPipeTable(lines, index);
+    if (pipe) {
+      index = pipe.end;
+      continue;
+    }
+    kept.push(lines[index]);
+    index += 1;
+  }
+  return kept.join('\n')
+    .replace(/(?:<|&lt;)\/?(?:table|thead|tbody|tfoot|tr|th|td)\b[^>]*(?:>|&gt;)/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function decodeHtmlEntities(value: string): string {
+  return String(value || '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_match, code) => String.fromCharCode(Number(code)))
+    .replace(/&#x([0-9a-f]+);/gi, (_match, code) => String.fromCharCode(parseInt(code, 16)))
+    .replace(/&amp;/gi, '&');
+}
+
+function htmlCellText(fragment: string): string {
+  return decodeHtmlEntities(String(fragment || '')
+    .replace(/<\s*br\s*\/?\s*>/gi, '\n')
+    .replace(/<[^>]+>/g, ' '))
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+function collectHtmlTables(text: string): Array<{ start: number; end: number; html: string }> {
+  const tables: Array<{ start: number; end: number; html: string }> = [];
+  const pattern = /(?:<|&lt;)table\b[^>]*(?:>|&gt;)([\s\S]*?)(?:<|&lt;)\/table\s*(?:>|&gt;)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(String(text || '')))) {
+    tables.push({
+      start: match.index,
+      end: match.index + match[0].length,
+      html: decodeHtmlEntities(match[0]),
+    });
+  }
+  return tables;
+}
+
+function parseHtmlTableMarkup(html: string): { headers: string[]; rows: string[][] } | undefined {
+  const rows: string[][] = [];
+  const rowPattern = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  let rowMatch: RegExpExecArray | null;
+  while ((rowMatch = rowPattern.exec(html))) {
+    const cells: string[] = [];
+    const cellPattern = /<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi;
+    let cellMatch: RegExpExecArray | null;
+    while ((cellMatch = cellPattern.exec(rowMatch[1]))) {
+      cells.push(htmlCellText(cellMatch[1]));
+    }
+    if (cells.length) rows.push(cells);
+  }
+  if (rows.length < 2) return undefined;
+  const headers = rows[0].map((cell) => cell.trim());
+  const data = rows.slice(1).filter((row) => !isMarkdownSeparatorRow(row) && row.some((cell) => String(cell || '').trim()));
+  if (!headers.filter(Boolean).length || !data.length) return undefined;
+  return { headers, rows: data };
+}
+
+function isPipeTableLine(line: string): boolean {
+  const text = String(line || '').trim();
+  if (!text) return false;
+  if (/^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/u.test(text)) return true;
+  return text.includes('|') && splitIndexRow(text).length >= 2;
+}
+
+function cellsLookLikePipeFragments(cells: string[]): boolean {
+  return cells.some((cell) => /\|/.test(String(cell || '')));
+}
+
+function isConsistentPipeTable(headers: string[], rows: string[][], hasSeparator: boolean): boolean {
+  if (headers.length < 2 || !rows.length || cellsLookLikePipeFragments(headers)) return false;
+  if (rows.some((row) => cellsLookLikePipeFragments(row))) return false;
+  const consistent = rows.every((row) => row.length === headers.length);
+  if (consistent) return true;
+  // Allow a markdown separator plus rows that only differ by a trailing empty cell.
+  if (!hasSeparator) return false;
+  return rows.every((row) => Math.abs(row.length - headers.length) <= 1 && row.length >= 2);
+}
+
+function readPipeTable(lines: string[], start: number): { start: number; end: number; source: FixedTableSource } | undefined {
+  if (!isPipeTableLine(lines[start])) return undefined;
+  const header = splitIndexRow(lines[start]);
+  if (header.length < 2 || isMarkdownSeparatorRow(header) || cellsLookLikePipeFragments(header)) return undefined;
+  let cursor = start + 1;
+  let hasSeparator = false;
+  if (cursor < lines.length && isMarkdownSeparatorRow(splitIndexRow(lines[cursor]))) {
+    hasSeparator = true;
+    cursor += 1;
+  }
+  const rows: string[][] = [];
+  while (cursor < lines.length && isPipeTableLine(lines[cursor])) {
+    const row = splitIndexRow(lines[cursor]);
+    if (isMarkdownSeparatorRow(row)) {
+      hasSeparator = true;
+      cursor += 1;
+      continue;
+    }
+    if (row.length < 2 || cellsLookLikePipeFragments(row)) break;
+    rows.push(row);
+    cursor += 1;
+  }
+  if (!isConsistentPipeTable(header, rows, hasSeparator)) return undefined;
+  return { start, end: cursor, source: { title: '', headers: header, rows } };
+}
+
+function nearbyGeneratedTitle(lines: string[], tableStart: number, fallback: string): string {
+  for (let index = tableStart - 1; index >= Math.max(0, tableStart - 6); index -= 1) {
+    const text = String(lines[index] || '').replace(/^[#*\s]+/, '').trim();
+    if (!text) continue;
+    if (text.length <= 80 && /(?:表|一览表|清单|索引表)$/u.test(text.replace(/\s+/g, ''))) return text;
+    break;
+  }
+  return fallback;
+}
+
+function inferGeneratedTableTitle(text: string, tableStart: number, fallback: string): string {
+  const prefix = text.slice(0, tableStart);
+  const lines = prefix.split(/\r?\n/);
+  return nearbyGeneratedTitle(lines, lines.length, fallback);
+}
+
+function stripIndexTableDumpLines(text: string): string {
+  return String(text || '').split(/\r?\n/).filter((line) => {
+    const value = line.trim();
+    if (!value) return true;
+    if (isIndexHeaderLine(value) || isIndexDataLine(value)) return false;
+    if (/索引表|资格性和符合性审查|商务评分标准|技术评分标准/.test(value) && value.length <= 80 && !/[。；;]/.test(value)) return false;
+    return true;
+  }).join('\n');
+}
+
+function headersLooselyEqual(official: string, source: string): boolean {
+  if (!official || !source) return false;
+  if (official === source) return true;
+  // Require a substantial token before allowing containment, so short labels
+  // such as "项目" do not match an unrelated "项目名称" column.
+  return official.length >= 4 && source.length >= 4 && (official.includes(source) || source.includes(official));
+}
+
+function formatHeaderScore(officialHeaders: string[], sourceHeaders: string[]): number {
+  const official = officialHeaders.map(normalizeTableLabel).filter(Boolean);
+  const source = sourceHeaders.map(normalizeTableLabel).filter(Boolean);
+  if (!official.length || !source.length) return 0;
+  return official.filter((header) => source.some((item) => headersLooselyEqual(header, item))).length;
+}
+
+function formatTitleHit(title: string | undefined, nearbyTitles: string[]): boolean {
+  const wanted = normalizeTemplateTitle(title || '');
+  if (!wanted) return false;
+  return nearbyTitles.some((item) => {
+    const nearby = normalizeTemplateTitle(item);
+    return nearby === wanted || nearby.includes(wanted) || wanted.includes(nearby) || titlesEquivalent(item, title || '');
+  });
+}
+
+function tableSourceKey(source: FixedTableSource): string {
+  return `${normalizeTemplateTitle(source.title || '')}::${source.headers.map(normalizeTableLabel).join('|')}`;
+}
+
+function markEquivalentTableSourcesUsed(usedSources: Set<FixedTableSource>, sources: FixedTableSource[], matched: FixedTableSource): void {
+  const key = tableSourceKey(matched);
+  usedSources.add(matched);
+  for (const source of sources) {
+    if (tableSourceKey(source) === key) usedSources.add(source);
+  }
+}
+
+function sourceAlreadyUsed(usedSources: Set<FixedTableSource> | undefined, source: FixedTableSource): boolean {
+  if (!usedSources) return false;
+  if (usedSources.has(source)) return true;
+  const key = tableSourceKey(source);
+  for (const item of usedSources) {
+    if (tableSourceKey(item) === key) return true;
+  }
+  return false;
+}
+
+function matchFormatTableSource(
+  sources: FixedTableSource[],
+  nearbyTitles: string[],
+  headerCells: string[],
+  usedSources?: Set<FixedTableSource>,
+): FixedTableSource | undefined {
+  let best: { source: FixedTableSource; score: number } | undefined;
+  for (const source of sources) {
+    if (sourceAlreadyUsed(usedSources, source) || isIndexTableSource(source)) continue;
+    const columnScore = formatHeaderScore(headerCells, source.headers);
+    const titleHit = formatTitleHit(source.title, nearbyTitles);
+    if (columnScore < 2 && !(columnScore >= 1 && titleHit)) continue;
+    const score = (titleHit ? 20 : 0) + columnScore * 3 + source.rows.length;
+    if (!best || score > best.score) best = { source, score };
+  }
+  return best?.source;
+}
+
+function sourceCellForFormatHeader(header: string, source: FixedTableSource, row: string[]): string {
+  const wanted = normalizeTableLabel(header);
+  if (!wanted) return '';
+  const sourceHeaders = source.headers.map(normalizeTableLabel);
+  let column = sourceHeaders.findIndex((item) => headersLooselyEqual(item, wanted));
+  const value = column >= 0 ? String(row[column] || '').trim() : '';
+  if (!value || isEllipsisCell(value)) return '【待补充】';
+  return value;
+}
+
+function findFormatHeaderRowIndex(cellTexts: string[][], sources: FixedTableSource[], nearbyTitles: string[]): number {
+  let bestIndex = -1;
+  let bestScore = 0;
+  for (let index = 0; index < cellTexts.length; index += 1) {
+    const labels = cellTexts[index];
+    if (isOfficialIndexHeader(labels)) continue;
+    if (labels.filter((cell) => normalizeTableLabel(cell)).length < 2) continue;
+    for (const source of sources) {
+      if (isIndexTableSource(source)) continue;
+      const columnScore = formatHeaderScore(labels, source.headers);
+      const titleHit = formatTitleHit(source.title, nearbyTitles);
+      const score = (titleHit ? 20 : 0) + columnScore * 3;
+      if (columnScore < 2 && !(columnScore >= 1 && titleHit)) continue;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIndex = index;
+      }
+    }
+  }
+  return bestIndex;
+}
+
+function rewriteOfficialFormatTable(xml: string, table: XmlElement, sources: FixedTableSource[], nearbyTitles: string[], usedSources?: Set<FixedTableSource>): { xml: string; filledRowCount: number } | undefined {
+  const rows = table.children.filter((child) => child.name === 'w:tr');
+  if (rows.length < 2) return undefined;
+  const cellTexts = rows.map((row) => row.children.filter((child) => child.name === 'w:tc').map((cell) => textOf(xml, cell).trim()));
+  const headerRowIndex = findFormatHeaderRowIndex(cellTexts, sources, nearbyTitles);
+  if (headerRowIndex < 0) return undefined;
+  const headerCells = cellTexts[headerRowIndex];
+  const matchedSource = matchFormatTableSource(sources, nearbyTitles, headerCells, usedSources);
+  if (!matchedSource || !matchedSource.rows.length) return undefined;
+  const firstDataIndex = headerRowIndex + 1;
+  if (firstDataIndex >= rows.length) return undefined;
+  let ellipsisIndex = -1;
+  for (let index = firstDataIndex; index < rows.length; index += 1) {
+    if (cellTexts[index].some(isEllipsisCell) || isEllipsisCell(cellTexts[index][0] || '')) {
+      ellipsisIndex = index;
+      break;
+    }
+  }
+  const lastExclusive = ellipsisIndex >= firstDataIndex ? ellipsisIndex : rows.length;
+  const source = {
+    ...matchedSource,
+    headers: matchedSource.headers.map((cell) => String(cell || '').trim()),
+    rows: matchedSource.rows
+      .map((row) => row.map((cell) => String(cell || '').trim()))
+      .filter((row) => row.some((cell) => cell) && !isMarkdownSeparatorRow(row)),
+  };
+  if (!source.rows.length) return undefined;
+  const templateRow = rows[Math.min(firstDataIndex, rows.length - 1)];
+  const typographyRow = templateRow || rows[headerRowIndex];
+  const dataRowXml = source.rows.map((sourceRow) => {
+    const values = headerCells.map((header) => sourceCellForFormatHeader(header, source, sourceRow));
+    return rewriteRowCells(xml, templateRow, values, typographyRow);
+  });
+  const prefix = xml.slice(table.start, rows[firstDataIndex].start);
+  const suffixStart = lastExclusive < rows.length ? rows[lastExclusive].start : rows[rows.length - 1].end;
+  const suffix = xml.slice(suffixStart, table.end);
+  if (usedSources) markEquivalentTableSourcesUsed(usedSources, sources, matchedSource);
+  return { xml: prefix + dataRowXml.join('') + suffix, filledRowCount: source.rows.length };
+}
+
+function fallbackTableTypography(palette: OfficialTypographyPalette): { header: OfficialRunTypography; data: OfficialRunTypography } {
+  const body = palette.body;
+  const bodyFont = body.eastAsia && !isWesternDefaultFont(body.eastAsia) ? body.eastAsia : '宋体';
+  const bodySize = body.size || 24;
+  const header = palette.tableHeader?.eastAsia && !isWesternDefaultFont(palette.tableHeader.eastAsia)
+    ? palette.tableHeader
+    : { ascii: '黑体', eastAsia: '黑体', hAnsi: '黑体', size: bodySize };
+  const data = palette.tableData?.eastAsia && !isWesternDefaultFont(palette.tableData.eastAsia)
+    ? palette.tableData
+    : { ascii: bodyFont, eastAsia: bodyFont, hAnsi: bodyFont, size: bodySize };
+  return { header, data };
+}
+
+function buildGeneratedTableXml(source: FixedTableSource, palette: OfficialTypographyPalette): string {
+  const typography = fallbackTableTypography(palette);
+  const columnCount = Math.max(source.headers.length, ...source.rows.map((row) => row.length), 1);
+  const totalWidth = 9000;
+  const colWidth = Math.max(600, Math.floor(totalWidth / columnCount));
+  const grid = Array.from({ length: columnCount }, () => `<w:gridCol w:w="${colWidth}"/>`).join('');
+  const renderRow = (cells: string[], header: boolean) => {
+    const typo = header ? typography.header : typography.data;
+    const tcs = Array.from({ length: columnCount }, (_unused, index) => {
+      const text = String(cells[index] ?? '').trim();
+      const value = text || (header ? '' : '【待补充】');
+      return `<w:tc><w:tcPr><w:tcW w:w="${colWidth}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r>${officialRunPropertiesXml(typo)}<w:t xml:space="preserve">${encodeXml(value)}</w:t></w:r></w:p></w:tc>`;
+    }).join('');
+    return `<w:tr>${tcs}</w:tr>`;
+  };
+  const body = [renderRow(source.headers, true), ...source.rows.map((row) => renderRow(row, false))].join('');
+  return `<w:tbl><w:tblPr><w:tblW w:w="5000" w:type="pct"/><w:tblBorders><w:top w:val="single" w:color="000000" w:sz="4" w:space="0"/><w:left w:val="single" w:color="000000" w:sz="4" w:space="0"/><w:bottom w:val="single" w:color="000000" w:sz="4" w:space="0"/><w:right w:val="single" w:color="000000" w:sz="4" w:space="0"/><w:insideH w:val="single" w:color="000000" w:sz="4" w:space="0"/><w:insideV w:val="single" w:color="000000" w:sz="4" w:space="0"/></w:tblBorders><w:tblLook w:val="04A0" w:firstRow="1" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" w:noHBand="0" w:noVBand="0"/></w:tblPr><w:tblGrid>${grid}</w:tblGrid>${body}</w:tbl>`;
+}
+
+function looksLikeNextSectionHeading(text: string, currentTitle: string): boolean {
+  const value = String(text || '').trim();
+  if (!value || value.length > 80) return false;
+  if (titlesEquivalent(value, currentTitle) || normalizeTemplateTitle(value) === normalizeTemplateTitle(currentTitle)) return false;
+  if (/。/.test(value)) return false;
+  return /(?:部分格式|技术方案|投标函|承诺|说明|目录|附件|格式|方案)$/u.test(value.replace(/\s+/g, ''))
+    || (/^第?[一二三四五六七八九十0-9]+[、.．]/u.test(value) && value.length <= 40);
+}
+
+function findGeneratedTableInsertOffset(xml: string, blocks: XmlElement[], source: FixedTableSource): number | undefined {
+  const title = normalizeTemplateTitle(source.title || '');
+  if (!title) return undefined;
+  let headingIndex = -1;
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index];
+    if (block.name !== 'w:p') continue;
+    const text = textOf(xml, block).trim();
+    if (!text) continue;
+    if (normalizeTemplateTitle(text) === title || titlesEquivalent(text, source.title || '')) {
+      headingIndex = index;
+      break;
+    }
+  }
+  if (headingIndex < 0) return undefined;
+  let lastEnd = blocks[headingIndex].end;
+  for (let index = headingIndex + 1; index < blocks.length; index += 1) {
+    const block = blocks[index];
+    if (block.name === 'w:tbl') {
+      const rows = block.children.filter((child) => child.name === 'w:tr');
+      const headerCells = rows[0] ? rows[0].children.filter((child) => child.name === 'w:tc').map((cell) => textOf(xml, cell).trim()) : [];
+      const altHeader = rows[1] ? rows[1].children.filter((child) => child.name === 'w:tc').map((cell) => textOf(xml, cell).trim()) : [];
+      if (formatHeaderScore(headerCells, source.headers) >= 2 || formatHeaderScore(altHeader, source.headers) >= 2) {
+        return undefined;
+      }
+      return lastEnd;
+    }
+    if (block.name !== 'w:p') return lastEnd;
+    const text = textOf(xml, block).trim();
+    if (!text) {
+      lastEnd = block.end;
+      continue;
+    }
+    if (normalizeTemplateTitle(text) === title || titlesEquivalent(text, source.title || '')) {
+      lastEnd = block.end;
+      continue;
+    }
+    if (looksLikeNextSectionHeading(text, source.title || '')) return lastEnd;
+    lastEnd = block.end;
+  }
+  return lastEnd;
+}
+
+function insertUnmatchedGeneratedTables(buffer: Buffer, sources: FixedTableSource[], usedSources: Set<FixedTableSource>, typography: OfficialTypographyPalette): { buffer: Buffer; insertedCount: number } {
+  const pending = sources.filter((source) => !sourceAlreadyUsed(usedSources, source) && source.headers.length && source.rows.length);
+  if (!pending.length) return { buffer, insertedCount: 0 };
+  const zip = new AdmZip(buffer);
+  let xml = documentXml(zip);
+  const { blocks } = bodyBlocks(xml);
+  const edits: TextEdit[] = [];
+  let insertedCount = 0;
+  for (const source of pending) {
+    const offset = findGeneratedTableInsertOffset(xml, blocks, source);
+    if (offset == null) continue;
+    edits.push({ start: offset, end: offset, value: buildGeneratedTableXml(source, typography) });
+    usedSources.add(source);
+    insertedCount += 1;
+  }
+  if (!edits.length) return { buffer, insertedCount: 0 };
+  edits.sort((a, b) => b.start - a.start || b.end - a.end);
+  let previousStart = Number.POSITIVE_INFINITY;
+  for (const edit of edits) {
+    if (edit.end > previousStart) continue;
+    xml = xml.slice(0, edit.start) + edit.value + xml.slice(edit.end);
+    previousStart = edit.start;
+  }
+  zip.updateFile('word/document.xml', Buffer.from(xml, 'utf8'));
+  return { buffer: zip.toBuffer(), insertedCount };
+}
+
 function nearbyParagraphTitles(xml: string, blocks: XmlElement[], tableIndex: number): string[] {
   const titles: string[] = [];
   for (let index = tableIndex - 1; index >= 0 && titles.length < 8; index -= 1) {
@@ -1564,28 +2010,34 @@ function rewriteOfficialIndexTable(xml: string, table: XmlElement, sources: Fixe
   return { xml: prefix + dataRowXml.join('') + suffix, filledRowCount: source.rows.length };
 }
 
-function fillOfficialIndexTables(buffer: Buffer, sources: FixedTableSource[]): { buffer: Buffer; filledRowCount: number } {
+function fillOfficialIndexTables(buffer: Buffer, sources: FixedTableSource[]): { buffer: Buffer; filledRowCount: number; usedSources: Set<FixedTableSource> } {
+  const usedSources = new Set<FixedTableSource>();
   const tableSources = sources.map(sanitizeIndexTableSource).filter((source) => source.rows.length);
-  if (!tableSources.length) return { buffer, filledRowCount: 0 };
+  if (!tableSources.length) return { buffer, filledRowCount: 0, usedSources };
   const zip = new AdmZip(buffer);
   let xml = documentXml(zip);
   const { blocks } = bodyBlocks(xml);
   const edits: TextEdit[] = [];
   let filledRowCount = 0;
-  const usedSources = new Set<FixedTableSource>();
   for (let index = 0; index < blocks.length; index += 1) {
     const block = blocks[index];
     if (block.name !== 'w:tbl') continue;
-    const rewritten = rewriteOfficialIndexTable(xml, block, tableSources, nearbyParagraphTitles(xml, blocks, index), usedSources);
-    if (!rewritten) continue;
-    edits.push({ start: block.start, end: block.end, value: rewritten.xml });
-    filledRowCount += rewritten.filledRowCount;
+    const nearby = nearbyParagraphTitles(xml, blocks, index);
+    const rewrittenIndex = rewriteOfficialIndexTable(xml, block, tableSources, nearby, usedSources);
+    if (rewrittenIndex) {
+      edits.push({ start: block.start, end: block.end, value: rewrittenIndex.xml });
+      filledRowCount += rewrittenIndex.filledRowCount;
+      continue;
+    }
+    const rewrittenFormat = rewriteOfficialFormatTable(xml, block, tableSources, nearby, usedSources);
+    if (!rewrittenFormat) continue;
+    edits.push({ start: block.start, end: block.end, value: rewrittenFormat.xml });
   }
-  if (!edits.length) return { buffer, filledRowCount: 0 };
+  if (!edits.length) return { buffer, filledRowCount, usedSources };
   edits.sort((a, b) => b.start - a.start);
   for (const edit of edits) xml = xml.slice(0, edit.start) + edit.value + xml.slice(edit.end);
   zip.updateFile('word/document.xml', Buffer.from(xml, 'utf8'));
-  return { buffer: zip.toBuffer(), filledRowCount };
+  return { buffer: zip.toBuffer(), filledRowCount, usedSources };
 }
 
 export function applyOfficialSlotPatches(buffer: Buffer, options: { fixedFieldValues?: FixedFieldValueMap; indexTableSources?: FixedTableSource[]; typography?: OfficialTypographyPalette } = {}): { buffer: Buffer; patchedInlineCount: number; filledIndexRowCount: number } {
@@ -1603,7 +2055,8 @@ export function applyOfficialSlotPatches(buffer: Buffer, options: { fixedFieldVa
     ? compileAnchoredDocx(buffer, fills, undefined, { allowReplaceNonBlank: true, typography })
     : buffer;
   const tables = fillOfficialIndexTables(withInline, options.indexTableSources || []);
-  const zip = new AdmZip(tables.buffer);
+  const inserted = insertUnmatchedGeneratedTables(tables.buffer, options.indexTableSources || [], tables.usedSources, typography);
+  const zip = new AdmZip(inserted.buffer);
   let xml = documentXml(zip);
   const painted = bodyBlocks(xml);
   xml = applyOfficialTypographyToXml(xml, painted.blocks, 0, painted.blocks.length - 1, typography);
@@ -1877,7 +2330,9 @@ function sanitizeBrokenOfficialDateText(value: string): string {
 }
 
 function normalizeGeneratedText(value: string): string {
-  const lines = String(value || '').replace(/\r\n?/g, '\n').split('\n');
+  const prepared = String(value || '').replace(/\r\n?/g, '\n');
+  const stripped = stripGeneratedTablesFromText(prepared);
+  const lines = stripped.split('\n');
   const cleaned: string[] = [];
   for (const raw of lines) {
     let line = raw
@@ -2046,6 +2501,10 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
   const unmatchedTitles: string[] = [];
   const items: Array<{ title: string; content: string }> = [];
   flattenAutoOutline(outline, items);
+  const generatedTableSources: FixedTableSource[] = [];
+  for (const item of items) {
+    generatedTableSources.push(...parseGeneratedTableSources(item.content, item.title));
+  }
 
   const markUsed = (...anchors: Array<{ id: string } | undefined>) => {
     for (const anchor of anchors) if (anchor) usedAnchors.add(anchor.id);
@@ -2072,6 +2531,10 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
       const text = textOf(templateXml, block).trim();
       if (!text) continue;
       if (text.length <= 80 && /^(?:投标人务必|（|说明|注[:：]|适用于|备注[:：]?)/u.test(text)) {
+        skipped += 1;
+        continue;
+      }
+      if (text.length <= 80 && (titlesEquivalent(text, heading.text) || normalizeTemplateTitle(text) === normalizeTemplateTitle(heading.text))) {
         skipped += 1;
         continue;
       }
@@ -2118,12 +2581,35 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
       }
       continue;
     }
-    if (headingFollowedByTable(heading) || looksLikeIndexTableContent(item.content)) {
-      // Official index/review tables are filled as tables later. Do not dump
-      // semicolon or markdown rows as loose paragraphs, even if the official
-      // table is not immediately after this heading.
-      markUsed(heading);
-      unmatchedTitles.push(item.title);
+    const itemTables = generatedTableSources.filter((source) => (
+      normalizeTemplateTitle(source.title || '') === wanted
+      || titlesEquivalent(source.title || '', item.title)
+    ));
+    const indexLike = looksLikeIndexTableContent(item.content);
+    const stripped = stripGeneratedTablesFromText(item.content);
+    const proseSource = indexLike ? stripIndexTableDumpLines(stripped) : stripped;
+    const prose = normalizeGeneratedText(proseSource);
+
+    if (headingFollowedByTable(heading) || indexLike || itemTables.length) {
+      // Official format/index tables are filled as real tables later. Keep
+      // surrounding prose, but never dump HTML/markdown/semicolon table rows
+      // as loose paragraphs.
+      if (prose) {
+        const blank = insertableParagraphs.find(anchor => !usedAnchors.has(anchor.id)
+          && anchor.bodyBlockIndex === heading.bodyBlockIndex + 1
+          && !String(anchor.text || '').trim());
+        if (blank) {
+          markUsed(heading, blank);
+          fills.push({ anchor: blank, value: prose });
+        } else if (heading.canInsertAfter && !usedAnchors.has(heading.id)) {
+          markUsed(heading);
+          fills.push({ anchor: { ...heading, mode: 'after' as const }, value: prose });
+        } else {
+          markUsed(heading);
+        }
+      } else {
+        markUsed(heading);
+      }
       continue;
     }
 
@@ -2136,12 +2622,12 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
       && !String(anchor.text || '').trim());
     if (blank) {
       markUsed(heading, blank);
-      fills.push({ anchor: blank, value: normalizeGeneratedText(item.content) });
+      fills.push({ anchor: blank, value: prose || normalizeGeneratedText(item.content) });
       continue;
     }
     if (heading.canInsertAfter && !usedAnchors.has(heading.id)) {
       markUsed(heading);
-      fills.push({ anchor: { ...heading, mode: 'after' as const }, value: normalizeGeneratedText(item.content) });
+      fills.push({ anchor: { ...heading, mode: 'after' as const }, value: prose || normalizeGeneratedText(item.content) });
       continue;
     }
     unmatchedTitles.push(item.title);
@@ -2170,6 +2656,7 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
       indexTableSources: [
         ...(options.indexTableSources || []),
         ...(options.fixedTableSources || []),
+        ...generatedTableSources,
       ],
     });
     buffer = patched.buffer;
