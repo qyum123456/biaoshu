@@ -3,24 +3,12 @@ import test from 'node:test';
 import {
   canSubmitInitialPasswordChange,
   classifyInitialPasswordChangeFailure,
-  getInitialPasswordRuleState,
-  getInitialPasswordRuleStatusText,
   isActiveInitialPasswordChangeSession,
   isAuthenticatedResponse,
   isPasswordChangeRequiredResponse,
   preventInitialPasswordDialogDismiss,
   shouldResetInitialPasswordDialogState,
 } from './initialPasswordRules';
-
-test('前端密码规则与服务端四类规则一致', () => {
-  assert.deepEqual(getInitialPasswordRuleState('Strong-Pass1!'), {
-    minLength: true,
-    uppercase: true,
-    lowercase: true,
-    number: true,
-    special: true,
-  });
-});
 
 test('只接受完整的强制改密响应', () => {
   assert.equal(isPasswordChangeRequiredResponse({
@@ -79,9 +67,10 @@ test('仅当前且未过期的受限会话可以完成改密', () => {
   assert.equal(isActiveInitialPasswordChangeSession(session, session, 1_000), false);
 });
 
-test('只有全部规则通过且两次密码一致时允许提交', () => {
+test('新密码非空且两次一致时允许提交', () => {
   assert.equal(canSubmitInitialPasswordChange('Strong-Pass1!', 'Strong-Pass1!'), true);
-  assert.equal(canSubmitInitialPasswordChange('weak-password', 'weak-password'), false);
+  assert.equal(canSubmitInitialPasswordChange('abc', 'abc'), true);
+  assert.equal(canSubmitInitialPasswordChange('', ''), false);
   assert.equal(canSubmitInitialPasswordChange('Strong-Pass1!', 'Strong-Pass2!'), false);
 });
 
@@ -95,11 +84,6 @@ test('关闭或切换强制改密会话时必须清理敏感状态', () => {
   assert.equal(shouldResetInitialPasswordDialogState(false, 1_000, 1_000), true);
   assert.equal(shouldResetInitialPasswordDialogState(true, 1_000, 2_000), true);
   assert.equal(shouldResetInitialPasswordDialogState(true, 1_000, 1_000), false);
-});
-
-test('密码规则状态提供明确的可访问公告文本', () => {
-  assert.equal(getInitialPasswordRuleStatusText(true), '已满足');
-  assert.equal(getInitialPasswordRuleStatusText(false), '未满足');
 });
 
 test('终止型改密失败返回登录页并保留服务端消息', () => {

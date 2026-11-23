@@ -1,11 +1,3 @@
-export interface InitialPasswordRuleState {
-  minLength: boolean;
-  uppercase: boolean;
-  lowercase: boolean;
-  number: boolean;
-  special: boolean;
-}
-
 export interface PasswordChangeRequiredResponse {
   password_change_required: true;
   password_change_token: string;
@@ -33,19 +25,8 @@ export interface InitialPasswordChangeFailure {
   message: string;
 }
 
-export function getInitialPasswordRuleState(password: string): InitialPasswordRuleState {
-  return {
-    minLength: password.length >= 12,
-    uppercase: /[A-Z]/.test(password),
-    lowercase: /[a-z]/.test(password),
-    number: /[0-9]/.test(password),
-    special: /[^A-Za-z0-9]/.test(password),
-  };
-}
-
 export function canSubmitInitialPasswordChange(password: string, confirmation: string): boolean {
-  const state = getInitialPasswordRuleState(password);
-  return Object.values(state).every(Boolean) && password === confirmation;
+  return password.length > 0 && password === confirmation;
 }
 
 export function preventInitialPasswordDialogDismiss(event: { preventDefault(): void }): void {
@@ -58,10 +39,6 @@ export function shouldResetInitialPasswordDialogState(
   expiresAt: number | null,
 ): boolean {
   return !open || previousExpiresAt !== expiresAt;
-}
-
-export function getInitialPasswordRuleStatusText(satisfied: boolean): '已满足' | '未满足' {
-  return satisfied ? '已满足' : '未满足';
 }
 
 export function classifyInitialPasswordChangeFailure(

@@ -80,7 +80,7 @@ test('默认管理员登录只返回改密令牌', async (t) => {
   assert.equal('token' in response.json(), false);
 });
 
-test('弱密码和确认不一致均不能完成初始改密', async (t) => {
+test('空密码和确认不一致均不能完成初始改密', async (t) => {
   const user = await makeUser();
   const { app } = await buildApp(user);
   t.after(() => app.close());
@@ -89,7 +89,7 @@ test('弱密码和确认不一致均不能完成初始改密', async (t) => {
     method: 'POST',
     url: '/api/change-initial-password',
     headers: { authorization: `Bearer ${restrictedToken}` },
-    payload: { newPassword: 'weak-password', confirmPassword: 'weak-password' },
+    payload: { newPassword: '', confirmPassword: '' },
   });
   assert.equal(response.statusCode, 400);
   const mismatch = await app.inject({
@@ -157,7 +157,7 @@ test('普通用户登录行为保持不变', async (t) => {
   assert.equal(response.json().user.username, user.username);
 });
 
-test('强密码修改成功并直接返回正式令牌且不能重放', async (t) => {
+test('简单密码修改成功并直接返回正式令牌且不能重放', async (t) => {
   const user = await makeUser();
   const { app, readUser } = await buildApp(user);
   t.after(() => app.close());
@@ -166,14 +166,14 @@ test('强密码修改成功并直接返回正式令牌且不能重放', async (t
     method: 'POST',
     url: '/api/change-initial-password',
     headers: { authorization: `Bearer ${restrictedToken}` },
-    payload: { newPassword: 'Strong-Pass1!', confirmPassword: 'Strong-Pass1!' },
+    payload: { newPassword: 'abc', confirmPassword: 'abc' },
   });
   assert.equal(response.statusCode, 200);
   assert.equal(typeof response.json().token, 'string');
   assert.equal(response.json().user.username, 'admin');
   const updated = readUser();
   assert.equal(updated.mustChangePassword, false);
-  assert.equal(await bcrypt.compare('Strong-Pass1!', updated.password), true);
+  assert.equal(await bcrypt.compare('abc', updated.password), true);
   const replay = await app.inject({
     method: 'POST',
     url: '/api/change-initial-password',

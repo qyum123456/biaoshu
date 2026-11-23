@@ -3,8 +3,6 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } f
 import {
   canSubmitInitialPasswordChange,
   classifyInitialPasswordChangeFailure,
-  getInitialPasswordRuleState,
-  getInitialPasswordRuleStatusText,
   preventInitialPasswordDialogDismiss,
   shouldResetInitialPasswordDialogState,
 } from '../shared/auth/initialPasswordRules';
@@ -16,14 +14,6 @@ interface InitialPasswordChangeDialogProps {
   onExpired(): void;
   onTerminalError(message: string): void;
 }
-
-const RULE_LABELS = [
-  ['minLength', '至少 12 位'],
-  ['uppercase', '包含大写字母'],
-  ['lowercase', '包含小写字母'],
-  ['number', '包含数字'],
-  ['special', '包含特殊字符'],
-] as const;
 
 function InitialPasswordChangeDialog({
   open,
@@ -41,17 +31,12 @@ function InitialPasswordChangeDialog({
   const previousExpiresAtRef = useRef<number | null>(null);
   const newPasswordId = useId();
   const confirmPasswordId = useId();
-  const ruleListId = useId();
   const mismatchId = useId();
   const serverErrorId = useId();
 
-  const ruleState = getInitialPasswordRuleState(newPassword);
-  const rulesSatisfied = Object.values(ruleState).every(Boolean);
   const confirmationMismatch = confirmPassword.length > 0 && newPassword !== confirmPassword;
   const canSubmit = canSubmitInitialPasswordChange(newPassword, confirmPassword) && !busy;
-  const newPasswordDescribedBy = [ruleListId, error ? serverErrorId : null].filter(Boolean).join(' ');
   const confirmPasswordDescribedBy = [
-    ruleListId,
     confirmationMismatch ? mismatchId : null,
     error ? serverErrorId : null,
   ].filter(Boolean).join(' ');
@@ -117,7 +102,7 @@ function InitialPasswordChangeDialog({
               <span className="section-kicker">安全初始化</span>
               <Dialog.Title>首次登录必须修改密码</Dialog.Title>
               <Dialog.Description>
-                默认凭据仅用于验证身份，不能进入系统。请设置符合安全要求的新密码后继续。
+                请输入新密码，再输入一次确认。
               </Dialog.Description>
             </div>
 
@@ -133,8 +118,8 @@ function InitialPasswordChangeDialog({
                     onChange={(event) => setNewPassword(event.target.value)}
                     placeholder="请输入新密码"
                     autoComplete="new-password"
-                    aria-describedby={newPasswordDescribedBy}
-                    aria-invalid={(newPassword.length > 0 && !rulesSatisfied) || Boolean(error)}
+                    aria-describedby={error ? serverErrorId : undefined}
+                    aria-invalid={Boolean(error)}
                   />
                   <button
                     type="button"
@@ -173,22 +158,6 @@ function InitialPasswordChangeDialog({
                 </span>
               </div>
             </div>
-
-            <ul
-              id={ruleListId}
-              className="initial-password-rule-list"
-              aria-label="新密码要求"
-              aria-live="polite"
-            >
-              {RULE_LABELS.map(([rule, label]) => (
-                <li key={rule} className={ruleState[rule] ? 'is-valid' : 'is-invalid'}>
-                  <span className="initial-password-rule-status">
-                    {getInitialPasswordRuleStatusText(ruleState[rule])}：
-                  </span>
-                  <span>{label}</span>
-                </li>
-              ))}
-            </ul>
 
             {(confirmationMismatch || error) && (
               <div className="initial-password-validation-summary" role="alert" aria-atomic="true">
