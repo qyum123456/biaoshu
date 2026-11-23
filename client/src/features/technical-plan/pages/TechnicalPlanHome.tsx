@@ -21,9 +21,6 @@ import type { ExportFormatConfig, ExportTemplateRecord } from '../../../shared/t
 import { DEFAULT_EXPORT_FORMAT } from '../../../shared/types/exportFormat';
 import type { SectionId } from '../../../shared/types/navigation';
 import { buildExportFormatCssVars } from '../../../shared/utils/exportFormatCss';
-import { responseDeviationApi } from '../../../shared/api/response-deviation';
-import type { ResponseDeviationAvailability } from '../../response-deviation/types';
-import { writeResponseDeviationIntent } from '../../response-deviation/utils/navigationIntent';
 import { applyResponseFormatRules, extractResponseFormatRules } from '../utils/responseFormatRules';
 import { collectContentGenerationLeaves } from '../utils/contentGenerationTargets';
 import { hasRunningTechnicalPlanTask, trimTaskLogs } from '../utils/progressFallback';
@@ -308,7 +305,6 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
   const [switchingWorkflow, setSwitchingWorkflow] = useState(false);
   const [agentQuestion, setAgentQuestion] = useState<AgentPendingQuestion | null>(null);
   const [answeringAgentQuestion, setAnsweringAgentQuestion] = useState(false);
-  const [responseDeviationAvailability, setResponseDeviationAvailability] = useState<ResponseDeviationAvailability | null>(null);
   const sortGuardRef = useRef<OutlineSortGuard | null>(null);
   const sortLeaveResolverRef = useRef<((allowed: boolean) => void) | null>(null);
   const workflowSwitchResolverRef = useRef<((allowed: boolean) => void) | null>(null);
@@ -339,25 +335,12 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
         return section?.status !== 'success' || !String(section.content || '').trim();
       });
   const isExporting = exportProgress.running;
-  const shouldPromptResponseDeviation = Boolean(responseDeviationAvailability?.available
-    && (!responseDeviationAvailability.workspaceExists || responseDeviationAvailability.workspaceStatus === 'stale'));
   const filteredExportTemplates = useMemo(() => {
     const keyword = exportTemplateSearch.trim().toLowerCase();
     if (!keyword) return exportTemplates;
     return exportTemplates.filter((template) => template.template_name.toLowerCase().includes(keyword));
   }, [exportTemplateSearch, exportTemplates]);
 
-  useEffect(() => {
-    if (workflowKind !== 'technical-plan' || state.step !== 'content-edit' || !projectId) {
-      setResponseDeviationAvailability(null);
-      return;
-    }
-    let alive = true;
-    void responseDeviationApi.availability()
-      .then((result) => { if (alive) setResponseDeviationAvailability(result); })
-      .catch(() => { if (alive) setResponseDeviationAvailability(null); });
-    return () => { alive = false; };
-  }, [workflowKind, state.step, projectId, state.tenderFile?.selectedSectionId]);
   const selectedExportTemplate = filteredExportTemplates.find((template) => template.template_id === selectedExportTemplateId) || filteredExportTemplates[0] || null;
   const hasOriginalWordTemplate = Boolean(
     state.tenderFile?.sourceFileHash
@@ -954,9 +937,6 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
         warnings: result?.warnings || prev.warnings,
         filePath: result?.path,
       }));
-      if (workflowKind === 'technical-plan') {
-        void responseDeviationApi.availability().then(setResponseDeviationAvailability).catch(() => undefined);
-      }
       showToast(result?.message || 'Word 已导出', result?.warnings?.length ? 'info' : 'success');
     } catch (error) {
       const message = error instanceof Error ? error.message : '导出 Word 失败';
@@ -983,17 +963,6 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
       const message = error instanceof Error ? error.message : '打开文件失败';
       showToast(message, 'error');
     }
-  };
-
-  const enterResponseDeviationWorkbench = () => {
-    if (!projectId || !responseDeviationAvailability || !onSectionChange) return;
-    writeResponseDeviationIntent({
-      projectId,
-      tenderHash: responseDeviationAvailability.tenderHash,
-      selectedSectionId: responseDeviationAvailability.selectedSectionId,
-    });
-    setExportProgress(initialExportProgress);
-    onSectionChange('response-deviation-table');
   };
 
   const confirmExportTemplate = async () => {
@@ -1473,20 +1442,11 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
                   {exportProgress.warnings.length > 4 && <small>还有 {exportProgress.warnings.length - 4} 条图片提示，请打开导出的 Word 核对。</small>}
                 </div>
               )}
-              {!exportProgress.running && !exportProgress.error && shouldPromptResponseDeviation && responseDeviationAvailability && (
-                <div className="export-response-next-card">
-                  <strong>{responseDeviationAvailability.workspaceStatus === 'stale' ? '偏离表来源已变化' : `已发现“${responseDeviationAvailability.templateTitle}”`}</strong>
-                  <span>来源章节：{responseDeviationAvailability.sourceChapterTitle}。是否继续生成技术响应与偏离表？系统会复用当前招标原文和分析结果。</span>
-                </div>
-              )}
             </div>
             {!exportProgress.running && (
               <div className="content-regenerate-actions">
                 {!exportProgress.error && exportProgress.filePath && <button className="secondary-action" type="button" onClick={() => { void handleOpenExportedFile(); }}>打开技术方案 Word</button>}
-                {shouldPromptResponseDeviation && !exportProgress.error ? <>
-                  <Dialog.Close className="secondary-action" type="button">暂不处理</Dialog.Close>
-                  <button className="primary-action" type="button" onClick={enterResponseDeviationWorkbench}>进入偏离表工作台</button>
-                </> : <Dialog.Close className={exportProgress.filePath && !exportProgress.error ? 'secondary-action' : 'primary-action'} type="button">知道了</Dialog.Close>}
+                <Dialog.Close className={exportProgress.filePath && !exportProgress.error ? 'secondary-action' : 'primary-action'} type="button">知道了</Dialog.Close>
               </div>
             )}
           </Dialog.Content>

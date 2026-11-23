@@ -4,13 +4,13 @@ import { canAccessSection } from '../shared/permissions';
 export const appMenuItems: AppMenuItem[] = [
   {
     id: 'dashboard',
-    label: '仪表盘',
+    label: '首页',
     description: '项目总览与统计',
   },
   {
     id: 'bid-generation',
     label: '标书生成',
-    description: '技术方案、投标计算器与响应偏离表编制',
+    description: '技术方案编写与已有方案扩写',
     children: [
       {
         id: 'technical-plan',
@@ -23,37 +23,6 @@ export const appMenuItems: AppMenuItem[] = [
         label: '已有方案扩写',
         description: '解决人写技术方案太薄的问题，上传写好的方案，进行优化和扩充，遵从原方案真实可落地，又能扩写出厚厚的标书',
         icon: 'expand',
-      },
-      {
-        id: 'business-bid',
-        label: '投标计算器',
-        description: '综合报价、技术、商务评分标准计算标书最终得分',
-        icon: 'briefcase',
-      },
-      {
-        id: 'response-deviation-table',
-        label: '响应与偏离表工作台',
-        description: '复用招标原文，生成技术响应与偏离表并人工填写响应。',
-        icon: 'compare',
-      },
-    ],
-  },
-  {
-    id: 'template-settings',
-    label: '格式管理',
-    description: '标书导出模板与排版配置',
-    children: [
-      {
-        id: 'my-templates',
-        label: '我的模板',
-        description: '管理已保存的标书导出模板',
-        icon: 'document',
-      },
-      {
-        id: 'new-template',
-        label: '新建模板',
-        description: '配置 Word 文档排版与编号格式',
-        icon: 'export',
       },
     ],
   },
@@ -108,38 +77,9 @@ export const appMenuItems: AppMenuItem[] = [
     ],
   },
   {
-    id: 'docs',
-    label: '使用文档',
-    description: '使用教程与配置说明',
-    children: [
-      {
-        id: 'docs-usage',
-        label: '使用',
-        description: '功能使用教程',
-        icon: 'document',
-      },
-      {
-        id: 'docs-config',
-        label: '配置',
-        description: '模型与系统配置说明',
-        icon: 'document',
-      },
-    ],
-  },
-  {
-    id: 'faq',
-    label: '问题FAQ',
-    description: '问题反馈与解答',
-  },
-  {
     id: 'user-management',
     label: '用户管理',
     description: '账号审批与权限',
-  },
-  {
-    id: 'prompt-management',
-    label: '提示词管理',
-    description: '编辑招标解析与废标检查提示词',
   },
 ];
 
