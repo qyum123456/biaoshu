@@ -183,15 +183,16 @@ export function useAuth(): AuthState {
   return ctx;
 }
 
-// 注册（公开）：手机号 + 密码 + 姓名（必填）+ 部门（选填）。成功后账号 status=pending，需管理员审批。
+// 注册（公开）：账号 + 密码 + 姓名（必填）+ 部门（选填）。成功后账号 status=pending，需管理员审批。
+// 账号可以是手机号，也可以是任意自定义账号，唯一性由服务端校验。
 export async function register(
-  phone: string,
+  account: string,
   password: string,
   displayName: string,
   department: string,
 ): Promise<string> {
   const { data } = await publicHttp.post<{ success: boolean; message: string }>('/register', {
-    phone,
+    username: account,
     password,
     displayName,
     department,

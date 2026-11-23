@@ -6,8 +6,6 @@ import { useSystemSettings } from '../shared/api/system-settings';
 import InitialPasswordChangeDialog from './InitialPasswordChangeDialog';
 import logoUrl from '../../assets/logo.svg';
 
-const PHONE_RE = /^1[3-9]\d{9}$/;
-
 export default function LoginPage() {
   const {
     login,
@@ -25,11 +23,14 @@ export default function LoginPage() {
   }, [systemName]);
 
   const [mode, setMode] = useState<'login' | 'register'>('login');
-  const [phone, setPhone] = useState('');
-  const [password, setPassword] = useState('');
-  const [confirm, setConfirm] = useState('');
-  const [name, setName] = useState('');
-  const [dept, setDept] = useState('');
+  // 两套表单各自独立：登录与注册互不影响，切换标签不会串数据
+  const [loginAccount, setLoginAccount] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [regAccount, setRegAccount] = useState('');
+  const [regPassword, setRegPassword] = useState('');
+  const [regConfirm, setRegConfirm] = useState('');
+  const [regName, setRegName] = useState('');
+  const [regDept, setRegDept] = useState('');
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
   const [busy, setBusy] = useState(false);
@@ -39,8 +40,9 @@ export default function LoginPage() {
     initialPasswordExpiryRef.current = null;
     clearInitialPasswordChange();
     setMode('login');
-    setPassword('');
-    setConfirm('');
+    setLoginPassword('');
+    setRegPassword('');
+    setRegConfirm('');
     setInfo('');
     setError(message);
   }, [clearInitialPasswordChange]);
@@ -68,8 +70,8 @@ export default function LoginPage() {
 
   const onLogin = async (e: FormEvent) => {
     e.preventDefault();
-    // 登录态接受手机号或管理员账号（如 admin），仅做非空校验；手机号格式校验只在注册态。
-    if (!phone.trim()) {
+    // 账号可以是手机号、管理员账号或任意自定义账号，仅做非空校验。
+    if (!loginAccount.trim()) {
       setError('请输入账号');
       return;
     }
@@ -77,9 +79,9 @@ export default function LoginPage() {
     setError('');
     setInfo('');
     try {
-      const result = await login(phone, password);
+      const result = await login(loginAccount.trim(), loginPassword);
       if (result === 'password-change-required') {
-        setPassword('');
+        setLoginPassword('');
       }
     } catch (err) {
       const ex = err as { response?: { data?: { error?: string } } };
@@ -91,31 +93,32 @@ export default function LoginPage() {
 
   const onRegister = async (e: FormEvent) => {
     e.preventDefault();
-    if (!PHONE_RE.test(phone)) {
-      setError('请输入有效的 11 位手机号');
+    if (!regAccount.trim()) {
+      setError('请输入账号');
       return;
     }
-    if (!name.trim()) {
+    if (!regName.trim()) {
       setError('请输入姓名');
       return;
     }
-    if (password.length < 8) {
-      setError('密码至少 8 位');
+    if (!regPassword) {
+      setError('请输入密码');
       return;
     }
-    if (password !== confirm) {
-      setError('两次密码不一致');
+    if (regPassword !== regConfirm) {
+      setError('两次输入的密码不一致');
       return;
     }
     setBusy(true);
     setError('');
     setInfo('');
     try {
-      const msg = await register(phone, password, name.trim(), dept.trim());
-      setConfirm('');
-      setPassword('');
-      setName('');
-      setDept('');
+      const msg = await register(regAccount.trim(), regPassword, regName.trim(), regDept.trim());
+      setRegConfirm('');
+      setRegPassword('');
+      setRegName('');
+      setRegDept('');
+      setRegAccount('');
       setError('');
       setMode('login');
       setInfo(msg || '注册成功，请等待管理员审批后登录');
@@ -159,13 +162,12 @@ export default function LoginPage() {
         </div>
 
         <label className="login-field">
-          <span>{mode === 'login' ? '账号' : '手机号'}</span>
+          <span>账号</span>
           <input
-            value={phone}
-            onChange={(e) => setPhone(e.target.value)}
-            placeholder={mode === 'login' ? '手机号 / admin' : '请输入 11 位手机号'}
-            maxLength={mode === 'login' ? undefined : 11}
-            autoComplete={mode === 'login' ? 'username' : 'tel'}
+            value={mode === 'login' ? loginAccount : regAccount}
+            onChange={(e) => (mode === 'login' ? setLoginAccount(e.target.value) : setRegAccount(e.target.value))}
+            placeholder={mode === 'login' ? '请输入账号' : '请输入账号，手机号或自定义均可'}
+            autoComplete="username"
           />
         </label>
 
@@ -174,8 +176,8 @@ export default function LoginPage() {
             <label className="login-field">
               <span>姓名</span>
               <input
-                value={name}
-                onChange={(e) => setName(e.target.value)}
+                value={regName}
+                onChange={(e) => setRegName(e.target.value)}
                 placeholder="请输入姓名"
                 autoComplete="name"
               />
@@ -183,8 +185,8 @@ export default function LoginPage() {
             <label className="login-field">
               <span>部门</span>
               <input
-                value={dept}
-                onChange={(e) => setDept(e.target.value)}
+                value={regDept}
+                onChange={(e) => setRegDept(e.target.value)}
                 placeholder="选填，如 投标部"
                 autoComplete="organization"
               />
@@ -196,9 +198,9 @@ export default function LoginPage() {
           <span>密码</span>
           <input
             type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder={mode === 'register' ? '至少 8 位' : '请输入密码'}
+            value={mode === 'login' ? loginPassword : regPassword}
+            onChange={(e) => (mode === 'login' ? setLoginPassword(e.target.value) : setRegPassword(e.target.value))}
+            placeholder="请输入密码"
             autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
           />
         </label>
@@ -208,8 +210,8 @@ export default function LoginPage() {
             <span>确认密码</span>
             <input
               type="password"
-              value={confirm}
-              onChange={(e) => setConfirm(e.target.value)}
+              value={regConfirm}
+              onChange={(e) => setRegConfirm(e.target.value)}
               placeholder="再次输入密码"
               autoComplete="new-password"
             />
