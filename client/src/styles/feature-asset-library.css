@@ -29,7 +29,7 @@
   background: rgba(255, 255, 255, 0.88);
   border: 1px solid var(--yb-border-soft);
   border-radius: 18px;
-  box-shadow: 0 10px 28px rgba(33, 116, 253, 0.08);
+  box-shadow: 0 10px 28px rgba(23, 109, 83, 0.08);
 }
 
 .asset-library-head-text {
@@ -68,7 +68,7 @@
   background: rgba(255, 255, 255, 0.88);
   border: 1px solid var(--yb-border-soft);
   border-radius: 16px;
-  box-shadow: 0 10px 28px rgba(33, 116, 253, 0.08);
+  box-shadow: 0 10px 28px rgba(23, 109, 83, 0.08);
 }
 
 .asset-library-input {
@@ -87,8 +87,8 @@
 }
 
 .asset-library-input:focus {
-  border-color: rgba(33, 116, 253, 0.5);
-  box-shadow: 0 0 0 3px rgba(33, 116, 253, 0.1);
+  border-color: rgba(23, 109, 83, 0.5);
+  box-shadow: 0 0 0 3px rgba(23, 109, 83, 0.1);
 }
 
 /* 筛选 tab（对标 .knowledge-preview-tabs：白底 chip，激活实心主色） */
@@ -116,8 +116,8 @@
 
 .asset-library-tab:hover:not(.is-active) {
   color: var(--yb-primary);
-  background: rgba(33, 116, 253, 0.06);
-  border-color: rgba(33, 116, 253, 0.2);
+  background: rgba(23, 109, 83, 0.06);
+  border-color: rgba(23, 109, 83, 0.2);
 }
 
 .asset-library-tab.is-active {
@@ -190,7 +190,7 @@
 
 .asset-card:hover {
   background: #ffffff;
-  border-color: rgba(33, 116, 253, 0.16);
+  border-color: rgba(23, 109, 83, 0.16);
   box-shadow: var(--yb-shadow-sm);
 }
 
@@ -204,7 +204,7 @@
   height: 116px;
   padding: 0;
   color: var(--yb-text-soft);
-  background: rgba(33, 116, 253, 0.06);
+  background: rgba(23, 109, 83, 0.06);
   border: 1px solid var(--yb-border-soft);
   border-radius: 12px;
   cursor: pointer;
@@ -212,12 +212,12 @@
 }
 
 .asset-card-thumb:hover {
-  background: rgba(33, 116, 253, 0.1);
-  border-color: rgba(33, 116, 253, 0.22);
+  background: rgba(23, 109, 83, 0.1);
+  border-color: rgba(23, 109, 83, 0.22);
 }
 
 .asset-card-thumb.is-image {
-  background: rgba(33, 116, 253, 0.08);
+  background: rgba(23, 109, 83, 0.08);
 }
 
 .asset-card-thumb-icon {
@@ -226,7 +226,7 @@
   width: 40px;
   height: 40px;
   color: var(--yb-primary);
-  background: rgba(33, 116, 253, 0.12);
+  background: rgba(23, 109, 83, 0.12);
   border-radius: 10px;
 }
 
@@ -287,7 +287,7 @@
   padding: 2px 8px;
   color: var(--yb-text-soft);
   font-size: 11.5px;
-  background: rgba(33, 116, 253, 0.06);
+  background: rgba(23, 109, 83, 0.06);
   border-radius: 8px;
 }
 
@@ -313,8 +313,8 @@
 
 .asset-card-actions button:hover:not(:disabled) {
   color: var(--yb-primary);
-  background: rgba(33, 116, 253, 0.06);
-  border-color: rgba(33, 116, 253, 0.2);
+  background: rgba(23, 109, 83, 0.06);
+  border-color: rgba(23, 109, 83, 0.2);
 }
 
 .asset-card-actions button.is-danger {
@@ -374,7 +374,7 @@
   margin: 0 auto;
   padding: 26px;
   background:
-    radial-gradient(circle at 92% 8%, rgba(33, 116, 253, 0.1), transparent 28%),
+    radial-gradient(circle at 92% 8%, rgba(23, 109, 83, 0.1), transparent 28%),
     #ffffff;
   border: 1px solid rgba(228, 233, 240, 0.92);
   border-radius: 24px;
@@ -421,8 +421,8 @@
 }
 
 .asset-field-input:focus {
-  border-color: rgba(33, 116, 253, 0.5);
-  box-shadow: 0 0 0 3px rgba(33, 116, 253, 0.1);
+  border-color: rgba(23, 109, 83, 0.5);
+  box-shadow: 0 0 0 3px rgba(23, 109, 83, 0.1);
 }
 
 .asset-field-textarea {
@@ -450,19 +450,19 @@
 }
 
 .asset-file-drop:hover {
-  border-color: rgba(33, 116, 253, 0.4);
-  background: rgba(33, 116, 253, 0.05);
+  border-color: rgba(23, 109, 83, 0.4);
+  background: rgba(23, 109, 83, 0.05);
 }
 
 .asset-file-drop.is-dragover {
   border-color: var(--yb-primary);
-  background: rgba(33, 116, 253, 0.1);
+  background: rgba(23, 109, 83, 0.1);
 }
 
 .asset-file-drop:focus-visible {
   outline: none;
   border-color: var(--yb-primary);
-  box-shadow: 0 0 0 3px rgba(33, 116, 253, 0.15);
+  box-shadow: 0 0 0 3px rgba(23, 109, 83, 0.15);
 }
 
 /* 真正隐藏的 file input（sr-only，不覆盖 dropzone）—— 点击/键盘/拖拽均由 dropzone 转发，
@@ -545,7 +545,7 @@
   margin: 0 auto;
   padding: 24px;
   background:
-    radial-gradient(circle at 92% 8%, rgba(33, 116, 253, 0.1), transparent 28%),
+    radial-gradient(circle at 92% 8%, rgba(23, 109, 83, 0.1), transparent 28%),
     #ffffff;
   border: 1px solid rgba(228, 233, 240, 0.92);
   border-radius: 24px;
@@ -592,7 +592,7 @@
 
 .asset-preview-close:hover {
   color: var(--yb-primary);
-  background: rgba(33, 116, 253, 0.08);
+  background: rgba(23, 109, 83, 0.08);
 }
 
 .asset-preview-stage {
@@ -655,12 +655,12 @@
 }
 
 .asset-preview-thumb:hover {
-  background: rgba(33, 116, 253, 0.05);
+  background: rgba(23, 109, 83, 0.05);
 }
 
 .asset-preview-thumb.is-active {
-  border-color: rgba(33, 116, 253, 0.45);
-  background: rgba(33, 116, 253, 0.06);
+  border-color: rgba(23, 109, 83, 0.45);
+  background: rgba(23, 109, 83, 0.06);
 }
 
 .asset-preview-thumb-name {
@@ -799,7 +799,7 @@
 }
 
 .asset-expiry-row:hover {
-  background: rgba(33, 116, 253, 0.05);
+  background: rgba(23, 109, 83, 0.05);
 }
 
 .asset-expiry-name {

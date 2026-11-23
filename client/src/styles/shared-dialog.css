@@ -162,8 +162,8 @@
 
 .content-regenerate-card textarea:focus {
   background: #ffffff;
-  border-color: rgba(33, 116, 253, 0.38);
-  box-shadow: 0 0 0 4px rgba(33, 116, 253, 0.08);
+  border-color: rgba(23, 109, 83, 0.38);
+  box-shadow: 0 0 0 4px rgba(23, 109, 83, 0.08);
 }
 
 .content-regenerate-actions {
@@ -274,8 +274,8 @@
 
 .yb-switch-control input:checked + .yb-switch-track {
   background: linear-gradient(135deg, var(--yb-primary), var(--yb-violet));
-  border-color: rgba(33, 116, 253, 0.35);
-  box-shadow: 0 10px 24px rgba(33, 116, 253, 0.18);
+  border-color: rgba(23, 109, 83, 0.35);
+  box-shadow: 0 10px 24px rgba(23, 109, 83, 0.18);
 }
 
 .yb-switch-control input:checked + .yb-switch-track .yb-switch-thumb {
@@ -283,6 +283,6 @@
 }
 
 .yb-switch-control input:focus-visible + .yb-switch-track {
-  outline: 3px solid rgba(33, 116, 253, 0.18);
+  outline: 3px solid rgba(23, 109, 83, 0.18);
   outline-offset: 3px;
 }

@@ -7,8 +7,8 @@
   padding: 32px;
   color: var(--yb-text);
   background:
-    radial-gradient(circle at 72% 18%, rgba(33, 116, 253, 0.16), transparent 28%),
-    radial-gradient(circle at 24% 22%, rgba(91, 84, 211, 0.12), transparent 30%),
+    radial-gradient(circle at 72% 18%, rgba(23, 109, 83, 0.16), transparent 28%),
+    radial-gradient(circle at 24% 22%, rgba(58, 120, 103, 0.12), transparent 30%),
     linear-gradient(180deg, #ffffff 0%, var(--yb-bg) 52%, #f1f6ff 100%);
 }
 
@@ -36,7 +36,7 @@
   font-weight: 800;
   background: linear-gradient(135deg, var(--yb-primary), var(--yb-violet));
   border-radius: 22px;
-  box-shadow: 0 16px 34px rgba(33, 116, 253, 0.22);
+  box-shadow: 0 16px 34px rgba(23, 109, 83, 0.22);
 }
 
 .workspace-database-mark span {
@@ -200,8 +200,8 @@
   align-items: center;
   gap: 10px;
   padding: 12px;
-  background: rgba(33, 116, 253, 0.06);
-  border: 1px solid rgba(33, 116, 253, 0.12);
+  background: rgba(23, 109, 83, 0.06);
+  border: 1px solid rgba(23, 109, 83, 0.12);
   border-radius: 14px;
 }
 
@@ -354,7 +354,7 @@
 
 .document-parse-notice-close:hover {
   color: var(--yb-text);
-  background: rgba(33, 116, 253, 0.08);
+  background: rgba(23, 109, 83, 0.08);
 }
 
 .document-parse-notice-body {
@@ -588,7 +588,7 @@
 .remote-notice-content blockquote {
   padding: 10px 14px;
   color: var(--yb-text-soft);
-  background: rgba(33, 116, 253, 0.06);
+  background: rgba(23, 109, 83, 0.06);
   border-left: 4px solid var(--yb-primary);
   border-radius: 0 12px 12px 0;
 }
@@ -609,8 +609,8 @@
 
 .remote-notice-content code {
   padding: 2px 6px;
-  color: #155bd7;
-  background: rgba(33, 116, 253, 0.08);
+  color: #105641;
+  background: rgba(23, 109, 83, 0.08);
   border-radius: 8px;
 }
 

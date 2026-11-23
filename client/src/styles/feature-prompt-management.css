@@ -99,7 +99,7 @@
 
 .prompt-table-system {
   background:
-    radial-gradient(circle at 96% 6%, rgba(33, 116, 253, 0.08), transparent 30%),
+    radial-gradient(circle at 96% 6%, rgba(23, 109, 83, 0.08), transparent 30%),
     #ffffff;
 }
 
@@ -259,7 +259,7 @@
   margin: 0 auto;
   padding: 26px;
   background:
-    radial-gradient(circle at 92% 8%, rgba(33, 116, 253, 0.1), transparent 28%),
+    radial-gradient(circle at 92% 8%, rgba(23, 109, 83, 0.1), transparent 28%),
     #ffffff;
   border: 1px solid rgba(228, 233, 240, 0.92);
   border-radius: 24px;

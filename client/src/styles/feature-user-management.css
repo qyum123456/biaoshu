@@ -125,7 +125,7 @@
 }
 
 .user-mgmt-table tbody tr:hover {
-  background: rgba(33, 116, 253, 0.035);
+  background: rgba(23, 109, 83, 0.035);
 }
 
 .user-mgmt-row-actions {
@@ -238,8 +238,8 @@
 .user-mgmt-field input:focus,
 .user-mgmt-field select:focus {
   background: #ffffff;
-  border-color: rgba(33, 116, 253, 0.38);
-  box-shadow: 0 0 0 4px rgba(33, 116, 253, 0.08);
+  border-color: rgba(23, 109, 83, 0.38);
+  box-shadow: 0 0 0 4px rgba(23, 109, 83, 0.08);
 }
 
 .user-mgmt-field select {

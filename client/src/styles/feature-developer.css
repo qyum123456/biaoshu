@@ -149,8 +149,8 @@
 
 .developer-expansion-replace-field select:focus,
 .developer-expansion-replace-field textarea:focus {
-  border-color: rgba(33, 116, 253, 0.5);
-  box-shadow: 0 0 0 4px rgba(33, 116, 253, 0.1);
+  border-color: rgba(23, 109, 83, 0.5);
+  box-shadow: 0 0 0 4px rgba(23, 109, 83, 0.1);
 }
 
 .developer-expansion-replace-check {
@@ -277,7 +277,7 @@
   overflow: hidden;
   padding: 32px;
   background:
-    radial-gradient(circle at 86% 14%, rgba(91, 84, 211, 0.18), transparent 32%),
+    radial-gradient(circle at 86% 14%, rgba(58, 120, 103, 0.18), transparent 32%),
     linear-gradient(135deg, rgba(255, 255, 255, 0.98), rgba(246, 249, 255, 0.94));
 }
 
@@ -290,7 +290,7 @@
   color: #ffffff;
   background: linear-gradient(150deg, var(--yb-primary-deep), var(--yb-violet));
   border-radius: 24px;
-  box-shadow: 0 24px 54px rgba(33, 116, 253, 0.22);
+  box-shadow: 0 24px 54px rgba(23, 109, 83, 0.22);
 }
 
 .developer-secondary-accent-card span,
@@ -442,7 +442,7 @@
 .bid-calculator-card h3 { margin: 0 0 16px; color: var(--yb-text); }
 .bid-method-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .bid-method-grid label { display: grid; gap: 5px; padding: 12px; border: 1px solid var(--yb-border-soft); border-radius: 12px; cursor: pointer; }
-.bid-method-grid label.is-selected { border-color: #2174fd; background: #eef5ff; }
+.bid-method-grid label.is-selected { border-color: #176d53; background: #eef5ff; }
 .bid-method-grid input { margin-right: 6px; }
 .bid-method-grid small { color: var(--yb-text-soft); line-height: 1.5; }
 .bid-input-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
@@ -480,20 +480,20 @@
   overflow: hidden;
   padding: 30px;
   background:
-    radial-gradient(circle at 88% 18%, rgba(33, 116, 253, 0.18), transparent 32%),
+    radial-gradient(circle at 88% 18%, rgba(23, 109, 83, 0.18), transparent 32%),
     linear-gradient(135deg, rgba(255, 255, 255, 0.97), rgba(248, 250, 253, 0.92));
 }
 
 .business-bid-demo .demo-hero-card {
   background:
-    radial-gradient(circle at 88% 16%, rgba(91, 84, 211, 0.18), transparent 34%),
+    radial-gradient(circle at 88% 16%, rgba(58, 120, 103, 0.18), transparent 34%),
     linear-gradient(135deg, rgba(255, 255, 255, 0.98), rgba(245, 248, 255, 0.94));
 }
 
 .opportunity-hero-card {
   background:
     radial-gradient(circle at 88% 18%, rgba(64, 152, 252, 0.2), transparent 34%),
-    radial-gradient(circle at 24% 0%, rgba(91, 84, 211, 0.12), transparent 30%),
+    radial-gradient(circle at 24% 0%, rgba(58, 120, 103, 0.12), transparent 30%),
     linear-gradient(135deg, rgba(255, 255, 255, 0.98), rgba(247, 251, 255, 0.94));
 }
 
@@ -553,9 +553,9 @@
 
 .demo-dev-badge {
   padding: 9px 13px;
-  color: #155bd7;
-  background: rgba(33, 116, 253, 0.1);
-  border: 1px solid rgba(33, 116, 253, 0.18);
+  color: #105641;
+  background: rgba(23, 109, 83, 0.1);
+  border: 1px solid rgba(23, 109, 83, 0.18);
 }
 
 .demo-soft-pill {
@@ -574,7 +574,7 @@
 .demo-metric-stack article,
 .demo-signal-grid article {
   background: rgba(255, 255, 255, 0.88);
-  border: 1px solid rgba(33, 116, 253, 0.13);
+  border: 1px solid rgba(23, 109, 83, 0.13);
   border-radius: 22px;
 }
 
@@ -735,9 +735,9 @@
   overflow: hidden;
   padding: 26px;
   text-align: center;
-  background: linear-gradient(145deg, rgba(23, 32, 51, 0.94), rgba(33, 116, 253, 0.72));
+  background: linear-gradient(145deg, rgba(23, 32, 51, 0.94), rgba(23, 109, 83, 0.72));
   border-radius: 26px;
-  box-shadow: 0 22px 54px rgba(33, 116, 253, 0.24);
+  box-shadow: 0 22px 54px rgba(23, 109, 83, 0.24);
 }
 
 .opportunity-radar-card span,

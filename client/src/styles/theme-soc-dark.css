@@ -190,13 +190,6 @@ html[data-theme='soc-dark'] .project-switcher-create {
   color: #62e59a;
 }
 
-html[data-theme='soc-dark'] .collapse-button {
-  color: rgba(255, 255, 255, 0.62);
-  background: rgba(20, 25, 22, 0.96);
-  border-color: rgba(255, 255, 255, 0.1);
-  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.36), 0 0 0 4px rgba(7, 10, 9, 0.78);
-}
-
 html[data-theme='soc-dark'] :where(.nav-item, .settings-trigger) {
   color: rgba(255, 255, 255, 0.5);
   border-radius: 10px;
