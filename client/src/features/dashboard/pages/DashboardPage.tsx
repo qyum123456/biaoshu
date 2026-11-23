@@ -1,5 +1,5 @@
 import { navigationIcons } from '../../../components/Sidebar';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { fetchProjectStats, deleteProject, updateProject, type Project } from '../../../shared/api/projects';
 import { useProject } from '../../../app/ProjectContext';
@@ -47,6 +47,8 @@ function DashboardPage({ onSectionChange }: DashboardPageProps) {
   const [editingId, setEditingId] = useState<number | null>(null);
   const [editingName, setEditingName] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
+  const [entryError, setEntryError] = useState('');
+  const [shaking, setShaking] = useState(false);
   const [blockProject, setBlockProject] = useState<Project | null>(null);
   const [blockBusy, setBlockBusy] = useState(false);
 
@@ -64,6 +66,22 @@ function DashboardPage({ onSectionChange }: DashboardPageProps) {
   }, [projects, search, statusFilter]);
 
   const runningCount = projects.filter((p) => p.status === 'active').length;
+  const hasProject = Boolean(activeProject);
+
+  useEffect(() => {
+    if (hasProject) setEntryError('');
+  }, [hasProject]);
+
+  // 没有项目时不允许进入业务页，直接给出醒目提示
+  const enterSection = (section: SectionId) => {
+    if (!activeProject) {
+      setEntryError(projects.length ? '请先在顶栏选择要处理的项目' : '还没有项目，请先新建一个项目再进入');
+      setShaking(true);
+      window.setTimeout(() => setShaking(false), 360);
+      return;
+    }
+    onSectionChange(section);
+  };
 
   const handleOpen = async (p: Project) => {
     try {
@@ -182,7 +200,18 @@ function DashboardPage({ onSectionChange }: DashboardPageProps) {
       <div className="home-entry-columns">
         {/* 左：主入口 */}
         <section className="home-entry-actions" aria-label="业务入口">
-          <div className="home-entry-grid">
+          {entryError && (
+            <div className="home-entry-alert" role="alert">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 9v4M12 17h.01" />
+                <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" />
+              </svg>
+              <span>{entryError}</span>
+              <button type="button" onClick={() => { setEntryError(''); openCreate(); }}>新建项目</button>
+              <button type="button" className="home-entry-alert-close" onClick={() => setEntryError('')} aria-label="关闭提示">×</button>
+            </div>
+          )}
+          <div className={`home-entry-grid${shaking ? ' is-shaking' : ''}`}>
             {HOME_ENTRIES.map((entry) => {
               const Icon = navigationIcons[entry.section];
               return (
@@ -190,7 +219,7 @@ function DashboardPage({ onSectionChange }: DashboardPageProps) {
                   key={entry.section}
                   type="button"
                   className={`home-entry-action ${entry.tone}`}
-                  onClick={() => onSectionChange(entry.section)}
+                  onClick={() => enterSection(entry.section)}
                 >
                   <span aria-hidden="true">{Icon ? <Icon /> : null}</span>
                   <strong>{entry.label}</strong>
@@ -279,7 +308,7 @@ function DashboardPage({ onSectionChange }: DashboardPageProps) {
           ) : (
             <div className="home-empty-current">
               <strong>尚未选择项目</strong>
-              <p>用顶栏的项目菜单新建或切换项目。</p>
+              <p>用顶栏的项目菜单切换项目，或在右侧列表新建。</p>
             </div>
           )}
 
@@ -318,7 +347,7 @@ function DashboardPage({ onSectionChange }: DashboardPageProps) {
             <div className="home-project-scroll">
               {filtered.length === 0 ? (
                 <p className="home-project-empty">
-                  {projects.length === 0 ? '还没有项目，从顶栏的项目菜单新建一个。' : '没有匹配的项目'}
+                  {projects.length === 0 ? '还没有项目，点右上角「新建项目」开始。' : '没有匹配的项目'}
                 </p>
               ) : (
                 filtered.map((p) => {
