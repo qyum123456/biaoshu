@@ -97,7 +97,8 @@ export async function getAgentStatus(): Promise<AgentServiceStatus> {
 }
 
 export async function runAgentSelfCheck(): Promise<AgentSelfCheckReport> {
-  const { data } = await http.post<SelfCheckResponse>('/agent/self-check');
+  // Local models may need longer than the normal 30s API timeout for the probe.
+  const { data } = await http.post<SelfCheckResponse>('/agent/self-check', undefined, { timeout: 20 * 60 * 1000 });
   if (!data.success) throw new Error(data.message || '智能体自检失败');
   return data.report;
 }

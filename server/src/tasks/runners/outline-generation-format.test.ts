@@ -1,0 +1,300 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { buildOutlineFromFixedFormatHint } from './outline-generation';
+import {
+  collectVisibleOutlineTitles,
+  extractOfficialBidFormatHeadings,
+} from '../utils/outlineFormatLock';
+
+test('locks outline skeleton to extracted fixed-format parts and attachments', () => {
+  const result = buildOutlineFromFixedFormatHint({
+    documentParts: [{
+      order: 2,
+      title: '技术文件',
+      kind: 'technical',
+      requiredness: 'required',
+      instructions: '按原文顺序编制',
+      fields: [],
+      tables: [],
+      nodes: [
+        { title: '技术方案', kind: 'generated_content', instructions: '编写技术响应', fields: [], tables: [], children: [] },
+        { title: '签字页', kind: 'signature', instructions: '人工签字', fields: [], tables: [], children: [] },
+        { title: '投标函', kind: 'fixed_form', instructions: '填写并盖章', fields: [], tables: [], children: [] },
+        { title: '签字页', kind: 'signature', instructions: '人工签字', fields: [], tables: [], children: [] },
+      ],
+    }],
+    attachments: [{ order: 1, name: '投标函', requiredness: 'required', fillInstructions: '签字盖章', fields: [] }],
+    globalRequirements: [],
+    unresolvedItems: [],
+  });
+  assert.deepEqual(result.outline.map((item) => item.title), ['技术文件', '附件']);
+  const partChildren = result.outline[0].children as Array<Record<string, unknown>>;
+  assert.equal(partChildren[0].contentMode, 'ai-generate');
+  assert.equal(partChildren[0].hiddenFromOutline, false);
+  assert.equal(partChildren[1].contentMode, 'other');
+  assert.equal(partChildren[1].hiddenFromOutline, true);
+  assert.equal(partChildren[2].title, '投标函');
+  assert.equal(partChildren[2].hiddenFromOutline, false);
+  assert.equal((result.outline[1].children as Array<Record<string, unknown>>)[0].title, '投标函');
+  assert.equal((result.outline[1].children as Array<Record<string, unknown>>)[0].contentMode, 'template-fill');
+});
+
+test('keeps loose fields hidden while promoting official tables in the locked outline', () => {
+  const result = buildOutlineFromFixedFormatHint({
+    documentParts: [{
+      order: 1,
+      title: '商务文件',
+      kind: 'business',
+      requiredness: 'required',
+      instructions: '',
+      fields: [{ name: '投标人名称', dataType: 'company', requiredness: 'required', instruction: '填写企业全称', evidence: [] }],
+      tables: [{ title: '分项报价表', columns: ['名称'], rowRequirement: '按采购需求填写', requiredness: 'required', evidence: [] }],
+      nodes: [],
+    }],
+    attachments: [],
+    globalRequirements: [],
+    unresolvedItems: [],
+  });
+  const children = result.outline[0].children as Array<Record<string, unknown>>;
+  assert.deepEqual(children.map((item) => item.title), ['投标人名称', '分项报价表']);
+  assert.deepEqual(children.map((item) => item.contentMode), ['template-fill', 'template-fill']);
+  assert.deepEqual(children.map((item) => item.hiddenFromOutline), [true, false]);
+});
+
+test('does not duplicate a fixed table described in both tables and nodes', () => {
+  const result = buildOutlineFromFixedFormatHint({
+    documentParts: [{
+      order: 1,
+      title: '二、开标一览表',
+      kind: 'price',
+      requiredness: 'required',
+      instructions: '',
+      fields: [],
+      tables: [{ title: '开标一览表', columns: ['报价'], rowRequirement: '填写报价', requiredness: 'required', evidence: [] }],
+      nodes: [{ title: '开标一览表', kind: 'fixed_table', instructions: '填写报价', fields: [], tables: [], children: [] }],
+    }],
+    attachments: [],
+    globalRequirements: [],
+    unresolvedItems: [],
+  });
+  const children = result.outline[0].children as Array<Record<string, unknown>>;
+  assert.deepEqual(children.map((item) => item.title), ['开标一览表']);
+  assert.equal(children[0].hiddenFromOutline, false);
+});
+
+test('does not add a synthetic child that only repeats its numbered part title', () => {
+  const result = buildOutlineFromFixedFormatHint({
+    documentParts: [{
+      order: 1,
+      title: '二、开标一览表',
+      kind: 'price',
+      requiredness: 'required',
+      instructions: '',
+      fields: [],
+      tables: [],
+      nodes: [{ title: '开标一览表', kind: 'composite', instructions: '', fields: [], tables: [], children: [] }],
+    }],
+    attachments: [],
+    globalRequirements: [],
+    unresolvedItems: [],
+  });
+  const children = result.outline[0].children as Array<Record<string, unknown>> | undefined;
+  assert.deepEqual((children || []).map((item) => item.title), []);
+});
+
+test('attaches extracted attachments to the source document part instead of creating a new top-level section', () => {
+  const result = buildOutlineFromFixedFormatHint({
+    documentParts: [
+      { order: 1, title: '一、商务文件', kind: 'business', requiredness: 'required', instructions: '', fields: [], tables: [], nodes: [] },
+      { order: 2, title: '二、技术文件', kind: 'technical', requiredness: 'required', instructions: '', fields: [], tables: [], nodes: [] },
+    ],
+    attachments: [{ order: 1, name: '服务方案', requiredness: 'required', purpose: '技术响应内容', sourceHint: '第八章 投标文件格式 二（四）', fields: [] }],
+    globalRequirements: [],
+    unresolvedItems: [],
+  });
+  assert.deepEqual(result.outline.map((item) => item.title), ['一、商务文件', '二、技术文件']);
+  assert.equal((result.outline[1].children as Array<Record<string, unknown>>)[0].title, '服务方案');
+  assert.equal((result.outline[1].children as Array<Record<string, unknown>>)[0].id, 'format-part-2-attachment-1');
+});
+
+const SAMPLE_TENDER_FORMAT = `目录
+7 投标文件格式....20
+7.1 商务部分格式....22
+
+## 7 投标文件格式
+
+投标文件包括但不限于本章所述内容，本章提供格式文件的请按格式要求制作。
+
+# 商务技术部分 / 价格部分 / ××× 第×册 / 共×册
+
+## 7.1 商务部分格式
+## 7.1.1 资格性和符合性审查索引表
+## 7.1.2 商务评分标准索引表
+## 7.1.3 投标函
+## 7.1.4 法定代表人资格证明书
+## 7.1.5 授权委托书
+## 7.1.6 投标人基本信息表
+## 7.1.7 资格能力条件要求证明文件
+## 7.1.8 声明函
+## 7.1.9 保密协议
+六、涉嫌发生失泄密事件，乙方应当及时上报并采取相应补救措施，尽全力降
+## 7.1.10 合同主要条款
+## 7.1.11 联合体协议
+7.1.12 商务评审相关附件
+
+商务评审相关附件 1 进度计划安排
+商务评审相关附件 2 售后服务方案
+
+## 7.2 技术部分格式
+## 7.2.1 技术评分标准索引表
+## 7.2.2 技术响应偏离表
+## 7.2.3 产品构成/系统组成一览表
+## 7.2.4 技术方案
+## 7.2.5 技术评审相关附件
+## 7.3 价格部分格式
+## 7.3.1 开标一览表
+## 7.3.2 价格评审相关附件
+价格评审相关附件 1 分项报价表格式
+价格评审相关附件 2 相关价格支撑材料
+7.4 其他
+7.4.1 投标文件封装标记格式
+# 7.4.2 装备采购质疑相关格式要求
+质疑相关附件 1 装备采购质疑书
+质疑相关附件 2 装备采购撤回质疑申请
+## 7.4.3 装备采购投诉相关格式要求
+投诉相关附件 1 装备采购投诉书
+投诉相关附件 2 装备采购撤回投诉申请
+
+## 8 合同条款
+`;
+
+test('extracts official bid-format headings in original order, including 7.4 and named attachments', () => {
+  const headings = extractOfficialBidFormatHeadings(SAMPLE_TENDER_FORMAT);
+  assert.deepEqual(headings.map((item) => item.title), ['商务部分格式', '技术部分格式', '价格部分格式', '其他']);
+  assert.deepEqual(headings[0].children.map((item) => item.title), [
+    '资格性和符合性审查索引表',
+    '商务评分标准索引表',
+    '投标函',
+    '法定代表人资格证明书',
+    '授权委托书',
+    '投标人基本信息表',
+    '资格能力条件要求证明文件',
+    '声明函',
+    '保密协议',
+    '合同主要条款',
+    '联合体协议',
+    '商务评审相关附件',
+  ]);
+  assert.deepEqual(headings[0].children.at(-1)?.children.map((item) => item.title), ['进度计划安排', '售后服务方案']);
+  assert.deepEqual(headings[2].children.map((item) => item.title), ['开标一览表', '价格评审相关附件']);
+  assert.deepEqual(headings[2].children[1].children.map((item) => item.title), ['分项报价表格式', '相关价格支撑材料']);
+  assert.deepEqual(headings[3].children.map((item) => item.title), ['投标文件封装标记格式', '装备采购质疑相关格式要求', '装备采购投诉相关格式要求']);
+  assert.deepEqual(headings[3].children[1].children.map((item) => item.title), ['装备采购质疑书', '装备采购撤回质疑申请']);
+  assert.deepEqual(headings[3].children[2].children.map((item) => item.title), ['装备采购投诉书', '装备采购撤回投诉申请']);
+});
+
+test('locks the visible outline to official format headings and nests fields, sub-tables and attachments', () => {
+  const result = buildOutlineFromFixedFormatHint({
+    documentParts: [
+      {
+        order: 1,
+        title: '商务部分格式',
+        kind: 'business',
+        requiredness: 'required',
+        sourceHint: '7.1 商务部分格式',
+        fields: [{ name: '投标人名称', instruction: '填写企业全称' }, { name: '项目编号', instruction: '填写项目编号' }],
+        tables: [
+          { title: '资格性和符合性审查索引表', source: '7.1.1', row_requirement: '填写页码' },
+          { title: '投标人基本信息表', source: '7.1.6', row_requirement: '填写企业信息' },
+          { title: '承担任务状况', source: '7.1.12 商务评审相关附件4', row_requirement: '填写业绩' },
+        ],
+        nodes: [
+          { title: '投标函', kind: 'fixed_form', instructions: '填写承诺条款', fields: [], tables: [], children: [] },
+          { title: '商务评审相关附件(进度/售后/质保/技术能力/配套能力/其他证明)', kind: 'generated_content', instructions: '格式自拟', fields: [], tables: [], children: [] },
+        ],
+      },
+      {
+        order: 2,
+        title: '技术部分格式',
+        kind: 'technical',
+        requiredness: 'required',
+        sourceHint: '7.2 技术部分格式',
+        fields: [{ name: '页码', instruction: '填写页码' }],
+        tables: [{ title: '技术评分标准索引表', source: '7.2.1' }],
+        nodes: [{ title: '技术方案', kind: 'generated_content', instructions: '编写技术方案', fields: [], tables: [], children: [] }],
+      },
+      {
+        order: 3,
+        title: '价格部分格式',
+        kind: 'price',
+        requiredness: 'required',
+        sourceHint: '7.3 价格部分格式',
+        fields: [],
+        tables: [
+          { title: '开标一览表', source: '7.3.1' },
+          { title: '价格方案汇总表', source: '7.3.2 表1' },
+        ],
+        nodes: [],
+      },
+      {
+        order: 4,
+        title: '封装标记与其他格式要求',
+        kind: 'other',
+        requiredness: 'required',
+        sourceHint: '7.4 其他',
+        fields: [{ name: '密级与保密期限', instruction: '填写密级' }],
+        tables: [],
+        nodes: [{ title: '装备采购质疑书/撤回质疑申请', kind: 'fixed_form', instructions: '', fields: [], tables: [], children: [] }],
+      },
+    ],
+    attachments: [
+      { order: 1, name: '进度计划安排', requiredness: 'conditional', purpose: '商务评分', sourceHint: '7.1.12 商务评审相关附件1', fields: [] },
+      { order: 2, name: '技术评审相关附件', requiredness: 'conditional', purpose: '技术证明', sourceHint: '7.2.5', fields: [] },
+      { order: 3, name: '价格评审相关附件(表1-5及相关支撑材料)', requiredness: 'required', purpose: '报价支撑', sourceHint: '7.3.2', fields: [] },
+    ],
+    globalRequirements: [],
+    unresolvedItems: [],
+  }, { tenderMarkdown: SAMPLE_TENDER_FORMAT });
+
+  assert.deepEqual(result.outline.map((item) => item.title), ['商务部分格式', '技术部分格式', '价格部分格式', '其他']);
+  const visible = collectVisibleOutlineTitles(result.outline);
+  assert.deepEqual(visible.filter((item) => item.depth === 1).map((item) => item.title), ['商务部分格式', '技术部分格式', '价格部分格式', '其他']);
+  assert.deepEqual(visible.filter((item) => item.depth === 2).map((item) => item.title), [
+    '资格性和符合性审查索引表',
+    '商务评分标准索引表',
+    '投标函',
+    '法定代表人资格证明书',
+    '授权委托书',
+    '投标人基本信息表',
+    '资格能力条件要求证明文件',
+    '声明函',
+    '保密协议',
+    '合同主要条款',
+    '联合体协议',
+    '商务评审相关附件',
+    '技术评分标准索引表',
+    '技术响应偏离表',
+    '产品构成/系统组成一览表',
+    '技术方案',
+    '技术评审相关附件',
+    '开标一览表',
+    '价格评审相关附件',
+    '投标文件封装标记格式',
+    '装备采购质疑相关格式要求',
+    '装备采购投诉相关格式要求',
+  ]);
+  const business = result.outline[0];
+  const businessChildren = business.children as Array<Record<string, unknown>>;
+  const hiddenFields = businessChildren.filter((item) => item.hiddenFromOutline === true);
+  assert.deepEqual(hiddenFields.map((item) => item.title), ['投标人名称', '项目编号']);
+  const attachments = businessChildren.find((item) => String(item.title).startsWith('商务评审相关附件'));
+  const attachmentChildren = (attachments?.children as Array<Record<string, unknown>> || []).map((item) => item.title);
+  assert.ok(attachmentChildren.includes('进度计划安排'));
+  assert.ok(attachmentChildren.includes('承担任务状况'));
+  assert.ok(((attachments?.children as Array<Record<string, unknown>>) || []).every((item) => item.hiddenFromOutline !== true || ['投标人名称', '项目编号'].includes(String(item.title))));
+  assert.ok(visible.some((item) => item.title === '分项报价表格式'));
+  assert.ok(visible.some((item) => item.title === '装备采购质疑书'));
+  assert.ok(!visible.some((item) => ['投标人名称', '项目编号', '密级与保密期限', '附件'].includes(item.title)));
+  const priceAttachments = (result.outline[2].children as Array<Record<string, unknown>>).find((item) => String(item.title).includes('价格评审相关附件'));
+  assert.ok(((priceAttachments?.children as Array<Record<string, unknown>>) || []).some((item) => item.title === '价格方案汇总表'));
+});

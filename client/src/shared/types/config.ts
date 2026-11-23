@@ -1,6 +1,5 @@
-export type TextModelProvider = 'jinlong' | 'volcengine' | 'deepseek' | 'agnes' | 'custom';
-export type LegacyTextModelProvider = 'longcat';
-export type ConfiguredTextModelProvider = TextModelProvider | LegacyTextModelProvider;
+export type TextModelProvider = 'deepseek' | 'custom';
+export type ConfiguredTextModelProvider = TextModelProvider;
 export type AiRequestMode = 'normal' | 'stream';
 export type UpdateChannel = 'github' | 'cloudflare';
 
@@ -13,7 +12,7 @@ export interface TextModelConfig {
   request_mode: AiRequestMode;
 }
 
-export type TextModelProfiles = Record<TextModelProvider, TextModelConfig> & Partial<Record<LegacyTextModelProvider, TextModelConfig>>;
+export type TextModelProfiles = Record<TextModelProvider, TextModelConfig>;
 
 export interface AiConfig extends TextModelConfig {
   text_model_provider: ConfiguredTextModelProvider;
@@ -40,7 +39,7 @@ export interface ImageModelTestResult {
   mime_type?: string;
 }
 
-export type ImageModelProvider = 'jinlong' | 'volcengine' | 'google-ai-studio' | 'agnes' | 'custom';
+export type ImageModelProvider = 'aliyun' | 'custom';
 export type ImageModelStatus = 'untested' | 'available' | 'unavailable';
 export type ImageModelSize = 'auto' | '512' | '1K' | '2K' | '4K' | '1024x1024' | '1536x1024' | '1024x1536' | '2048x2048' | '2048x1152' | '3840x2160' | '2160x3840';
 
@@ -59,11 +58,16 @@ export interface ImageModelConfig {
 
 export type ImageModelProfiles = Record<ImageModelProvider, ImageModelConfig>;
 
-export type FileParserProvider = 'local' | 'mineru-accurate-api' | 'mineru-agent-api';
+export type FileParserProvider = 'local' | 'mineru';
 
 export interface FileParserConfig {
   provider: FileParserProvider;
   mineru_token?: string;
+  mineru_model?: 'vlm' | 'pipeline';
+  mineru_ocr?: boolean;
+  mineru_formula?: boolean;
+  mineru_table?: boolean;
+  mineru_language?: string;
 }
 
 export interface AgentModeScenariosConfig {
@@ -79,6 +83,7 @@ export interface ClientConfig extends AiConfig {
   gpu_hardware_acceleration_enabled?: boolean;
   gpu_hardware_acceleration_configured?: boolean;
   export_format?: import('./exportFormat').ExportFormatConfig;
+  default_export_template_id?: string | null;
   developer_mode?: boolean;
   developer_token_stats_auto_open?: boolean;
   activeProjectId?: number | null;

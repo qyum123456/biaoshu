@@ -3,9 +3,12 @@ import { FloatingToolbar, InputWithAction, useToast } from '../../../shared/ui';
 import type { FloatingToolbarGroup } from '../../../shared/ui';
 import { useSystemSettings, useSaveSystemSettings } from '../../../shared/api/system-settings';
 import { useAuth } from '../../../shared/api/auth';
+import { useTheme } from '../../../shared/theme/ThemeProvider';
+import type { ThemeMode } from '../../../shared/theme/theme';
+import { readSidebarLayout, writeSidebarLayout, SIDEBAR_LAYOUT_EVENT, type SidebarLayout } from '../../../shared/ui/sidebarLayout';
 import { useAgentStatus, useRunAgentSelfCheck, useRestartAgent, agentPhaseMeta, agentStepStatusMeta, type AgentSelfCheckReport } from '../../../shared/api/agent';
 import logoUrl from '../../../../assets/icon_256.png';
-import type { AgentModeScenariosConfig, AiRequestMode, ClientConfig, ConfiguredTextModelProvider, FileParserProvider, ImageModelConfig, ImageModelProfiles, ImageModelProvider, ImageModelSize, ImageModelStatus, TextModelConfig, TextModelProfiles, TextModelProvider, UpdateChannel } from '../../../shared/types';
+import type { AgentModeScenariosConfig, AiRequestMode, ClientConfig, FileParserConfig, FileParserProvider, ImageModelConfig, ImageModelProfiles, ImageModelProvider, ImageModelSize, ImageModelStatus, TextModelConfig, TextModelProfiles, TextModelProvider, UpdateChannel } from '../../../shared/types';
 import type { SettingsPageState } from '../types';
 import { AiDiagnosticsPanel } from '../components/AiDiagnosticsPanel';
 
@@ -30,11 +33,6 @@ const agentSelfCheckStatusMeta: Record<AgentSelfCheckUiStatus, { label: string; 
   error: { label: '异常', description: '智能体链路自检失败，请查看下方错误详情。' },
 };
 
-const updateChannelOptions: Array<{ value: UpdateChannel; label: string; description: string }> = [
-  { value: 'github', label: 'GitHub', description: '使用 GitHub Release 检查和下载更新' },
-  { value: 'cloudflare', label: 'Cloudflare', description: '使用 Cloudflare R2 镜像检查和下载更新' },
-];
-
 const defaultAgentModeScenarios: AgentModeScenariosConfig = {
   existing_plan_expansion_original_outline_extraction: true,
 };
@@ -52,10 +50,7 @@ function normalizeAgentModeScenarios(value?: Partial<AgentModeScenariosConfig>):
 }
 
 const textModelProviders: Array<{ value: TextModelProvider; label: string }> = [
-  { value: 'jinlong', label: '金龙中转站【推荐】' },
-  { value: 'volcengine', label: '火山方舟' },
   { value: 'deepseek', label: 'DeepSeek' },
-  { value: 'agnes', label: 'Agnes AI' },
   { value: 'custom', label: '自定义' },
 ];
 
@@ -68,21 +63,18 @@ const DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT = 400000;
 const DEFAULT_TEXT_CONCURRENCY_LIMIT = 10;
 const DEFAULT_TEXT_REQUEST_QUEUE_LIMIT = 24;
 
-const textProviderDefaults: Record<ConfiguredTextModelProvider, TextModelConfig> = {
-  jinlong: { api_key: '', base_url: 'https://jlaudeapi.com/v1', model_name: 'gpt-3.5-turbo', context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT, concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT, request_mode: 'stream' },
-  volcengine: { api_key: '', base_url: 'https://ark.cn-beijing.volces.com/api/v3', model_name: '', context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT, concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT, request_mode: 'stream' },
-  deepseek: { api_key: '', base_url: 'https://api.deepseek.com', model_name: '', context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT, concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT, request_mode: 'stream' },
-  longcat: { api_key: '', base_url: 'https://api.longcat.chat/openai/v1', model_name: '', context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT, concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT, request_mode: 'stream' },
-  agnes: { api_key: '', base_url: 'https://apihub.agnes-ai.com/v1', model_name: '', context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT, concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT, request_mode: 'stream' },
+const textProviderDefaults: Record<TextModelProvider, TextModelConfig> = {
+  deepseek: { api_key: '', base_url: 'https://api.deepseek.com', model_name: 'deepseek-chat', context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT, concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT, request_mode: 'stream' },
   custom: { api_key: '', base_url: '', model_name: '', context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT, concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT, request_mode: 'stream' },
 };
 
-const textProviderApiKeyUrls: Partial<Record<ConfiguredTextModelProvider, string>> = {
-  jinlong: 'https://s.markup.com.cn/jl',
-  volcengine: 'https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey',
+const textProviderApiKeyUrls: Partial<Record<TextModelProvider, string>> = {
   deepseek: 'https://platform.deepseek.com/api_keys',
-  agnes: 'https://platform.agnes-ai.com/settings/apiKeys',
 };
+
+function normalizeTextProvider(provider?: string): TextModelProvider {
+  return provider === 'custom' ? 'custom' : 'deepseek';
+}
 
 function createDefaultTextModelProfiles(): TextModelProfiles {
   return textModelProviders.reduce((profiles, provider) => ({
@@ -128,33 +120,28 @@ function parseTextRequestQueueLimitInput(value: string): number | '' {
   return Number.isFinite(number) ? Math.max(1, Math.round(number)) : '';
 }
 
-function normalizeTextModelProfile(provider: ConfiguredTextModelProvider, profile?: Partial<TextModelConfig>): TextModelConfig {
-  const defaults = textProviderDefaults[provider];
-  const baseUrl = provider === 'custom' ? profile?.base_url ?? defaults.base_url : defaults.base_url;
+function normalizeTextModelProfile(provider: string | undefined, profile?: Partial<TextModelConfig>): TextModelConfig {
+  const normalizedProvider = normalizeTextProvider(provider);
+  const defaults = textProviderDefaults[normalizedProvider];
+  const source = normalizedProvider === provider ? profile : undefined;
+  const baseUrl = normalizedProvider === 'custom' ? source?.base_url ?? defaults.base_url : defaults.base_url;
   return {
-    api_key: profile?.api_key ?? defaults.api_key,
+    api_key: source?.api_key ?? defaults.api_key,
     base_url: baseUrl,
-    model_name: profile?.model_name ?? defaults.model_name,
-    context_length_limit: normalizeTextContextLengthLimit(profile?.context_length_limit ?? defaults.context_length_limit),
-    concurrency_limit: normalizeTextConcurrencyLimit(profile?.concurrency_limit ?? defaults.concurrency_limit),
-    request_mode: normalizeAiRequestMode(profile?.request_mode ?? defaults.request_mode),
+    model_name: source?.model_name ?? defaults.model_name,
+    context_length_limit: normalizeTextContextLengthLimit(source?.context_length_limit ?? defaults.context_length_limit),
+    concurrency_limit: normalizeTextConcurrencyLimit(source?.concurrency_limit ?? defaults.concurrency_limit),
+    request_mode: normalizeAiRequestMode(source?.request_mode ?? defaults.request_mode),
   };
 }
 
 function normalizeTextModelProfiles(
-  profiles?: Partial<Record<ConfiguredTextModelProvider, TextModelConfig>>,
-  activeProvider?: ConfiguredTextModelProvider,
+  profiles?: Partial<Record<string, Partial<TextModelConfig> | undefined>>,
 ): TextModelProfiles {
-  const nextProfiles = textModelProviders.reduce((normalizedProfiles, provider) => ({
+  return textModelProviders.reduce((normalizedProfiles, provider) => ({
     ...normalizedProfiles,
     [provider.value]: normalizeTextModelProfile(provider.value, profiles?.[provider.value]),
   }), {} as TextModelProfiles);
-
-  if (activeProvider === 'longcat' || profiles?.longcat) {
-    nextProfiles.longcat = normalizeTextModelProfile('longcat', profiles?.longcat);
-  }
-
-  return nextProfiles;
 }
 
 function textProfileFromState(textModel: SettingsPageState['textModel']): TextModelConfig {
@@ -169,11 +156,8 @@ function textProfileFromState(textModel: SettingsPageState['textModel']): TextMo
 }
 
 const imageProviders: Array<{ value: ImageModelProvider; label: string }> = [
-  { value: 'jinlong', label: '金龙中转站【推荐】' },
-  { value: 'volcengine', label: '火山方舟' },
-  { value: 'google-ai-studio', label: 'Google AI Studio' },
-  { value: 'agnes', label: 'Agnes AI' },
-  { value: 'custom', label: '自定义 OpenAI-like' },
+  { value: 'aliyun', label: '阿里' },
+  { value: 'custom', label: '自定义' },
 ];
 
 const DEFAULT_IMAGE_CONCURRENCY_LIMIT = 2;
@@ -189,69 +173,28 @@ const openAICompatibleImageSizeOptions: Array<{ value: ImageModelSize; label: st
   { value: '2160x3840', label: '2160×3840（4K 竖图）' },
 ];
 
-const googleImageSizeOptions: Array<{ value: ImageModelSize; label: string }> = [
-  { value: '512', label: '512' },
-  { value: '1K', label: '1K' },
-  { value: '2K', label: '2K' },
-  { value: '4K', label: '4K' },
-];
+function getImageSizeOptions(_provider: ImageModelProvider) {
+  return openAICompatibleImageSizeOptions;
+}
 
-function getImageSizeOptions(provider: ImageModelProvider) {
-  return provider === 'google-ai-studio' ? googleImageSizeOptions : openAICompatibleImageSizeOptions;
+function normalizeImageProvider(provider?: string): ImageModelProvider {
+  return provider === 'custom' ? 'custom' : 'aliyun';
 }
 
 function normalizeImageSize(provider: ImageModelProvider, value?: string): ImageModelSize {
   const options = getImageSizeOptions(provider);
   const candidate = String(value || '').trim() as ImageModelSize;
-  return options.some((option) => option.value === candidate)
-    ? candidate
-    : provider === 'google-ai-studio' ? '1K' : '1024x1024';
+  return options.some((option) => option.value === candidate) ? candidate : '1024x1024';
 }
 
 const imageProviderDefaults: ImageModelProfiles = {
-  jinlong: {
-    provider: 'jinlong',
-    base_url: 'https://img-api.jlaudeapi.com/v1',
+  aliyun: {
+    provider: 'aliyun',
+    base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     api_key: '',
-    model_name: 'gpt-image-2',
+    model_name: 'qwen-image-plus',
     image_size: '1024x1024',
     request_mode: 'normal',
-    concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
-    status: 'untested',
-    tested_at: '',
-    last_error: '',
-  },
-  volcengine: {
-    provider: 'volcengine',
-    base_url: 'https://ark.cn-beijing.volces.com/api/v3',
-    api_key: '',
-    model_name: '',
-    image_size: '1024x1024',
-    request_mode: 'stream',
-    concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
-    status: 'untested',
-    tested_at: '',
-    last_error: '',
-  },
-  'google-ai-studio': {
-    provider: 'google-ai-studio',
-    base_url: 'https://generativelanguage.googleapis.com/v1beta',
-    api_key: '',
-    model_name: 'gemini-3.1-flash-image-preview',
-    image_size: '1K',
-    request_mode: 'stream',
-    concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
-    status: 'untested',
-    tested_at: '',
-    last_error: '',
-  },
-  agnes: {
-    provider: 'agnes',
-    base_url: 'https://apihub.agnes-ai.com/v1',
-    api_key: '',
-    model_name: '',
-    image_size: '1024x1024',
-    request_mode: 'stream',
     concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
     status: 'untested',
     tested_at: '',
@@ -272,51 +215,33 @@ const imageProviderDefaults: ImageModelProfiles = {
 };
 
 const imageProviderApiKeyUrls: Record<ImageModelProvider, string> = {
-  jinlong: 'https://s.markup.com.cn/jl',
-  volcengine: 'https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey',
-  'google-ai-studio': 'https://aistudio.google.com/api-keys',
-  agnes: 'https://platform.agnes-ai.com/settings/apiKeys',
+  aliyun: 'https://bailian.console.aliyun.com/?tab=model#/api-key',
   custom: '',
 };
 
 const imageProviderLabels: Record<ImageModelProvider, string> = {
-  jinlong: '金龙中转站',
-  volcengine: '火山方舟',
-  'google-ai-studio': 'Google AI Studio',
-  agnes: 'Agnes AI',
-  custom: '自定义生图服务',
+  aliyun: '阿里',
+  custom: '自定义',
 };
 
 function getImageBaseUrlDescription(provider: ImageModelProvider) {
-  if (provider === 'jinlong') return '金龙中转站 OpenAI 兼容接口地址';
-  if (provider === 'volcengine') return '火山方舟 OpenAI 兼容接口地址';
-  if (provider === 'agnes') return 'Agnes AI OpenAI 兼容接口地址';
   if (provider === 'custom') return '填写兼容 OpenAI /images/generations 的接口地址';
-  return 'Google Gemini API REST 地址';
+  return '阿里云百炼 OpenAI 兼容接口地址';
 }
 
 function getImageApiKeyDescription(provider: ImageModelProvider) {
-  if (provider === 'jinlong') return '用于调用金龙中转站图片生成 API';
-  if (provider === 'volcengine') return '用于调用火山方舟图片生成 API';
-  if (provider === 'agnes') return '用于调用 Agnes AI 图片生成 API';
-  if (provider === 'custom') return '用于调用自定义 OpenAI-like 生图接口';
-  return '用于调用 Google AI Studio Gemini API';
+  if (provider === 'custom') return '用于调用自定义生图接口';
+  return '用于调用阿里云百炼图片生成 API';
 }
 
 function getImageModelDescription(provider: ImageModelProvider) {
-  if (provider === 'jinlong') return '填写金龙中转站已开通的生图模型名称';
-  if (provider === 'volcengine') return '填写火山方舟控制台中已开通的模型或推理接入点 ID';
-  if (provider === 'agnes') return '填写 Agnes AI 已开通的生图模型名称';
   if (provider === 'custom') return '填写自定义接口支持的生图模型名称';
-  return '选择或填写支持图片生成的 Gemini 模型';
+  return '填写百炼已开通的生图模型，例如 qwen-image-plus';
 }
 
 function getImageModelPlaceholder(provider: ImageModelProvider) {
-  if (provider === 'jinlong') return '请输入已开通的生图模型名称';
-  if (provider === 'volcengine') return '请输入已开通的模型或推理接入点 ID';
-  if (provider === 'agnes') return '请输入 Agnes AI 生图模型名称';
-  if (provider === 'custom') return '请输入 OpenAI-like 生图模型名称';
-  return 'gemini-3.1-flash-image-preview';
+  if (provider === 'custom') return '请输入生图模型名称';
+  return 'qwen-image-plus';
 }
 
 function createDefaultImageModelProfiles(): ImageModelProfiles {
@@ -326,20 +251,22 @@ function createDefaultImageModelProfiles(): ImageModelProfiles {
   }), {} as ImageModelProfiles);
 }
 
-function normalizeImageModelProfile(provider: ImageModelProvider, profile?: Partial<ImageModelConfig>): ImageModelConfig {
-  const defaults = imageProviderDefaults[provider];
-  const useProviderDefaultImageModel = provider === 'jinlong' && !String(profile?.model_name ?? '').trim();
+function normalizeImageModelProfile(provider: string | undefined, profile?: Partial<ImageModelConfig>): ImageModelConfig {
+  const normalizedProvider = normalizeImageProvider(provider);
+  const source = normalizedProvider === provider ? profile : undefined;
+  const defaults = imageProviderDefaults[normalizedProvider];
+  const useProviderDefaultImageModel = normalizedProvider === 'aliyun' && !String(source?.model_name ?? '').trim();
   return {
-    provider,
-    base_url: provider === 'custom' ? profile?.base_url ?? defaults.base_url : defaults.base_url,
-    api_key: profile?.api_key ?? defaults.api_key,
-    model_name: useProviderDefaultImageModel ? defaults.model_name : profile?.model_name ?? defaults.model_name,
-    image_size: normalizeImageSize(provider, useProviderDefaultImageModel ? defaults.image_size : profile?.image_size ?? defaults.image_size),
-    request_mode: normalizeAiRequestMode(useProviderDefaultImageModel ? defaults.request_mode : profile?.request_mode ?? defaults.request_mode),
-    concurrency_limit: normalizeImageConcurrencyLimit(profile?.concurrency_limit ?? defaults.concurrency_limit),
-    status: useProviderDefaultImageModel ? defaults.status : profile?.status ?? defaults.status,
-    tested_at: useProviderDefaultImageModel ? defaults.tested_at : profile?.tested_at ?? defaults.tested_at,
-    last_error: useProviderDefaultImageModel ? defaults.last_error : profile?.last_error ?? defaults.last_error,
+    provider: normalizedProvider,
+    base_url: normalizedProvider === 'custom' ? source?.base_url ?? defaults.base_url : defaults.base_url,
+    api_key: source?.api_key ?? defaults.api_key,
+    model_name: useProviderDefaultImageModel ? defaults.model_name : source?.model_name ?? defaults.model_name,
+    image_size: normalizeImageSize(normalizedProvider, useProviderDefaultImageModel ? defaults.image_size : source?.image_size ?? defaults.image_size),
+    request_mode: normalizeAiRequestMode(useProviderDefaultImageModel ? defaults.request_mode : source?.request_mode ?? defaults.request_mode),
+    concurrency_limit: normalizeImageConcurrencyLimit(source?.concurrency_limit ?? defaults.concurrency_limit),
+    status: useProviderDefaultImageModel ? defaults.status : source?.status ?? defaults.status,
+    tested_at: useProviderDefaultImageModel ? defaults.tested_at : source?.tested_at ?? defaults.tested_at,
+    last_error: useProviderDefaultImageModel ? defaults.last_error : source?.last_error ?? defaults.last_error,
   };
 }
 
@@ -413,71 +340,47 @@ function formatImageTestTime(value?: string) {
   return date.toLocaleString('zh-CN', { hour12: false });
 }
 
-const fileParserProviders: Array<{ value: FileParserProvider; label: string }> = [
-  { value: 'local', label: '本地解析' },
-  { value: 'mineru-accurate-api', label: 'MinerU-精准解析 API' },
-  { value: 'mineru-agent-api', label: 'MinerU-Agent 轻量解析 API' },
+function normalizeFileParserProvider(provider?: string): FileParserProvider {
+  return provider === 'mineru' || provider === 'mineru-accurate-api' ? 'mineru' : 'local';
+}
+
+const mineruLanguages = [
+  { value: 'ch', label: '中英文' },
+  { value: 'chinese_cht', label: '繁体中文' },
+  { value: 'en', label: '英文' },
+  { value: 'japan', label: '日文' },
+  { value: 'korean', label: '韩文' },
+  { value: 'latin', label: '拉丁语系' },
+  { value: 'cyrillic', label: '西里尔语系' },
+  { value: 'arabic', label: '阿拉伯语系' },
 ];
 
-const parserOptions = [
-  {
-    title: '本地解析',
-    badge: '推荐默认',
-    tone: 'primary',
-    summary: '覆盖大多数 Word、Excel 和带文字层 PDF，速度快、无调用限制。',
-    items: [
-      ['Token', '无需'],
-      ['解析速度', '快'],
-      ['支持格式', 'pdf、docx、doc、wps、md、xls、xlsx'],
-      ['大小/页数', '无限制'],
-      ['解析质量', '高'],
-      ['扫描件', '不支持'],
-    ],
-  },
-  {
-    title: 'MinerU 精准解析 API',
-    badge: '扫描件兜底',
-    tone: 'accent',
-    summary: '解析质量高，适合本地解析失败或扫描件质量要求高的文档。',
-    items: [
-      ['Token', '需要'],
-      ['解析速度', '慢'],
-      ['支持格式', 'pdf、doc、docx、ppt、pptx、图片、html；xls/xlsx 自动本地解析'],
-      ['大小/页数', '≤ 200MB / ≤ 200 页'],
-      ['解析质量', '高'],
-      ['扫描件', '支持'],
-    ],
-  },
-  {
-    title: 'MinerU-Agent 轻量解析 API',
-    badge: '轻量备用',
-    tone: 'muted',
-    summary: '无需 Token 但存在 IP 限频，适合轻量文档的备用解析。',
-    items: [
-      ['Token', '无需（IP 限频）'],
-      ['解析速度', '中等'],
-      ['支持格式', 'pdf、doc、docx、ppt、pptx、图片；xls/xlsx 自动本地解析'],
-      ['大小/页数', '≤ 10MB / ≤ 20 页'],
-      ['解析质量', '中'],
-      ['扫描件', '质量差'],
-    ],
-  },
-];
+function readFileParser(parser?: Partial<FileParserConfig> | null) {
+  const language = mineruLanguages.some((item) => item.value === parser?.mineru_language)
+    ? parser?.mineru_language || 'ch'
+    : 'ch';
+  return {
+    provider: normalizeFileParserProvider(parser?.provider),
+    mineru_token: parser?.mineru_token || '',
+    mineru_model: parser?.mineru_model === 'pipeline' ? 'pipeline' as const : 'vlm' as const,
+    mineru_ocr: parser?.mineru_ocr !== false,
+    mineru_formula: parser?.mineru_formula !== false,
+    mineru_table: parser?.mineru_table !== false,
+    mineru_language: language,
+  };
+}
 
 const initialState: SettingsPageState = {
   textModel: {
-    provider: 'jinlong',
-    ...textProviderDefaults.jinlong,
+    provider: 'deepseek',
+    ...textProviderDefaults.deepseek,
   },
   textModelProfiles: createDefaultTextModelProfiles(),
   imageModel: {
-    ...imageProviderDefaults.jinlong,
+    ...imageProviderDefaults.aliyun,
   },
   imageModelProfiles: createDefaultImageModelProfiles(),
-  fileParser: {
-    provider: 'local',
-    mineru_token: '',
-  },
+  fileParser: readFileParser(null),
   agentModeScenarios: { ...defaultAgentModeScenarios },
   general: {
     developer_mode: false,
@@ -507,6 +410,17 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
   const { showToast } = useToast();
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
+  const { theme, setTheme } = useTheme();
+  const [sidebarLayout, setSidebarLayout] = useState<SidebarLayout>(() => readSidebarLayout());
+
+  useEffect(() => {
+    const onLayout = (event: Event) => {
+      const next = (event as CustomEvent<SidebarLayout>).detail;
+      if (next === 'classic' || next === 'compact') setSidebarLayout(next);
+    };
+    window.addEventListener(SIDEBAR_LAYOUT_EVENT, onLayout);
+    return () => window.removeEventListener(SIDEBAR_LAYOUT_EVENT, onLayout);
+  }, []);
 
   // 智能体运维：sidecar 状态轮询（仅 agent tab 激活时）+ 自检/重启 mutation。
   // 桌面 bridge 的 window.yibiao.agent.* 在 Web 是 no-op，这里直连 server routes/agent.ts。
@@ -586,8 +500,9 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
         return;
       }
 
-      const textModelProfiles = normalizeTextModelProfiles(config.text_model_profiles, config.text_model_provider);
-      const activeTextProfile = normalizeTextModelProfile(config.text_model_provider, textModelProfiles[config.text_model_provider]);
+      const textProvider = normalizeTextProvider(config.text_model_provider);
+      const textModelProfiles = normalizeTextModelProfiles(config.text_model_profiles);
+      const activeTextProfile = normalizeTextModelProfile(textProvider, textModelProfiles[textProvider]);
       const imageModelProfiles = normalizeImageModelProfiles(config.image_model_profiles);
       const activeImageProfile = normalizeImageModelProfile(config.image_model.provider, config.image_model);
       imageModelProfiles[activeImageProfile.provider] = activeImageProfile;
@@ -595,16 +510,13 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
       setState((prev) => ({
         ...prev,
         textModel: {
-          provider: config.text_model_provider,
+          provider: textProvider,
           ...activeTextProfile,
         },
         textModelProfiles,
         imageModel: activeImageProfile,
         imageModelProfiles,
-        fileParser: {
-          provider: config.file_parser.provider,
-          mineru_token: config.file_parser.mineru_token || '',
-        },
+        fileParser: readFileParser(config.file_parser),
         agentModeScenarios: normalizeAgentModeScenarios(config.agent_mode_scenarios),
         general: {
           developer_mode: Boolean(config.developer_mode),
@@ -651,10 +563,7 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
       request_mode: activeTextProfile.request_mode,
       image_model: activeImageProfile,
       image_model_profiles: imageModelProfiles,
-      file_parser: {
-        provider: state.fileParser.provider,
-        mineru_token: state.fileParser.mineru_token || '',
-      },
+      file_parser: readFileParser(state.fileParser),
       agent_mode_scenarios: state.agentModeScenarios,
       update_channel: state.general.update_channel,
       gpu_hardware_acceleration_enabled: state.general.gpu_hardware_acceleration_enabled,
@@ -740,13 +649,6 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
     setState((prev) => ({
       ...prev,
       general: { ...prev.general, developer_token_stats_auto_open: autoOpen },
-    }));
-  };
-
-  const updateUpdateChannel = (updateChannel: UpdateChannel) => {
-    setState((prev) => ({
-      ...prev,
-      general: { ...prev.general, update_channel: updateChannel },
     }));
   };
 
@@ -979,7 +881,7 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
           [failedImageModel.provider]: failedImageModel,
         },
       };
-      await persistConfig(failedConfig).catch(() => undefined);
+      await Promise.resolve(persistConfig(failedConfig)).catch(() => undefined);
       setState((prev) => ({
         ...prev,
         imageModel: failedConfig.image_model,
@@ -996,16 +898,11 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
   };
 
   const saveFileParserConfig = async () => {
-    await saveClientConfig(createClientConfig());
-  };
-
-  const openConfigFolder = async () => {
-    try {
-      await window.yibiao?.config.openConfigFolder();
-      showToast('已打开配置文件夹', 'success');
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : '打开配置文件夹失败', 'error');
+    if (state.fileParser.provider === 'mineru' && !state.fileParser.mineru_token?.trim()) {
+      showToast('使用 MinerU 时请填写 MinerU Token', 'error');
+      return;
     }
+    await saveClientConfig(createClientConfig());
   };
 
   const fetchTextModels = async () => {
@@ -1042,7 +939,7 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
   const fetchImageModels = async () => {
     try {
       setLoadingModels('image');
-      if (state.imageModel.provider === 'jinlong' || state.imageModel.provider === 'volcengine' || state.imageModel.provider === 'agnes' || state.imageModel.provider === 'custom') {
+      if (state.imageModel.provider === 'aliyun' || state.imageModel.provider === 'custom') {
         const providerLabel = imageProviderLabels[state.imageModel.provider];
         const baseUrl = state.imageModel.provider === 'custom'
           ? state.imageModel.base_url || ''
@@ -1090,32 +987,6 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
         return;
       }
 
-      if (state.imageModel.provider === 'google-ai-studio') {
-        const models = [
-          'gemini-3.1-flash-image-preview',
-          'gemini-3-pro-image-preview',
-          'gemini-2.5-flash-image',
-        ];
-        setImageModels(models);
-        setState((prev) => ({
-          ...prev,
-          ...(() => {
-            const imageModel = models.includes(prev.imageModel.model_name)
-              ? prev.imageModel
-              : resetImageModelStatus({ ...prev.imageModel, model_name: models[0] });
-            return {
-              imageModel,
-              imageModelProfiles: {
-                ...prev.imageModelProfiles,
-                [prev.imageModel.provider]: imageProfileFromState(imageModel),
-              },
-            };
-          })(),
-        }));
-        showToast('已载入 Google AI Studio 生图模型', 'success');
-        return;
-      }
-
       setImageModels([]);
       showToast('该服务商模型列表接口暂未接入。');
     } finally {
@@ -1135,7 +1006,7 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
         text_request_queue_limit: normalizeTextRequestQueueLimit(state.general.text_request_queue_limit),
       }) !== JSON.stringify({
         provider: savedConfig.text_model_provider,
-        profiles: normalizeTextModelProfiles(savedConfig.text_model_profiles, savedConfig.text_model_provider),
+        profiles: normalizeTextModelProfiles(savedConfig.text_model_profiles),
         text_request_queue_limit: normalizeTextRequestQueueLimit(savedConfig.text_request_queue_limit),
       });
     }
@@ -1167,7 +1038,7 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
     }
 
     if (activeTab === 'file-parser') {
-      return JSON.stringify(state.fileParser) !== JSON.stringify(savedConfig.file_parser);
+      return JSON.stringify(readFileParser(state.fileParser)) !== JSON.stringify(readFileParser(savedConfig.file_parser));
     }
 
     if (activeTab === 'agent') {
@@ -1365,7 +1236,7 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
                 type="text"
                 value={draftSystemName}
                 onChange={(e) => { setDraftSystemName(e.target.value); setBasicDirty(true); }}
-                placeholder="易标投标工具箱web版"
+                placeholder="请输入系统名称"
               />
             </div>
             <div className="settings-row">
@@ -1395,42 +1266,35 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
             <div className="settings-row">
               <div className="settings-row-copy">
                 <strong>显示语言</strong>
-                <span>选择界面的显示语言</span>
+                <span>界面文案目前只有简体中文，没有其他语言可切换。</span>
               </div>
-              <select value="zh-CN" disabled>
-                <option value="zh-CN">简体中文</option>
-              </select>
-            </div>
-            <div className="settings-row">
-              <div className="settings-row-copy">
-                <strong>应用主题</strong>
-                <span>切换深色或浅色模式</span>
-              </div>
-              <select value="system" disabled>
-                <option value="system">跟随系统</option>
-              </select>
-            </div>
-            <div className="settings-row">
-              <div className="settings-row-copy">
-                <strong>侧边栏布局</strong>
-                <span>保持当前经典布局，后续可扩展为紧凑布局</span>
-              </div>
-              <select value="classic" disabled>
-                <option value="classic">经典布局</option>
-              </select>
+              <div className="settings-static-value">简体中文</div>
             </div>
             <label className="settings-row">
               <div className="settings-row-copy">
-                <strong>自动更新渠道</strong>
-                <span>{updateChannelOptions.find((option) => option.value === state.general.update_channel)?.description || '选择自动检查更新和下载客户端安装包的来源'}</span>
+                <strong>应用主题</strong>
+                <span>切换深色或浅色模式，与顶栏的主题按钮保持一致</span>
+              </div>
+              <select value={theme} onChange={(event) => setTheme(event.target.value as ThemeMode)}>
+                <option value="light">浅色模式</option>
+                <option value="soc-dark">深色模式</option>
+              </select>
+            </label>
+            <label className="settings-row">
+              <div className="settings-row-copy">
+                <strong>侧边栏布局</strong>
+                <span>经典布局显示菜单文字，紧凑布局只保留图标</span>
               </div>
               <select
-                value={state.general.update_channel}
-                onChange={(event) => updateUpdateChannel(event.target.value as UpdateChannel)}
+                value={sidebarLayout}
+                onChange={(event) => {
+                  const next = event.target.value === 'compact' ? 'compact' : 'classic';
+                  setSidebarLayout(next);
+                  writeSidebarLayout(next);
+                }}
               >
-                {updateChannelOptions.map((option) => (
-                  <option value={option.value} key={option.value}>{option.label}</option>
-                ))}
+                <option value="classic">经典布局</option>
+                <option value="compact">紧凑布局</option>
               </select>
             </label>
             <label className="settings-row">
@@ -1494,17 +1358,6 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
                     </button>
                   </div>
                 </div>
-                <div className="settings-row">
-                  <div className="settings-row-copy">
-                    <strong>配置文件夹</strong>
-                    <span>打开本机配置、工作区缓存和开发者日志所在目录</span>
-                  </div>
-                  <div className="settings-action-cell">
-                    <button type="button" className="inline-action" onClick={openConfigFolder}>
-                      打开配置文件夹
-                    </button>
-                  </div>
-                </div>
               </>
             )}
           </div>
@@ -1527,9 +1380,6 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
                 value={state.textModel.provider}
                 onChange={(event) => updateTextModelProvider(event.target.value as TextModelProvider)}
               >
-                {state.textModel.provider === 'longcat' && (
-                  <option value="longcat" disabled>龙猫（历史配置）</option>
-                )}
                 {textModelProviders.map((provider) => (
                   <option value={provider.value} key={provider.value}>{provider.label}</option>
                 ))}
@@ -1760,7 +1610,7 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
             <label className="settings-row">
               <div className="settings-row-copy">
                 <strong>图片尺寸</strong>
-                <span>{state.imageModel.provider === 'google-ai-studio' ? '使用 Google AI Studio 官方 imageSize 枚举' : '使用 OpenAI Image API 官方常用尺寸枚举'}</span>
+                <span>使用常用图片尺寸。阿里默认走百炼兼容接口，自定义可填写自己的地址。</span>
               </div>
               <select
                 value={normalizeImageSize(state.imageModel.provider, state.imageModel.image_size)}
@@ -1818,66 +1668,149 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
             <span />
             <strong>文件解析配置</strong>
           </div>
-          <div className="settings-list">
-            <label className="settings-row">
-              <div className="settings-row-copy">
-                <strong>文件解析方式</strong>
-                <span>优先使用本地解析，复杂扫描件可尝试 MinerU 精准解析 API</span>
-              </div>
-              <select
-                value={state.fileParser.provider}
-                onChange={(event) => setState((prev) => ({
-                ...prev,
-                fileParser: { ...prev.fileParser, provider: event.target.value as FileParserProvider },
-              }))}
-            >
-              {fileParserProviders.map((provider) => (
-                  <option value={provider.value} key={provider.value}>{provider.label}</option>
-                ))}
-              </select>
-            </label>
-            {state.fileParser.provider === 'mineru-accurate-api' && (
-              <label className="settings-row">
-                <div className="settings-row-copy">
-                  <strong>MinerU Token</strong>
-                  <span>仅精准解析 API 需要 Token；轻量解析和本地解析无需填写</span>
-                </div>
-                <input
-                  type="password"
-                  value={state.fileParser.mineru_token || ''}
-                  placeholder="请输入 MinerU Token"
-                  onChange={(event) => setState((prev) => ({
-                    ...prev,
-                    fileParser: { ...prev.fileParser, mineru_token: event.target.value },
-                  }))}
-                />
-              </label>
-            )}
-          </div>
-
-          <div className="parser-compare">
-            {parserOptions.map((option) => (
-              <article className={`parser-card parser-card-${option.tone}`} key={option.title}>
+          <div className="parser-layout">
+            <div className="parser-compare">
+              <button
+                type="button"
+                className={`parser-card${state.fileParser.provider === 'local' ? ' is-selected' : ''}`}
+                onClick={() => setState((prev) => ({ ...prev, fileParser: { ...prev.fileParser, provider: 'local' } }))}
+              >
                 <div className="parser-card-head">
-                  <div>
-                    <strong>{option.title}</strong>
-                    <p>{option.summary}</p>
-                  </div>
-                  <span>{option.badge}</span>
+                  <strong>本地解析</strong>
+                  <span>默认</span>
                 </div>
-                <dl className="parser-metrics">
-                  {option.items.map(([label, value]) => (
-                    <div key={`${option.title}-${label}`}>
-                      <dt>{label}</dt>
-                      <dd>{value}</dd>
-                    </div>
-                  ))}
-                </dl>
-              </article>
-            ))}
-          </div>
-          <div className="parser-note">
-            招标文件大多数是 Word 或 Word 导出的带文字层 PDF，本地解析可以适应 95% 以上的情况；如果解析失败，再尝试 MinerU 精准解析 API。
+                <p>Word、Excel 和带文字层的 PDF。速度快，不需要 Token。</p>
+                <ul className="parser-facts">
+                  <li><span>速度</span><b>快</b></li>
+                  <li><span>Token</span><b>不需要</b></li>
+                  <li><span>体积</span><b>不限</b></li>
+                  <li><span>扫描件</span><b>不支持</b></li>
+                </ul>
+                <small>PDF、Word、WPS、Excel、Markdown</small>
+              </button>
+              <button
+                type="button"
+                className={`parser-card parser-card-accent${state.fileParser.provider === 'mineru' ? ' is-selected' : ''}`}
+                onClick={() => setState((prev) => ({ ...prev, fileParser: { ...prev.fileParser, provider: 'mineru' } }))}
+              >
+                <div className="parser-card-head">
+                  <strong>MinerU</strong>
+                  <span>扫描件</span>
+                </div>
+                <p>复杂版式和扫描件。需要 Token，单文件不超过 200MB、200 页。</p>
+                <ul className="parser-facts">
+                  <li><span>速度</span><b>较慢</b></li>
+                  <li><span>Token</span><b>需要</b></li>
+                  <li><span>上限</span><b>200MB / 200页</b></li>
+                  <li><span>扫描件</span><b>支持</b></li>
+                </ul>
+                <small>PDF、Word、PPT、图片、HTML。Excel 仍走本地解析。</small>
+              </button>
+            </div>
+
+            {state.fileParser.provider === 'mineru' && (
+              <div className="mineru-options">
+                <label className="settings-row">
+                  <div className="settings-row-copy">
+                    <strong>MinerU Token</strong>
+                    <span>在 mineru.net 的 API 管理页创建</span>
+                  </div>
+                  <input
+                    type="password"
+                    value={state.fileParser.mineru_token || ''}
+                    placeholder="请输入 MinerU Token"
+                    onChange={(event) => setState((prev) => ({
+                      ...prev,
+                      fileParser: { ...prev.fileParser, mineru_token: event.target.value },
+                    }))}
+                  />
+                </label>
+                <label className="settings-row">
+                  <div className="settings-row-copy">
+                    <strong>解析模型</strong>
+                    <span>VLM 精度更高；Pipeline 更快</span>
+                  </div>
+                  <select
+                    value={state.fileParser.mineru_model}
+                    onChange={(event) => setState((prev) => ({
+                      ...prev,
+                      fileParser: { ...prev.fileParser, mineru_model: event.target.value === 'pipeline' ? 'pipeline' : 'vlm' },
+                    }))}
+                  >
+                    <option value="vlm">VLM（推荐）</option>
+                    <option value="pipeline">Pipeline</option>
+                  </select>
+                </label>
+                <label className="settings-row">
+                  <div className="settings-row-copy">
+                    <strong>文档语言</strong>
+                    <span>影响 OCR 识别，中文标书用中英文即可</span>
+                  </div>
+                  <select
+                    value={state.fileParser.mineru_language}
+                    onChange={(event) => setState((prev) => ({
+                      ...prev,
+                      fileParser: { ...prev.fileParser, mineru_language: event.target.value },
+                    }))}
+                  >
+                    {mineruLanguages.map((item) => (
+                      <option value={item.value} key={item.value}>{item.label}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="settings-row">
+                  <div className="settings-row-copy">
+                    <strong>开启 OCR</strong>
+                    <span>扫描件和图片需要打开</span>
+                  </div>
+                  <span className="yb-switch-control">
+                    <input
+                      type="checkbox"
+                      checked={state.fileParser.mineru_ocr !== false}
+                      onChange={(event) => setState((prev) => ({
+                        ...prev,
+                        fileParser: { ...prev.fileParser, mineru_ocr: event.target.checked },
+                      }))}
+                    />
+                    <span className="yb-switch-track" aria-hidden="true"><span className="yb-switch-thumb" /></span>
+                  </span>
+                </label>
+                <label className="settings-row">
+                  <div className="settings-row-copy">
+                    <strong>识别公式</strong>
+                    <span>关闭后公式按普通文字处理</span>
+                  </div>
+                  <span className="yb-switch-control">
+                    <input
+                      type="checkbox"
+                      checked={state.fileParser.mineru_formula !== false}
+                      onChange={(event) => setState((prev) => ({
+                        ...prev,
+                        fileParser: { ...prev.fileParser, mineru_formula: event.target.checked },
+                      }))}
+                    />
+                    <span className="yb-switch-track" aria-hidden="true"><span className="yb-switch-thumb" /></span>
+                  </span>
+                </label>
+                <label className="settings-row">
+                  <div className="settings-row-copy">
+                    <strong>识别表格</strong>
+                    <span>招标文件里的表格建议保持打开</span>
+                  </div>
+                  <span className="yb-switch-control">
+                    <input
+                      type="checkbox"
+                      checked={state.fileParser.mineru_table !== false}
+                      onChange={(event) => setState((prev) => ({
+                        ...prev,
+                        fileParser: { ...prev.fileParser, mineru_table: event.target.checked },
+                      }))}
+                    />
+                    <span className="yb-switch-track" aria-hidden="true"><span className="yb-switch-thumb" /></span>
+                  </span>
+                </label>
+              </div>
+            )}
           </div>
         </section>
       )}

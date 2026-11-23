@@ -36,6 +36,7 @@ export interface QueueStatus {
 export function createAiRequestQueue(options: AiRequestQueueOptions = {}) {
   let activeCount = 0;
   const queue: any[] = [];
+  const activeJobs = new Set<any>();
   const retryingJobs = new Set<any>();
   const pausedScopes = new Set<string>();
   const getLimit = typeof options.getLimit === 'function'
@@ -83,14 +84,19 @@ export function createAiRequestQueue(options: AiRequestQueueOptions = {}) {
   }
 
   async function runJob(job: any): Promise<void> {
+    const controller = new AbortController();
+    job.controller = controller;
+    activeJobs.add(job);
     try {
       if (rejectIfPaused(job)) {
         return;
       }
-      const result = await job.runner({ attempt: job.attempts, maxAttempts: AI_REQUEST_MAX_ATTEMPTS });
+      const result = await job.runner({ attempt: job.attempts, maxAttempts: AI_REQUEST_MAX_ATTEMPTS, signal: controller.signal });
       job.resolve(result);
     } catch (error: any) {
-      if (isRetryableAiRequestError(error) && job.attempts < AI_REQUEST_MAX_ATTEMPTS) {
+      if (pausedScopes.has(job.scopeId)) {
+        job.reject(createQueueScopePausedError());
+      } else if (isRetryableAiRequestError(error) && job.attempts < AI_REQUEST_MAX_ATTEMPTS) {
         job.attempts += 1;
         job.lastError = error;
         scheduleRetry(job);
@@ -98,12 +104,14 @@ export function createAiRequestQueue(options: AiRequestQueueOptions = {}) {
         job.reject(error);
       }
     } finally {
+      activeJobs.delete(job);
+      job.controller = null;
       activeCount = Math.max(0, activeCount - 1);
       pump();
     }
   }
 
-  function enqueue<T>(runner: (ctx: { attempt: number; maxAttempts: number }) => Promise<T>, options: { scopeId?: string; queueScopeId?: string } = {}): Promise<T> {
+  function enqueue<T>(runner: (ctx: { attempt: number; maxAttempts: number; signal: AbortSignal }) => Promise<T>, options: { scopeId?: string; queueScopeId?: string } = {}): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const job = {
         runner,
@@ -147,6 +155,11 @@ export function createAiRequestQueue(options: AiRequestQueueOptions = {}) {
         job.retryTimer = null;
       }
       job.reject(createQueueScopePausedError());
+      discarded += 1;
+    }
+    for (const job of activeJobs) {
+      if (job.scopeId !== normalizedScopeId || !job.controller || job.controller.signal.aborted) continue;
+      job.controller.abort(createQueueScopePausedError());
       discarded += 1;
     }
     return discarded;

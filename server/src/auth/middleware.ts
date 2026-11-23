@@ -61,12 +61,45 @@ export async function verifyToken(req: FastifyRequest, reply: FastifyReply): Pro
     reply.code(401).send({ error: '未登录' });
     return;
   }
+  let payload: JwtPayload;
   try {
-    const payload = verifyAccessToken(header.slice(7));
-    (req as FastifyRequest & { user: JwtPayload }).user = payload;
+    payload = verifyAccessToken(header.slice(7));
   } catch {
     reply.code(401).send({ error: 'token 无效或已过期' });
+    return;
   }
+
+  const prisma = (req.server as FastifyRequest['server'] & { prisma?: PrismaClient }).prisma;
+  if (!prisma) {
+    req.log.error('Prisma client is unavailable during authentication');
+    reply.code(503).send({ error: '认证服务暂不可用' });
+    return;
+  }
+
+  let user;
+  try {
+    user = await prisma.user.findUnique({
+      where: { id: payload.id },
+      select: { id: true, username: true, role: true, status: true, mustChangePassword: true },
+    });
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+      ? error.code
+      : 'unknown';
+    req.log.error({ code }, 'Failed to load current user during authentication');
+    reply.code(503).send({ error: '认证服务暂不可用' });
+    return;
+  }
+  if (!user || user.status !== 'active' || user.mustChangePassword) {
+    reply.code(401).send({ error: '账号不可用，请重新登录' });
+    return;
+  }
+  (req as FastifyRequest & { user: JwtPayload }).user = {
+    id: user.id,
+    username: user.username,
+    role: user.role,
+    purpose: 'access',
+  };
 }
 
 // 携带 projectId 的请求类型（requireProject 成功后挂载）。

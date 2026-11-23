@@ -14,8 +14,8 @@ export interface CollectedImports {
   officeMissing: boolean;
 }
 
-export async function collectParsedImports(req: FastifyRequest): Promise<CollectedImports> {
-  const docs: ParsedImport[] = [];
+export async function collectParsedImports(req: FastifyRequest, options: { retainDocxSource?: boolean } = {}): Promise<CollectedImports> {
+  const uploads: Array<{ fileName: string; tmpDir: string; tmpPath: string; sourceFileBuffer?: Buffer }> = [];
   const errors: string[] = [];
   let officeMissing = false;
   for await (const part of req.files()) {
@@ -26,16 +26,41 @@ export async function collectParsedImports(req: FastifyRequest): Promise<Collect
     try {
       const buffer = await part.toBuffer();
       await fs.writeFile(tmpPath, buffer);
-      const result = await parseDocument(tmpPath);
-      docs.push({ fileName, ...result });
+      uploads.push({
+        fileName,
+        tmpDir,
+        tmpPath,
+        ...(options.retainDocxSource && ext === '.docx' ? { sourceFileBuffer: buffer } : {}),
+      });
     } catch (error) {
       if (isLibreOfficeMissingError(error)) officeMissing = true;
       errors.push(`${fileName}: ${error instanceof Error ? error.message : String(error)}`);
-    } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     }
   }
-  return { docs, errors, officeMissing };
+  // Multipart ingestion is sequential, but conversion is independent. Use a
+  // small worker pool so multiple files do not wait in series or overload parsers.
+  const parsed: Array<ParsedImport | null> = new Array(uploads.length).fill(null);
+  const parseErrors: Array<string | null> = new Array(uploads.length).fill(null);
+  let nextUpload = 0;
+  const parseWorker = async () => {
+    while (nextUpload < uploads.length) {
+      const index = nextUpload++;
+      const { fileName, tmpDir, tmpPath, sourceFileBuffer } = uploads[index];
+      try {
+        const result = await parseDocument(tmpPath);
+        parsed[index] = { fileName, ...result, ...(sourceFileBuffer ? { sourceFileBuffer } : {}) };
+      } catch (error) {
+        if (isLibreOfficeMissingError(error)) officeMissing = true;
+        parseErrors[index] = `${fileName}: ${error instanceof Error ? error.message : String(error)}`;
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(3, uploads.length) }, parseWorker));
+  errors.push(...parseErrors.filter((error): error is string => Boolean(error)));
+  return { docs: parsed.filter((doc): doc is ParsedImport => Boolean(doc)), errors, officeMissing };
 }
 
 export interface RawUpload {

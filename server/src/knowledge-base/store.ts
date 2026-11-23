@@ -531,7 +531,7 @@ export function createKnowledgeBaseStore(prisma: PrismaClient) {
     if (!folder) throw new Error('知识库文件夹不存在');
     const childDocs = await prisma.knowledgeDocument.findMany({
       where: { folderId },
-      select: { documentId: true, fileName: true },
+      select: { documentId: true, documentDir: true, fileName: true },
     });
     await prisma.$transaction(async (client) => {
       for (const doc of childDocs) {
@@ -539,16 +539,17 @@ export function createKnowledgeBaseStore(prisma: PrismaClient) {
       }
       await client.knowledgeFolder.delete({ where: { folderId } });
     });
+    await Promise.all(childDocs.map((doc) => fs.rm(kb.resolve(doc.documentDir), { recursive: true, force: true }).catch(() => undefined)));
     return { success: true, message: `已删除文件夹“${folder.name}”及 ${childDocs.length} 个文档` };
   }
 
   async function deleteDocument(documentId: string): Promise<{ success: true; message: string }> {
     const row = await getDocumentRow(documentId);
-    // FS 级联：删整个 document_dir（source<ext>/content.md/...，桌面同名行为）。
-    await fs.rm(kb.resolve(row.documentDir), { recursive: true, force: true }).catch(() => undefined);
     await prisma.$transaction(async (client) => {
       await cascadeDeleteDocument(documentId, client);
     });
+    // 先提交数据库删除，再清理文件；磁盘清理失败只会留下可再次清理的孤儿目录，不会留下失效记录。
+    await fs.rm(kb.resolve(row.documentDir), { recursive: true, force: true }).catch(() => undefined);
     return { success: true, message: `已删除文档“${row.fileName}”` };
   }
 
@@ -667,6 +668,37 @@ export function createKnowledgeBaseStore(prisma: PrismaClient) {
   async function readMarkdown(documentId: string): Promise<string> {
     const row = await getDocumentRow(documentId);
     return readMarkdownByPath(row.markdownPath);
+  }
+
+  async function readSourceFile(documentId: string): Promise<{ absolutePath: string; fileName: string; extension: string }> {
+    const row = await getDocumentRow(documentId);
+    const absolutePath = path.resolve(kb.resolve(row.sourcePath));
+    assertInsideKnowledgeRoot(absolutePath);
+    await fs.access(absolutePath);
+    return {
+      absolutePath,
+      fileName: row.fileName,
+      extension: (row.sourceExtension || path.extname(row.fileName) || '').toLowerCase(),
+    };
+  }
+
+  async function readImageFile(documentId: string, imageName: string): Promise<{ absolutePath: string; fileName: string }> {
+    const row = await getDocumentRow(documentId);
+    const fileName = path.basename(imageName);
+    if (!fileName || fileName !== imageName || fileName.includes('..')) {
+      throw new Error('图片不存在');
+    }
+    const absolutePath = path.resolve(kb.resolve(path.join(path.dirname(row.markdownPath), 'images', fileName)));
+    assertInsideKnowledgeRoot(absolutePath);
+    await fs.access(absolutePath);
+    return { absolutePath, fileName };
+  }
+
+  function assertInsideKnowledgeRoot(absolutePath: string): void {
+    const root = path.resolve(kb.kbRoot);
+    if (absolutePath !== root && !absolutePath.startsWith(root + path.sep)) {
+      throw new Error('文件路径无效');
+    }
   }
 
   async function readItems(documentId: string): Promise<Array<{ id: string; title: string; resume: string; content: string; source_block_ids: string[]; source_file?: string }>> {
@@ -1019,6 +1051,8 @@ export function createKnowledgeBaseStore(prisma: PrismaClient) {
     updateMarkdownMetadata,
     readMarkdown,
     readMarkdownByPath,
+    readSourceFile,
+    readImageFile,
     getDocumentStep,
     saveDocumentStep,
     clearDocumentProcessingFromStep,

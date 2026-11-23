@@ -53,11 +53,11 @@ interface DuplicateCheckWorkspaceStore {
   updateDuplicateCheck(partial: Record<string, any>): Promise<Record<string, any>>;
 }
 
-const developerLogger = { write() {} };
+const developerLogger = { write(_event: string, _details: Record<string, unknown>) {} };
 
 type SectionKey = 'metadataAnalysis' | 'outlineAnalysis' | 'contentAnalysis' | 'imageAnalysis';
-type Notify = (state: Record<string, any>) => Promise<void>;
-type IsCurrent = () => Promise<boolean>;
+type Notify = (...args: any[]) => Promise<void>;
+type IsCurrent = (...args: any[]) => Promise<boolean>;
 
 function createInitialAnalysis(signature: string, bidFiles: DuplicateFile[]) {
   const total = bidFiles.length;

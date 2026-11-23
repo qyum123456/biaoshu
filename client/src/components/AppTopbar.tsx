@@ -19,7 +19,7 @@ function AppTopbar({ showThemeToggle = false }: AppTopbarProps) {
   const { theme, toggleTheme } = useTheme();
   const { data: systemSettings } = useSystemSettings();
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const systemName = systemSettings?.systemName || '易标投标工具箱web版';
+  const systemName = systemSettings?.systemName || '中科思创';
   const logoSrc = systemSettings?.logoDataUrl || logoUrl;
 
   // 浏览器标签标题跟随系统名（DB 可配）。未登录态在 LoginPage 同步。

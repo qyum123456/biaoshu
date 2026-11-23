@@ -43,6 +43,10 @@ http.interceptors.request.use((config) => {
 http.interceptors.response.use(
   (res) => res,
   (error) => {
+    const serverMessage = error?.response?.data?.error;
+    if (typeof serverMessage === 'string' && serverMessage.trim()) {
+      error.message = serverMessage.trim();
+    }
     if (error?.response?.status === 401) {
       localStorage.removeItem(TOKEN_KEY);
       localStorage.removeItem(USER_KEY);

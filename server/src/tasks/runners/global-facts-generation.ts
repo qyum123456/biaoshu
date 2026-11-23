@@ -1,33 +1,28 @@
 // L4 runner #60：global-facts-generation（全局事实变量生成）。
 // 移植自 client/electron/services/globalFactsTask.cjs:778-883（runGlobalFactsTask orchestration）。
 //
-// 4 步流水线（详细见 utils/globalFactsHelpers.ts 头注）：
+// 3 步流水线（详细见 utils/globalFactsHelpers.ts 头注）：
 //   1) 招标文件分段抽取 → groups（22→48%）
-//   2) 知识库分段补充 → patches → 应用到 groups（48→66%）
-//   3) 原方案分段补充（仅 existing-plan-expansion 工作流，66→86%）
-//   4) 最终整理 → 最终 groups（86→100%）
+//   2) 原方案分段补充（仅 existing-plan-expansion 工作流，48→86%）
+//   3) 最终整理 → 最终 groups（86→100%）
 //
 // 适配点（桌面→web）：
 //  - log 改 async（web store/updateTask 均 async）；helper 内全部 await log(...)（见 utils）。
 //  - workspaceStore.loadTechnicalPlan/updateTechnicalPlan/readTenderMarkdown/readOriginalPlanMarkdown 均 async。
 //  - updateBidAnalysisState 助手对齐桌面 updateTask(taskPartial, technicalPlan) 双参语义（同 #61）。
-//  - knowledgeBaseService.readItems 在 utils.loadKnowledgeItems 内 await（公司共享无 userId）。
 import type { TaskRunner, TaskRunnerContext } from '../types';
 import {
   runTenderGlobalFactsExtraction,
-  runKnowledgeGlobalFactPatches,
   runOriginalPlanGlobalFactPatches,
   finalizeGlobalFacts,
   mergeGlobalFactPatches,
-  loadKnowledgeItems,
-  normalizeReferenceDocumentIds,
   formatBidAnalysisFactsForPrompt,
   validateGlobalFactsMinimumQuality,
   sourceRequiresDurationFact,
   buildGlobalFactsFromAnalysisContext,
+  ensureGlobalFactsDuration,
   type GlobalFactGroup,
   type BaseContext,
-  type KnowledgeItem,
 } from '../utils/globalFactsHelpers';
 import { buildBidSectionContextHint } from '../utils/bidAnalysis';
 
@@ -55,7 +50,6 @@ export const runGlobalFactsGenerationTask: TaskRunner = async (ctx) => {
   const workspaceStore = ctx.workspaceStore as unknown as TechnicalPlanWorkspaceStore;
   const { updateTask, diagnosticTraceId, aiDiagnostics } = ctx;
   const aiService = ctx.aiService;
-  const knowledgeBaseService = ctx.knowledgeBaseService as { readItems?: (documentId: string) => Promise<Array<Record<string, unknown>>> } | null;
 
   let logs = ['开始生成全局事实变量。'];
   let currentProgress = 5;
@@ -97,14 +91,11 @@ export const runGlobalFactsGenerationTask: TaskRunner = async (ctx) => {
     contentGenerationRuntime: undefined,
   });
 
-  const referenceKnowledgeDocumentIds = normalizeReferenceDocumentIds(storedPlan);
   const bidAnalysisFactsText = formatBidAnalysisFactsForPrompt(storedPlan);
-  await log('正在读取招标文件、Step02 解析结果、目录和参考知识库。', 10);
+  await log('正在读取招标文件、Step02 解析结果和目录。', 10);
   if (isExpansionWorkflow) {
     await log('已读取原方案，本次将优先从原方案抽取全局事实变量。', 18);
   }
-  const knowledgeItems: KnowledgeItem[] = await loadKnowledgeItems(knowledgeBaseService, referenceKnowledgeDocumentIds, log);
-
   const tenderFile = (storedPlan.tenderFile as { selectedSectionId?: string } | undefined) || {};
   const sections = (storedPlan.bidSections as Array<Record<string, unknown>> | undefined) || [];
   const selectedSectionId = tenderFile.selectedSectionId;
@@ -119,7 +110,6 @@ export const runGlobalFactsGenerationTask: TaskRunner = async (ctx) => {
     projectOverview: String(storedPlan.projectOverview || ''),
     outlineData,
     bidAnalysisFactsText,
-    knowledgeItems,
     sectionHint,
     isExpansionWorkflow,
   };
@@ -140,15 +130,6 @@ export const runGlobalFactsGenerationTask: TaskRunner = async (ctx) => {
   let warnings = [...(tenderFacts.diagnostics?.warnings || [])];
   await persistGlobalFacts(workspaceStore, updateTask, { status: 'running', progress: 48, logs }, { globalFacts: groups });
 
-  const knowledgePatch = await runKnowledgeGlobalFactPatches(aiService, { ...baseContext, groups }, knowledgeItems, log);
-  if (knowledgePatch.patches?.length) {
-    groups = mergeGlobalFactPatches(groups, knowledgePatch.patches);
-    await persistGlobalFacts(workspaceStore, updateTask, { status: 'running', progress: 66, logs }, { globalFacts: groups });
-    await log(`知识库全局事实补充已应用：${knowledgePatch.patches.length} 条。`, 66);
-  } else if (knowledgeItems.length) {
-    await log('知识库未返回需要补充的全局事实变量。', 66);
-  }
-
   if (isExpansionWorkflow) {
     const originalPatch = await runOriginalPlanGlobalFactPatches(aiService, { ...baseContext, groups }, originalPlanMarkdown, log);
     if (originalPatch.patches?.length) {
@@ -160,11 +141,28 @@ export const runGlobalFactsGenerationTask: TaskRunner = async (ctx) => {
     }
   }
 
+  const durationSource = `${tenderMarkdown}\n${baseContext.projectOverview}`;
+  const durationFallback = ensureGlobalFactsDuration(groups, durationSource);
+  if (durationFallback.added) {
+    groups = durationFallback.groups;
+    degraded = true;
+    fallbackStage = fallbackStage || 'duration-requirement';
+    warnings.push('模型未返回期限事实，已保留招标文件原文并标记为待确认，未擅自编造期限值。');
+    await log('模型未返回期限事实，已保留招标文件中的期限要求并继续生成。', 88);
+  }
+
   try {
     const finalFacts = await finalizeGlobalFacts(aiService, { ...baseContext, groups }, log);
-    validateGlobalFactsMinimumQuality(finalFacts.groups, { requireDuration });
-    groups = finalFacts.groups;
+    const ensured = ensureGlobalFactsDuration(finalFacts.groups, durationSource);
+    groups = ensured.groups;
+    if (ensured.added) {
+      degraded = true;
+      fallbackStage = fallbackStage || 'duration-requirement';
+      warnings.push('最终整理遗漏期限事实，已保留招标文件原文并标记为待确认。');
+    }
+    validateGlobalFactsMinimumQuality(groups, { requireDuration });
   } catch (error) {
+    groups = ensureGlobalFactsDuration(groups, durationSource).groups;
     validateGlobalFactsMinimumQuality(groups, { requireDuration });
     degraded = true;
     fallbackStage = 'final-review';

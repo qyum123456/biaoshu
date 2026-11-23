@@ -139,6 +139,8 @@ export interface PageSetupConfig {
 // ── 完整导出格式配置 ──────────────────────────────
 export interface ExportFormatConfig {
   template_name: string;
+  /** Text structure extracted from an uploaded Word template for the editor preview. */
+  template_preview?: TemplatePreviewConfig;
   page: PageSetupConfig;
   heading_level1_page_break_before: boolean;
   heading_border: HeadingBorderConfig;
@@ -146,6 +148,19 @@ export interface ExportFormatConfig {
   body_text: BodyTextStyleConfig;
   table: TableStyleConfig;
   image: ImageStyleConfig;
+}
+
+export interface TemplatePreviewBlock {
+  kind: 'heading' | 'paragraph' | 'table';
+  level?: number;
+  text?: string;
+  rows?: string[][];
+}
+
+export interface TemplatePreviewConfig {
+  blocks?: TemplatePreviewBlock[];
+  markdown?: string;
+  parser_label?: string;
 }
 
 export interface ExportTemplateRecord {
@@ -158,6 +173,9 @@ export interface ExportTemplateRecord {
   owner_id?: number;
   owner_name?: string | null;
   can_edit?: boolean;
+  template_file_name?: string | null;
+  template_file_mime_type?: string | null;
+  template_file_size?: number | null;
 }
 
 // ── 选项常量 ──────────────────────────────────────

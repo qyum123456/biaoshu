@@ -8,7 +8,12 @@
 //  - admin：list 看全量；可改删任何模板；可翻任意模板的共享开关；建模板默认共享。
 //  - 普通用户：list 看"自己 + 全部共享"；建的模板强制私有（不能自行共享）。
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import fsp from 'node:fs/promises';
 import type { PrismaClient, ExportTemplate, User } from '@prisma/client';
+import { getExportTemplateDir } from '../document/paths';
+import { importDocxStyleConfig } from './docxStyleImport';
+import { parseTemplatePreview } from './preview';
 
 export interface TemplateUser {
   id: number;
@@ -25,6 +30,9 @@ export interface TemplateDto {
   owner_id: number;
   owner_name: string | null;
   can_edit: boolean;
+  template_file_name?: string | null;
+  template_file_mime_type?: string | null;
+  template_file_size?: number | null;
 }
 
 type RowWithUser = ExportTemplate & { user?: Pick<User, 'displayName'> | null };
@@ -46,6 +54,9 @@ function toDto(row: RowWithUser, user: TemplateUser): TemplateDto {
     owner_id: row.userId,
     owner_name: row.user?.displayName ?? null,
     can_edit: canEdit,
+    template_file_name: row.templateFileName,
+    template_file_mime_type: row.templateFileMimeType,
+    template_file_size: row.templateFileSize,
   };
 }
 
@@ -121,6 +132,7 @@ export function createTemplateStore(prisma: PrismaClient) {
       return { success: false, message: '模板不存在或无权操作' };
     }
     await prisma.exportTemplate.delete({ where: { templateId: existing.templateId } });
+    await fsp.rm(getExportTemplateDir(undefined, existing.templateId), { recursive: true, force: true }).catch(() => undefined);
     return { success: true, message: '模板已删除' };
   }
 
@@ -144,5 +156,70 @@ export function createTemplateStore(prisma: PrismaClient) {
     return toDto(row, user);
   }
 
-  return { listTemplates, getTemplate, createTemplate, updateTemplate, deleteTemplate, setShared };
+  async function uploadTemplateFile(
+    user: TemplateUser,
+    templateId: string,
+    file: { filename: string; mimetype: string; buffer: Buffer },
+  ): Promise<TemplateDto> {
+    const existing = await prisma.exportTemplate.findFirst({ where: { templateId } });
+    if (!existing || !(existing.userId === user.id || user.role === 'admin')) {
+      throw new Error('模板不存在或无权操作');
+    }
+    const ext = path.extname(file.filename).toLowerCase();
+    if (ext !== '.docx') throw new Error('模板文件只支持 .docx');
+    if (!file.buffer.length || file.buffer.length > 50 * 1024 * 1024) throw new Error('模板文件大小须在 1B 至 50MB 之间');
+    const directory = getExportTemplateDir(undefined, templateId);
+    await fsp.mkdir(directory, { recursive: true });
+    const target = path.join(directory, 'template.docx');
+    const staged = path.join(directory, `.template-${randomUUID()}.docx`);
+    const backup = path.join(directory, `.template-${randomUUID()}.backup`);
+    let hadPreviousFile = false;
+    let stagedInstalled = false;
+    let databaseUpdated = false;
+
+    let importedConfig: Record<string, unknown>;
+    try {
+      await fsp.writeFile(staged, file.buffer, { flag: 'wx' });
+      importedConfig = importDocxStyleConfig(file.buffer, existing.config as Record<string, unknown>);
+      const parsedPreview = await parseTemplatePreview(staged);
+      const xmlPreview = (importedConfig.template_preview as Record<string, unknown> | undefined) || {};
+      importedConfig.template_preview = parsedPreview.markdown.trim()
+        ? parsedPreview
+        : { ...xmlPreview, ...parsedPreview };
+
+      try {
+        await fsp.access(target);
+        hadPreviousFile = true;
+        await fsp.rename(target, backup);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+      await fsp.rename(staged, target);
+      stagedInstalled = true;
+
+      const row = await prisma.exportTemplate.update({
+        where: { templateId },
+        data: {
+          config: importedConfig as any,
+          templateFileName: path.basename(file.filename),
+          templateFilePath: path.relative(process.env.YIBIAO_DATA_DIR || path.resolve(process.cwd(), 'data'), target),
+          templateFileMimeType: file.mimetype || 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          templateFileSize: file.buffer.length,
+        },
+        include: { user: { select: { displayName: true } } },
+      });
+      databaseUpdated = true;
+      if (hadPreviousFile) await fsp.rm(backup, { force: true }).catch(() => undefined);
+      return toDto(row, user);
+    } catch (error) {
+      if (!databaseUpdated) {
+        if (stagedInstalled) await fsp.rm(target, { force: true }).catch(() => undefined);
+        if (hadPreviousFile) await fsp.rename(backup, target).catch(() => undefined);
+      }
+      await fsp.rm(staged, { force: true }).catch(() => undefined);
+      throw new Error(`Word 模板上传失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  return { listTemplates, getTemplate, createTemplate, updateTemplate, deleteTemplate, setShared, uploadTemplateFile };
 }

@@ -5,6 +5,7 @@ import multipart from '@fastify/multipart';
 import { PrismaClient } from '@prisma/client';
 import { authRoutes, meRoutes } from './routes/auth';
 import { projectRoutes } from './routes/projects';
+import { bidDocumentRoutes } from './routes/bid-documents';
 import { userRoutes } from './routes/users';
 import { configRoutes } from './routes/config';
 import { systemSettingsPublicRoutes, systemSettingsAdminRoutes } from './routes/system-settings';
@@ -37,7 +38,8 @@ import { createOpenCodeRuntimeService } from './agent/runtimeService';
 import { createPiRuntimeService } from './agent/piRuntimeService';
 import type { AgentService } from './agent/types';
 import { eventBus } from './events/bus';
-import { primeAppConfigCache, getLiveAgentAiConfig } from './config/store';
+import { primeAppConfigCache, getLiveAgentAiConfig, getFileParserSettings } from './config/store';
+import { setFileParserSettingsLoader } from './document/parser';
 import { createAiDiagnosticStorage } from './ai-diagnostics/storage';
 import { createAiDiagnosticsService } from './ai-diagnostics/service';
 import { aiDiagnosticRoutes } from './ai-diagnostics/routes';
@@ -49,8 +51,9 @@ import { responseDeviationRoutes } from './routes/response-deviation';
 const prisma = new PrismaClient({
   // 默认交互事务超时 5s → 30s：正文落库会逐行写大纲/章节，大目录 + 高并发下顶破 5s
   // 会抛 "Transaction already closed"。根治（saveOutlineData 批量化）后正常路径远低于此，此值仅作安全垫。
-  transactionOptions: { timeout: 30_000 },
+  transactionOptions: { maxWait: 30_000, timeout: 120_000 },
 });
+setFileParserSettingsLoader(() => getFileParserSettings(prisma));
 
 // 任务引擎单例：跨请求共享 activeTasks 内存 + aiService 队列。
 // runner 注册表此时为空（L3）；L4 调 taskService.registerRunner 落入 9 个真实 runner。
@@ -90,6 +93,7 @@ const taskService = new TaskService({
     updateTechnicalPlan(projectId: number, partial: Record<string, unknown>): Promise<Record<string, unknown>>;
     readTenderMarkdown(projectId: number): Promise<string>;
     readOriginalTenderMarkdown(projectId: number): Promise<string>;
+    readTenderSourceMarkdown(projectId: number, sourceId: string): Promise<string>;
     readOriginalPlanMarkdown(projectId: number): Promise<string>;
     prepareBidSectionExtraction(projectId: number): Promise<Record<string, unknown>>;
   },
@@ -196,6 +200,7 @@ await app.register(
     await protectedApp.register(async (projectApp) => {
       projectApp.addHook('onRequest', requireProject);
       await projectApp.register(technicalPlanRoutes, { prefix: '/api' });
+      await projectApp.register(bidDocumentRoutes, { prefix: '/api' });
       await projectApp.register(exportRoutes, { prefix: '/api' });
       await projectApp.register(taskRoutes, { prefix: '/api' });
       await projectApp.register(responseDeviationRoutes, { prefix: '/api' });

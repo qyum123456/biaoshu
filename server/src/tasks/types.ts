@@ -12,6 +12,7 @@ import type { AgentService } from '../agent/types';
 export type TaskType =
   | 'bid-section-extraction'
   | 'bid-analysis'
+  | 'extract-bid-document-structure'
   | 'outline-generation'
   | 'global-facts-generation'
   | 'content-generation'
@@ -63,6 +64,7 @@ export interface TaskControl {
   queueScopeId: string;
   pauseRequested: boolean;
   isPauseRequested(): boolean;
+  isCurrent(): boolean;
   requestPause(): Promise<BackgroundTaskState>;
 }
 

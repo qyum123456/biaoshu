@@ -1,6 +1,7 @@
 // 导出格式纯工具与类型（移植自 client/electron/services/exportService.cjs 的常量与无副作用函数）。
-// docx 耦合的常量（如 ORDERED_LIST_WORD_STYLES 引用 LevelFormat）放在 docxBuilder.ts。
 import type { AlignmentType } from 'docx';
+import { isContentGenerationTarget as isGenerationTarget } from '../tasks/utils/contentGenerationHelpers';
+// docx 耦合的常量（如 ORDERED_LIST_WORD_STYLES 引用 LevelFormat）放在 docxBuilder.ts。
 
 // ── 中文字号 → half-pt（docx size 单位是 half-point）────────────────────────
 export const SIZE_TO_HALF_PT: Record<string, number> = {
@@ -32,16 +33,17 @@ export function mmToTwips(mm: number): number {
 export const TABLE_CELL_VERTICAL_CENTER_ALIGN = '水平+垂直居中';
 
 // 中文对齐标签 → docx AlignmentType（运行时映射，避免在此文件 import 整个 docx 运行时枚举字面量）
-const ALIGNMENT_MAP: Record<string, AlignmentType> = {
+type DocxAlignment = (typeof AlignmentType)[keyof typeof AlignmentType];
+const ALIGNMENT_MAP: Record<string, DocxAlignment> = {
   '居中对齐': 'center',
   [TABLE_CELL_VERTICAL_CENTER_ALIGN]: 'center',
-  '两端对齐': 'justified',
+  '两端对齐': 'both',
   '左对齐': 'left',
   '右对齐': 'right',
-} as unknown as Record<string, AlignmentType>;
+};
 
-export function alignmentToWordType(align: string | undefined): AlignmentType {
-  return (ALIGNMENT_MAP[String(align || '')] || 'justified') as AlignmentType;
+export function alignmentToWordType(align: string | undefined): DocxAlignment {
+  return ALIGNMENT_MAP[String(align || '')] || 'both';
 }
 
 // 颜色：接受 #rgb / #rrggbb / 裸 hex，归一化为大写 6 位 hex（无 #）
@@ -141,11 +143,78 @@ export interface OutlineItemLike {
   id: string;
   title?: string;
   content?: string;
+  contentMode?: string;
+  contentModeNote?: string;
+  hiddenFromOutline?: boolean;
   children?: OutlineItemLike[];
+  [key: string]: unknown;
+}
+
+export interface ExportContentSectionLike {
+  status?: string;
+  content?: string;
+}
+
+export type ExportContentSections = Record<string, ExportContentSectionLike | undefined>;
+
+export interface ExportReadiness {
+  allowed: boolean;
+  reason: 'ready' | 'paused_partial' | 'generation_in_progress' | 'incomplete_content' | 'no_outline';
+  generatedCount: number;
+  requiredCount: number;
+  incompleteIds: string[];
+}
+
+function isContentGenerationTarget(item: OutlineItemLike): boolean {
+  return isGenerationTarget(item);
+}
+
+export function checkExportReadiness(
+  outline: OutlineItemLike[] | null | undefined,
+  sections: ExportContentSections | null | undefined,
+  taskStatus?: string,
+): ExportReadiness {
+  const leaves: OutlineItemLike[] = [];
+  const visit = (items: OutlineItemLike[]) => {
+    for (const item of items) {
+      if (Array.isArray(item.children) && item.children.length) visit(item.children);
+      else leaves.push(item);
+    }
+  };
+  visit(Array.isArray(outline) ? outline : []);
+  if (!leaves.length) {
+    return { allowed: false, reason: 'no_outline', generatedCount: 0, requiredCount: 0, incompleteIds: [] };
+  }
+  const eligible = leaves.filter(isContentGenerationTarget);
+  // Keep exports from legacy projects aligned with the content-generation
+  // fallback when contentMode was not persisted on the outline.
+  const required = eligible.length
+    ? eligible
+    : leaves.some((item) => item.contentMode === undefined || item.contentMode === null)
+      ? leaves.filter((item) => item.hiddenFromOutline !== true && !/^format-part-\d+-(?:field|table)-\d+$/u.test(String(item.id || '').trim()))
+      : [];
+  const incompleteIds = required
+    .filter((item) => {
+      const section = sections?.[item.id];
+      return section?.status !== 'success' || !String(section.content || '').trim() || !String(item.content || '').trim();
+    })
+    .map((item) => item.id);
+  const generatedCount = required.length - incompleteIds.length;
+  if (taskStatus === 'running' || taskStatus === 'pausing') {
+    return { allowed: false, reason: 'generation_in_progress', generatedCount, requiredCount: required.length, incompleteIds };
+  }
+  if (!incompleteIds.length) {
+    return { allowed: true, reason: 'ready', generatedCount, requiredCount: required.length, incompleteIds };
+  }
+  if (taskStatus === 'paused' && generatedCount > 0) {
+    return { allowed: true, reason: 'paused_partial', generatedCount, requiredCount: required.length, incompleteIds };
+  }
+  return { allowed: false, reason: 'incomplete_content', generatedCount, requiredCount: required.length, incompleteIds };
 }
 
 export interface ExportWordPayload {
   requestId?: string;
+  template_id?: string;
   project_code?: string;
   project_name?: string;
   outline?: OutlineItemLike[];

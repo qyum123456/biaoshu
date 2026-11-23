@@ -1,6 +1,7 @@
 import MarkdownIt from 'markdown-it';
 import markdownItCjkFriendly from 'markdown-it-cjk-friendly';
 import markdownItTaskLists from 'markdown-it-task-lists';
+import { readableMath } from './readableMath';
 
 export interface RenderMarkdownHtmlOptions {
   allowRawHtml?: boolean;
@@ -40,5 +41,5 @@ function getMarkdownRenderer(options: RenderMarkdownHtmlOptions = {}): MarkdownI
 }
 
 export function renderMarkdownHtml(content: string, options: RenderMarkdownHtmlOptions = {}): string {
-  return getMarkdownRenderer(options).render(String(content || ''));
+  return getMarkdownRenderer(options).render(readableMath(String(content || '')));
 }

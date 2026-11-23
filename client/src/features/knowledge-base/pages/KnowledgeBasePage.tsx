@@ -2,6 +2,7 @@ import { Profiler, startTransition, useEffect, useLayoutEffect, useMemo, useRef,
 import * as Dialog from '@radix-ui/react-dialog';
 import { isLibreOfficeRequiredMessage, MarkdownFullscreenViewer, MarkdownRenderer, useDocumentParseNotice, useToast } from '../../../shared/ui';
 import type { KnowledgeAnalysisSnapshot, KnowledgeBaseIndex, KnowledgeBaseMigrationStatus, KnowledgeDocument, KnowledgeItem } from '../types';
+import { knowledgeBaseApi } from '../../../shared/api/knowledge-base';
 
 declare global {
   interface Window {
@@ -12,6 +13,52 @@ declare global {
 const emptyIndex: KnowledgeBaseIndex = { folders: [], documents: [] };
 const emptyDocuments: KnowledgeDocument[] = [];
 const documentRenderBatchSize = 80;
+
+function withoutPendingKnowledgeImages(markdown: string) {
+  if (!markdown.includes('kb-image:')) return markdown;
+  return markdown.replace(/!\[[^\]]*]\(kb-image:[^)]+\)/g, '');
+}
+
+function useHydratedKnowledgeMarkdown(documentId: string, markdown: string) {
+  const [value, setValue] = useState(() => withoutPendingKnowledgeImages(markdown));
+
+  useEffect(() => {
+    const names = [...new Set([...markdown.matchAll(/kb-image:([^)\s]+)/g)].map((match) => decodeURIComponent(match[1])))];
+    if (!names.length) {
+      setValue(markdown);
+      return undefined;
+    }
+
+    setValue(withoutPendingKnowledgeImages(markdown));
+    let cancelled = false;
+    const urls: string[] = [];
+    void (async () => {
+      const loaded = await Promise.all(names.map(async (name) => {
+        try {
+          const blob = await knowledgeBaseApi.readImage(documentId, name);
+          const url = URL.createObjectURL(blob);
+          urls.push(url);
+          return [name, url] as const;
+        } catch {
+          return null;
+        }
+      }));
+      if (cancelled) {
+        urls.forEach((url) => URL.revokeObjectURL(url));
+        return;
+      }
+      const replacements = new Map(loaded.filter((item): item is readonly [string, string] => Boolean(item)));
+      setValue(markdown.replace(/kb-image:([^)\s]+)/g, (full, rawName: string) => replacements.get(decodeURIComponent(rawName)) ?? full));
+    })();
+
+    return () => {
+      cancelled = true;
+      urls.forEach((url) => URL.revokeObjectURL(url));
+    };
+  }, [documentId, markdown]);
+
+  return value;
+}
 
 const statusLabels: Record<KnowledgeDocument['status'], string> = {
   pending: '等待处理',
@@ -298,11 +345,15 @@ function KnowledgeBasePage() {
   const [index, setIndex] = useState<KnowledgeBaseIndex>(emptyIndex);
   const [activeFolderId, setActiveFolderId] = useState('');
   const [listLoading, setListLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [loading, setLoading] = useState(false);
   const [migrationRunning, setMigrationRunning] = useState(false);
   const [migrationDialogOpen, setMigrationDialogOpen] = useState(false);
   const [pendingMigrationStatus, setPendingMigrationStatus] = useState<KnowledgeBaseMigrationStatus | null>(null);
   const [viewer, setViewer] = useState<KnowledgeViewer | null>(null);
+  const [originalPreview, setOriginalPreview] = useState<{ name: string; url: string; kind: 'pdf' | 'image' | 'file' } | null>(null);
+  const [originalFullscreen, setOriginalFullscreen] = useState(false);
+  const originalUrlRef = useRef<string | null>(null);
   const [viewerLoading, setViewerLoading] = useState(false);
   const [viewerTrace, setViewerTrace] = useState<RenderDebugTrace | null>(null);
   const [markdownPreview, setMarkdownPreview] = useState('');
@@ -320,7 +371,6 @@ function KnowledgeBasePage() {
   const [folderDropTargetId, setFolderDropTargetId] = useState<string | null>(null);
   const [documentDropTarget, setDocumentDropTarget] = useState<KnowledgeDocumentDropTarget | null>(null);
   const [dragSaving, setDragSaving] = useState(false);
-  const autoMatchingIdsRef = useRef(new Set<string>());
   const documentParseNoticeIdsRef = useRef(new Set<string>());
   const viewerRequestIdRef = useRef(0);
   const viewerTraceRef = useRef<RenderDebugTrace | null>(null);
@@ -386,15 +436,6 @@ function KnowledgeBasePage() {
   }, [documents.length, visibleDocumentCount]);
 
   useEffect(() => {
-    if (developerMode) return;
-    const pendingDocuments = index.documents.filter((document) => document.status === 'ready_for_matching' && !autoMatchingIdsRef.current.has(document.id));
-    pendingDocuments.forEach((document) => {
-      autoMatchingIdsRef.current.add(document.id);
-      void startMatching(document, 20, { silent: true });
-    });
-  }, [developerMode, index.documents]);
-
-  useEffect(() => {
     if (!developerMode && viewer?.mode === 'analysis') {
       viewerRequestIdRef.current += 1;
       setViewer(null);
@@ -451,6 +492,19 @@ function KnowledgeBasePage() {
     setActiveFolderId((currentId) => (
       data.folders.some((folder) => folder.id === currentId) ? currentId : data.folders[0]?.id || ''
     ));
+  };
+
+  const refreshKnowledge = async () => {
+    if (refreshing || migrationRunning) return;
+    try {
+      setRefreshing(true);
+      const data = await window.yibiao?.knowledgeBase.list();
+      if (data) applyKnowledgeIndex(data);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '刷新知识库失败', 'error');
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   const clearDragState = () => {
@@ -796,6 +850,32 @@ function KnowledgeBasePage() {
     return trace;
   };
 
+  const closeOriginal = () => {
+    if (originalUrlRef.current) URL.revokeObjectURL(originalUrlRef.current);
+    originalUrlRef.current = null;
+    setOriginalFullscreen(false);
+    setOriginalPreview(null);
+  };
+
+  const openOriginal = async (document: KnowledgeDocument) => {
+    if (migrationRunning) {
+      showToast('知识库迁移中，请稍候', 'info');
+      return;
+    }
+    try {
+      const source = await window.yibiao?.knowledgeBase.readSource(document.id);
+      if (!source?.blob) throw new Error('原文不存在');
+      if (originalUrlRef.current) URL.revokeObjectURL(originalUrlRef.current);
+      const url = URL.createObjectURL(source.blob);
+      originalUrlRef.current = url;
+      const type = source.contentType || '';
+      const kind = type.includes('pdf') ? 'pdf' : type.startsWith('image/') ? 'image' : 'file';
+      setOriginalPreview({ name: source.fileName || document.file_name, url, kind });
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '打开原文失败', 'error');
+    }
+  };
+
   const openDocument = async (document: KnowledgeDocument, mode: KnowledgeViewer['mode']) => {
     if (migrationRunning) {
       showToast('知识库迁移中，请稍候', 'info');
@@ -961,6 +1041,9 @@ function KnowledgeBasePage() {
           <small>{index.folders.length} 个文件夹 / {index.documents.length} 个文档</small>
         </div>
         <div className="knowledge-toolbar-actions">
+          <button type="button" className="secondary-action knowledge-refresh-action" onClick={() => void refreshKnowledge()} disabled={refreshing || migrationRunning || listLoading} aria-busy={refreshing}>
+            刷新
+          </button>
           <button type="button" className="secondary-action" onClick={() => setShowCreateFolder((value) => !value)} disabled={migrationRunning || listLoading}>新建文件夹</button>
           <button type="button" className="primary-action" onClick={uploadDocuments} disabled={loading || migrationRunning || !activeFolder}>
             {migrationRunning ? '迁移中...' : loading ? '处理中...' : '上传文档'}
@@ -1107,6 +1190,7 @@ function KnowledgeBasePage() {
                       {developerMode && <button type="button" onClick={() => void openDocument(document, 'analysis')} disabled={migrationRunning || !canOpenAnalysis(document)}>分析调试</button>}
                       <button type="button" onClick={() => void openDocument(document, 'items')} disabled={migrationRunning || document.status !== 'success'}>查看条目</button>
                       <button type="button" onClick={() => void openDocument(document, 'markdown')} disabled={migrationRunning || !canOpenMarkdown(document)}>查看 Markdown</button>
+                      <button type="button" onClick={() => void openOriginal(document)} disabled={migrationRunning || document.status === 'pending'}>查看原文</button>
                       {document.status === 'error' && (
                         <button type="button" className="is-retry" onClick={() => void retryDocument(document)} disabled={migrationRunning || retrying}>
                           {retrying ? '重试中...' : '重试'}
@@ -1132,6 +1216,46 @@ function KnowledgeBasePage() {
           )}
         </main>
         </section>
+
+      <Dialog.Root open={Boolean(originalPreview)} onOpenChange={(open) => !open && closeOriginal()}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="knowledge-source-modal" />
+          {originalPreview && (
+            <Dialog.Content
+              className={`knowledge-source-dialog-card knowledge-original-viewer${originalFullscreen ? ' is-fullscreen' : ''}`}
+              onEscapeKeyDown={(event) => {
+                if (!originalFullscreen) return;
+                event.preventDefault();
+                setOriginalFullscreen(false);
+              }}
+            >
+              <div className="knowledge-original-bar">
+                <p className="knowledge-original-name" title={originalPreview.name}>{originalPreview.name}</p>
+                <div className="knowledge-original-actions">
+                  <button type="button" onClick={() => setOriginalFullscreen((value) => !value)}>
+                    {originalFullscreen ? '退出全屏' : '全屏'}
+                  </button>
+                  <a href={originalPreview.url} download={originalPreview.name}>下载</a>
+                  <Dialog.Close className="knowledge-original-close" aria-label="关闭">关闭</Dialog.Close>
+                </div>
+                <Dialog.Title className="knowledge-original-sr">原文</Dialog.Title>
+              </div>
+              {originalPreview.kind === 'pdf' && (
+                <iframe className="knowledge-original-frame" title={originalPreview.name} src={originalPreview.url} />
+              )}
+              {originalPreview.kind === 'image' && (
+                <img className="knowledge-original-image" alt={originalPreview.name} src={originalPreview.url} />
+              )}
+              {originalPreview.kind === 'file' && (
+                <div className="knowledge-empty-box large">
+                  <strong>这个格式不能在页面里直接预览</strong>
+                  <p>Word、Excel 等原文件已保留。请下载后用本机软件打开，其中的图片和版式都在原文件里。</p>
+                </div>
+              )}
+            </Dialog.Content>
+          )}
+        </Dialog.Portal>
+      </Dialog.Root>
       </div>
       {migrationDialog}
     </>
@@ -1241,6 +1365,7 @@ function KnowledgeDocumentViewer({
   const [sourceTrace, setSourceTrace] = useState<RenderDebugTrace | null>(null);
   const renderRequestIdRef = useRef(0);
   const sourceTraceRef = useRef<RenderDebugTrace | null>(null);
+  const visibleMarkdown = useHydratedKnowledgeMarkdown(document.id, markdownPreview);
 
   useEffect(() => {
     finishRenderDebugTrace(sourceTraceRef.current, 'viewer-reset');
@@ -1357,7 +1482,7 @@ function KnowledgeDocumentViewer({
                 <p>原文内容较大时需要稍等片刻。</p>
               </div>
             ) : (
-              <MarkdownRenderer>{markdownPreview || '暂无 Markdown 内容'}</MarkdownRenderer>
+              <MarkdownRenderer>{visibleMarkdown || '暂无 Markdown 内容'}</MarkdownRenderer>
             )}
           >
             {viewerLoading ? (
@@ -1372,7 +1497,7 @@ function KnowledgeDocumentViewer({
                 developerMode={developerMode}
                 profilerId="knowledge-document-markdown"
               >
-                <MarkdownRenderer>{markdownPreview || '暂无 Markdown 内容'}</MarkdownRenderer>
+                <MarkdownRenderer>{visibleMarkdown || '暂无 Markdown 内容'}</MarkdownRenderer>
               </DebuggableMarkdownContent>
             )}
           </MarkdownFullscreenViewer>
@@ -1384,6 +1509,7 @@ function KnowledgeDocumentViewer({
           <Dialog.Overlay className="knowledge-source-modal" />
           {sourceItem && (
             <KnowledgeItemSourceDialog
+              documentId={document.id}
               item={sourceItem}
               developerMode={developerMode}
               rendering={sourceRendering}
@@ -1415,6 +1541,7 @@ function KnowledgeItemCard({ item, developerMode, onOpenSource }: KnowledgeItemC
 }
 
 interface KnowledgeItemSourceViewerProps {
+  documentId: string;
   item: KnowledgeItem;
   developerMode: boolean;
   rendering: boolean;
@@ -1422,7 +1549,8 @@ interface KnowledgeItemSourceViewerProps {
   onClose: () => void;
 }
 
-function KnowledgeItemSourceDialog({ item, developerMode, rendering, debugTrace, onClose }: KnowledgeItemSourceViewerProps) {
+function KnowledgeItemSourceDialog({ documentId, item, developerMode, rendering, debugTrace, onClose }: KnowledgeItemSourceViewerProps) {
+  const visibleContent = useHydratedKnowledgeMarkdown(documentId, item.content || '');
   useLayoutEffect(() => {
     if (!developerMode || !debugTrace || !rendering) return;
     logRenderDebug(debugTrace, 'loading:commit');
@@ -1459,7 +1587,7 @@ function KnowledgeItemSourceDialog({ item, developerMode, rendering, debugTrace,
           title={`${item.title}原文全屏查看`}
           fullscreenChildren={(
             <MarkdownRenderer enableGfm={false} linkMode="text" linkTextClassName="knowledge-item-link-text" imageMode="lazy">
-              {item.content || '暂无原文内容'}
+              {visibleContent || '暂无原文内容'}
             </MarkdownRenderer>
           )}
         >
@@ -1470,7 +1598,7 @@ function KnowledgeItemSourceDialog({ item, developerMode, rendering, debugTrace,
             profilerId="knowledge-item-source"
           >
             <MarkdownRenderer enableGfm={false} linkMode="text" linkTextClassName="knowledge-item-link-text" imageMode="lazy">
-              {item.content || '暂无原文内容'}
+              {visibleContent || '暂无原文内容'}
             </MarkdownRenderer>
           </DebuggableMarkdownContent>
         </MarkdownFullscreenViewer>

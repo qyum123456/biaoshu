@@ -14,7 +14,7 @@
 // 适配点（桌面→web）：
 //  - log 改 async（store/updateTask 均 async），persistOutline 三段式（同 #60 persistGlobalFacts）。
 //  - workspaceStore.loadTechnicalPlan/updateTechnicalPlan/readOriginalPlanMarkdown 均 async。
-//  - knowledgeBaseService.getOutlineReferences 同步（KB store 内存读取）。
+//  - knowledgeBaseService.getOutlineReferences 读 PostgreSQL，必须 await。
 import type { TaskRunner } from '../types';
 import type { AgentService } from '../../agent/types';
 import {
@@ -25,6 +25,7 @@ import {
   runFinalOutlineGate,
   loadOutlineKnowledgeItems,
   normalizeReferenceDocumentIds,
+  normalizeReferenceItemIds,
   normalizeOutlineExpansionMode,
   normalizeMirrorProcurement,
   getMissingRequiredBidAnalysisLabels,
@@ -45,6 +46,11 @@ import {
 } from '../utils/technicalProposalStructure';
 import { buildProposalStructureCoverage } from '../utils/proposalStructureCoverage';
 import { buildScopedTenderMarkdown } from '../../technical-plan/selectedSectionMarkdown';
+import { BidDocumentRepository } from '../../bid-document/repository';
+import { PrismaBidDocumentStorage } from '../../bid-document/prismaStorage';
+import { buildOutlineFromConfirmedBidDocument, getBidDocumentOutlineReadiness } from '../../bid-document/outlineAdapter';
+import { adaptBidAnalysisStructure } from '../../bid-document/extraction/bidAnalysisAdapter';
+import { buildOutlineFromFixedFormatHint, extractOfficialBidFormatHeadings } from '../utils/outlineFormatLock';
 
 interface TechnicalPlanWorkspaceStore {
   loadTechnicalPlan(): Promise<Record<string, unknown>>;
@@ -52,6 +58,8 @@ interface TechnicalPlanWorkspaceStore {
   readOriginalPlanMarkdown?: () => Promise<string>;
   readTenderMarkdown?: () => Promise<string>;
 }
+
+export { buildOutlineFromFixedFormatHint } from '../utils/outlineFormatLock';
 
 // 对齐桌面 updateTask(taskPartial, technicalPlan) 三段式持久+广播（改 async，同 #60）。
 async function persistOutline(
@@ -208,17 +216,120 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
     await persistOutline(workspaceStore, updateTask, { status: 'running', progress: currentProgress, logs }, {});
   };
 
-  const referenceKnowledgeDocumentIds = normalizeReferenceDocumentIds(payload);
+  // Knowledge references are selected for正文生成;目录必须只依据招标文件生成。
+  const referenceKnowledgeDocumentIds: string[] = [];
+  const referenceKnowledgeItemIds = normalizeReferenceItemIds(
+    (payload as Record<string, unknown>)?.reference_knowledge_item_ids
+    ?? (payload as Record<string, unknown>)?.referenceKnowledgeItemIds,
+  );
   const storedPlan = (await workspaceStore.loadTechnicalPlan()) || {};
   const overview = String(storedPlan.projectOverview || '');
   const requirements = String(storedPlan.techRequirements || '');
-  const missingRequiredBidAnalysisLabels = getMissingRequiredBidAnalysisLabels(storedPlan);
-  if (missingRequiredBidAnalysisLabels.length) {
-    throw new Error(`请先完成关键招标文件解析项：${missingRequiredBidAnalysisLabels.join('、')}`);
-  }
+  const isExpansionWorkflow = storedPlan.workflowKind === 'existing-plan-expansion';
   let tenderMarkdownForOutline = '';
   let tenderMarkdownScope: ReturnType<typeof buildScopedTenderMarkdown> = { markdown: '', applied: false, ranges: [] };
-  if (typeof workspaceStore.readTenderMarkdown === 'function') {
+  if (!isExpansionWorkflow && typeof workspaceStore.readTenderMarkdown === 'function') {
+    try {
+      const rawTenderMarkdown = await workspaceStore.readTenderMarkdown();
+      tenderMarkdownScope = buildScopedTenderMarkdown(rawTenderMarkdown, storedPlan);
+      tenderMarkdownForOutline = tenderMarkdownScope.markdown || rawTenderMarkdown || '';
+      if (tenderMarkdownScope.applied) {
+        await log(
+          `已按当前投标范围“${tenderMarkdownScope.selectedSectionTitle || '已选标段'}”裁剪招标原文，后续目录识别与镜像章节仅使用该范围。`,
+          8,
+        );
+      }
+    } catch (error) {
+      await log(`读取招标 Markdown 失败，将仅依据已提取的固定格式结构锁定目录：${error instanceof Error ? error.message : String(error)}`, 8);
+    }
+  }
+  const fixedFormatContext = !isExpansionWorkflow
+    ? adaptBidAnalysisStructure(storedPlan.bidAnalysisTasks as Record<string, unknown> | undefined)
+    : { structureHint: undefined };
+  if (!isExpansionWorkflow && (fixedFormatContext.structureHint?.documentParts?.length || fixedFormatContext.structureHint?.attachments?.length)) {
+    const outline = { ...buildOutlineFromFixedFormatHint(fixedFormatContext.structureHint, { tenderMarkdown: tenderMarkdownForOutline }), project_overview: overview };
+    const lockedFromOfficialHeadings = extractOfficialBidFormatHeadings(tenderMarkdownForOutline).length > 0;
+    const outlineWordControlOptions = normalizeOutlineWordControlOptions(
+      (payload as Record<string, unknown>).outline_word_control_options
+      || (payload as Record<string, unknown>).outlineWordControlOptions
+      || (storedPlan as Record<string, unknown>).outlineWordControlOptions,
+    );
+    await persistOutline(workspaceStore, updateTask, { status: 'success', progress: 100, logs: [...logs, lockedFromOfficialHeadings ? '已按招标文件“投标文件格式”章节的正式条目锁定目录。' : '已按招标文件提取的固定投标文件格式锁定目录。'] }, {
+      outlineMode: 'format-locked',
+      outlineExpansionMode: 'original-only',
+      mirrorProcurement: false,
+      outlineWordControlOptions,
+      outlineWordControlSnapshot: buildOutlineWordControlSnapshot(outlineWordControlOptions, outline),
+      outlineData: outline,
+      contentGenerationTask: undefined,
+      contentGenerationSections: {},
+      contentGenerationPlans: {},
+      contentGenerationRuntime: undefined,
+    });
+    return;
+  }
+  let confirmedBidDocument: Awaited<ReturnType<BidDocumentRepository['getCurrent']>> | null = null;
+  if (!isExpansionWorkflow) {
+    const bidDocumentRepository = new BidDocumentRepository(new PrismaBidDocumentStorage(ctx.prisma));
+    const documents = await bidDocumentRepository.list(ctx.projectId);
+    const latestFirst = documents.sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
+    for (const document of latestFirst) {
+      const version = await bidDocumentRepository.getCurrent(ctx.projectId, document.documentId);
+      const readiness = getBidDocumentOutlineReadiness(document.status, version.snapshot);
+      if (readiness === 'unrelated') continue;
+      if (readiness !== 'confirmed' || version.status !== 'confirmed') {
+        logs = [...logs, `已读取原始 Word 模板 ${document.documentId}。模板结构直接用于目录和导出，缺失响应内容将在导出时保留空白。`];
+      }
+      if (readiness === 'confirmed' && version.status === 'confirmed') {
+        confirmedBidDocument = version;
+      }
+      break;
+    }
+    const tenderFiles = Array.isArray(storedPlan.tenderFiles) ? storedPlan.tenderFiles as Array<Record<string, unknown>> : [];
+    const legacyTender = storedPlan.tenderFile && typeof storedPlan.tenderFile === 'object' ? storedPlan.tenderFile as Record<string, unknown> : {};
+    const hasSourceBackedTender = tenderFiles.some(file => Boolean(file.sourceFileHash)) || Boolean(legacyTender.sourceFileHash);
+    if (hasSourceBackedTender && !confirmedBidDocument) {
+      logs = [...logs, '原始 Word 模板尚未完成结构确认，本次继续使用普通目录生成；导出时对未明确的格式和填写位置给出提示。'];
+    }
+  }
+  const missingRequiredBidAnalysisLabels = getMissingRequiredBidAnalysisLabels(storedPlan);
+  if (missingRequiredBidAnalysisLabels.length && !confirmedBidDocument) {
+    throw new Error(`请先完成关键招标文件解析项：${missingRequiredBidAnalysisLabels.join('、')}`);
+  }
+  if (confirmedBidDocument && !isExpansionWorkflow) {
+    const outline = { outline: buildOutlineFromConfirmedBidDocument(confirmedBidDocument.snapshot), project_overview: overview };
+    if (!outline.outline.length) {
+      logs = [...logs, '已确认的投标文件结构没有可用章节节点，本次回退普通目录生成；导出时对不明确格式给出提示。'];
+      confirmedBidDocument = null;
+    }
+    if (!confirmedBidDocument) {
+      // Fall through to ordinary outline generation.
+    } else {
+    const outlineWordControlOptions = normalizeOutlineWordControlOptions(
+      (payload as Record<string, unknown>).outline_word_control_options
+      || (payload as Record<string, unknown>).outlineWordControlOptions
+      || (storedPlan as Record<string, unknown>).outlineWordControlOptions,
+    );
+    const finalLogs = [...logs, `已读取原始 Word 模板 v${confirmedBidDocument.version}，目录沿用原章节、层级和顺序。`];
+    await persistOutline(workspaceStore, updateTask, { status: 'success', progress: 100, logs: finalLogs }, {
+      outlineMode: 'aligned',
+      outlineExpansionMode: 'ai-complement',
+      mirrorProcurement: false,
+      outlineWordControlOptions,
+      outlineWordControlSnapshot: buildOutlineWordControlSnapshot(outlineWordControlOptions, outline),
+      outlineData: outline,
+      contentGenerationTask: undefined,
+      contentGenerationSections: {},
+      contentGenerationPlans: {},
+      contentGenerationRuntime: undefined,
+    });
+      return;
+    }
+  }
+  if (!isExpansionWorkflow && !confirmedBidDocument) {
+    throw new Error('招标文件固定投标文件格式尚未成功提取，已禁止使用 AI 猜测目录；请先完成固定格式解析。');
+  }
+  if (!tenderMarkdownForOutline && typeof workspaceStore.readTenderMarkdown === 'function') {
     try {
       const rawTenderMarkdown = await workspaceStore.readTenderMarkdown();
       tenderMarkdownScope = buildScopedTenderMarkdown(rawTenderMarkdown, storedPlan);
@@ -235,12 +346,15 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
   }
   const proposalStructureRequirement = extractTechnicalProposalStructureRequirement(tenderMarkdownForOutline);
   const proposalStructureInstruction = formatTechnicalProposalStructureForPrompt(proposalStructureRequirement);
+  const templateStructure = String((payload as Record<string, unknown>).template_structure || '').trim();
+  const templateStructureInstruction = templateStructure
+    ? `\n默认投标模板的章节与页面结构必须作为本次技术方案的结构约束：\n${templateStructure.slice(0, 50000)}\n请尽量按模板已有的章节顺序、每章主题和页面内容组织目录；招标文件的强制要求优先，模板不得覆盖或删除招标要求。`
+    : '';
   if (proposalStructureRequirement.mode === 'self_defined') {
     await log('已识别技术/响应方案要求：格式自拟，未发现硬性章节清单，本次按技术评分表优先生成目录。', 8);
   } else if (proposalStructureRequirement.mode === 'explicit_checklist') {
     await confirmProposalStructureStrategy(agentService, ctx.projectId, proposalStructureRequirement, log);
   }
-  const isExpansionWorkflow = storedPlan.workflowKind === 'existing-plan-expansion';
   const outlineExpansionMode = isExpansionWorkflow ? normalizeOutlineExpansionMode(payload, storedPlan) : 'ai-complement';
   const mirrorProcurement = normalizeMirrorProcurement(payload, storedPlan);
   const outlineWordControlOptions = normalizeOutlineWordControlOptions(
@@ -260,6 +374,7 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
     wordControlInstruction: buildOutlineWordControlInstruction(outlineWordControlOptions),
     proposalStructureRequirement,
     proposalStructureInstruction,
+    templateStructureInstruction,
     reference_knowledge_document_ids: referenceKnowledgeDocumentIds,
   };
 
@@ -285,9 +400,16 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
     }
     // 原方案目录 Agent 抽取：配置启用且 sidecar 在线（agentService?.runTask）时走 Agent，
     // 否则回退 LLM 提取（与桌面无 Agent 时一致，避免 sidecar 未就绪时硬失败阻断扩写流程）。
-    oldOutline = isOriginalOutlineAgentModeEnabled(aiService) && agentService?.runTask
-      ? await extractOriginalOutlineWithAgent(agentService, workspaceStore, baseTaskPayload, originalPlanMarkdown, log)
-      : await extractOriginalOutline(aiService, workspaceStore, originalPlanMarkdown, log);
+    if (isOriginalOutlineAgentModeEnabled(aiService) && agentService?.runTask) {
+      try {
+        oldOutline = await extractOriginalOutlineWithAgent(agentService, workspaceStore, baseTaskPayload, originalPlanMarkdown, log);
+      } catch (error) {
+        await log(`原方案 Agent 目录提取触发保护机制，已回退普通模型提取：${error instanceof Error ? error.message : String(error)}`, 12);
+        oldOutline = await extractOriginalOutline(aiService, workspaceStore, originalPlanMarkdown, log);
+      }
+    } else {
+      oldOutline = await extractOriginalOutline(aiService, workspaceStore, originalPlanMarkdown, log);
+    }
   }
 
   await persistOutline(workspaceStore, updateTask, { status: 'running', progress: currentProgress, logs }, {
@@ -325,8 +447,8 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
     groups = alignedResult.groups || [];
   }
 
-  const knowledgeItems = loadOutlineKnowledgeItems(knowledgeBaseService, referenceKnowledgeDocumentIds, log);
-  outline = await enhanceOutlineWithKnowledgeAdditions(aiService, taskPayload, outline, knowledgeItems, log);
+  // Do not inject knowledge-base chapters into the outline. The same project
+  // references remain available to global facts and content generation.
   const proposalCoverageBeforeFinal = buildProposalStructureCoverage(proposalStructureRequirement, outline);
   const finalResult = await runFinalOutlineGate({
     aiService,

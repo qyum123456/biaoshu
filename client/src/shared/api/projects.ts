@@ -19,6 +19,7 @@ export interface Project {
   ownerName?: string;
   progress?: number;
   isComplete?: boolean;
+  resumeStep?: 'document-analysis' | 'bid-analysis' | 'outline-generation' | 'global-facts' | 'content-edit' | 'expand';
   createdAt: string;
   updatedAt: string;
 }

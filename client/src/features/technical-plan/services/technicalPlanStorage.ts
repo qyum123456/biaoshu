@@ -15,12 +15,27 @@ function isTechnicalPlanState(state: TechnicalPlanState | null): state is Techni
 
 export const technicalPlanStorage = {
   async load(): Promise<TechnicalPlanState | null> {
-    const state = await window.yibiao?.technicalPlan.loadState();
-
-    if (!isTechnicalPlanState(state || null)) {
-      return null;
+    let state: TechnicalPlanState | undefined;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        state = await window.yibiao?.technicalPlan.loadState();
+        break;
+      } catch (error) {
+        lastError = error;
+        if (attempt < 2) await new Promise((resolve) => window.setTimeout(resolve, 1200));
+      }
+    }
+    if (!state) {
+      throw lastError instanceof Error
+        ? lastError
+        : new Error('技术方案状态接口未返回项目数据');
     }
 
-    return state || null;
+    if (!isTechnicalPlanState(state)) {
+      throw new Error('技术方案状态包含无效的步骤，已阻止回退到空白首页');
+    }
+
+    return state;
   },
 };

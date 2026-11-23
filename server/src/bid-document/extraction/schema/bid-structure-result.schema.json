@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openbidkit.local/schema/bid-structure-result-1.0.0.json",
+  "title": "BidStructureExtractionResult",
+  "type": "object",
+  "required": ["outputMode", "outputs", "parts", "conflicts", "unresolvedItems"],
+  "properties": {
+    "outputMode": { "enum": ["single_document", "multiple_documents", "tender_defined", "unknown"] },
+    "outputs": { "type": "array", "items": { "$ref": "#/$defs/output" } },
+    "parts": { "type": "array", "items": { "$ref": "#/$defs/part" } },
+    "conflicts": { "type": "array", "items": { "type": "object", "required": ["topic", "statements"], "properties": { "topic": { "type": "string", "minLength": 1 }, "statements": { "type": "array", "minItems": 2, "items": { "$ref": "#/$defs/evidence" } } }, "additionalProperties": false } },
+    "unresolvedItems": { "type": "array", "items": { "type": "object", "required": ["message", "severity"], "properties": { "message": { "type": "string", "minLength": 1 }, "severity": { "enum": ["error", "warning"] }, "evidence": { "$ref": "#/$defs/evidence" } }, "additionalProperties": false } }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "evidence": { "type": "object", "required": ["sourceId", "quote", "certainty"], "properties": { "sourceId": { "type": "string", "minLength": 1 }, "quote": { "type": "string", "minLength": 4 }, "sourceHeading": { "type": "string" }, "certainty": { "enum": ["explicit", "inferred", "unknown"] } }, "additionalProperties": false },
+    "output": { "type": "object", "required": ["order", "label", "requiredness", "splitRequirement", "formats", "partTitles", "evidence"], "properties": { "order": { "type": "integer", "minimum": 0 }, "label": { "type": "string", "minLength": 1 }, "fileNamePattern": { "type": "string" }, "requiredness": { "$ref": "#/$defs/requiredness" }, "splitRequirement": { "enum": ["separate", "combined", "unknown"] }, "formats": { "type": "array", "items": { "enum": ["docx", "pdf", "zip", "source_docx", "unknown"] } }, "partTitles": { "type": "array", "items": { "type": "string" } }, "evidence": { "type": "array", "items": { "$ref": "#/$defs/evidence" } } }, "additionalProperties": false },
+    "requiredness": { "enum": ["required", "optional", "conditional", "unknown"] },
+    "field": { "type": "object", "required": ["name", "dataType", "requiredness", "evidence"], "properties": { "name": { "type": "string", "minLength": 1 }, "dataType": { "enum": ["string", "number", "date", "company", "person", "signature", "seal", "unknown"] }, "requiredness": { "$ref": "#/$defs/requiredness" }, "instruction": { "type": "string" }, "evidence": { "type": "array", "items": { "$ref": "#/$defs/evidence" } } }, "additionalProperties": false },
+    "tableHint": { "type": "object", "required": ["title", "columns", "requiredness", "evidence"], "properties": { "title": { "type": "string", "minLength": 1 }, "columns": { "type": "array", "items": { "type": "string" } }, "rowRequirement": { "type": "string" }, "requiredness": { "$ref": "#/$defs/requiredness" }, "evidence": { "type": "array", "items": { "$ref": "#/$defs/evidence" } } }, "additionalProperties": false },
+    "node": { "type": "object", "required": ["title", "kind", "requiredness", "order", "evidence", "fields", "tables", "children"], "properties": { "title": { "type": "string", "minLength": 1 }, "kind": { "enum": ["cover", "toc", "fixed_form", "fixed_table", "attachment", "generated_content", "response_table", "composite", "unknown"] }, "requiredness": { "$ref": "#/$defs/requiredness" }, "order": { "type": "integer", "minimum": 0 }, "instructions": { "type": "string" }, "evidence": { "type": "array", "items": { "$ref": "#/$defs/evidence" } }, "fields": { "type": "array", "items": { "$ref": "#/$defs/field" } }, "tables": { "type": "array", "items": { "$ref": "#/$defs/tableHint" } }, "children": { "type": "array", "items": { "$ref": "#/$defs/node" } } }, "additionalProperties": false },
+    "part": { "type": "object", "required": ["title", "kind", "requiredness", "order", "evidence", "instructions", "nodes"], "properties": { "title": { "type": "string", "minLength": 1 }, "kind": { "enum": ["business", "technical", "price", "qualification", "appendix", "custom", "unknown"] }, "requiredness": { "$ref": "#/$defs/requiredness" }, "order": { "type": "integer", "minimum": 0 }, "instructions": { "type": "string" }, "evidence": { "type": "array", "items": { "$ref": "#/$defs/evidence" } }, "nodes": { "type": "array", "items": { "$ref": "#/$defs/node" } } }, "additionalProperties": false }
+  }
+}

@@ -10,10 +10,11 @@
 import { Prisma, PrismaClient } from '@prisma/client';
 import path from 'node:path';
 import fs from 'node:fs/promises';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createWorkspacePaths } from '../document/paths';
 import type { ParsedImport } from '../document/parser';
 import { detectBidSections, type BidSectionDetection } from './bidSectionDetector';
+import { applySubjectReplacement, normalizeSubjectReplacements } from '../tasks/utils/subjectReplacement';
 
 export type { ParsedImport };
 
@@ -86,6 +87,7 @@ export interface OutlineItem {
   outlineAttribute?: string;
   contentMode?: string;
   contentModeNote?: string;
+  hiddenFromOutline?: boolean;
   isMirror?: boolean;
   mirrorSourceText?: string;
   content?: string;
@@ -122,8 +124,10 @@ export interface TechnicalPlanState {
   outlineWordControlOptions?: Record<string, unknown>;
   outlineWordControlSnapshot?: Record<string, unknown>;
   referenceKnowledgeDocumentIds: string[];
+  referenceKnowledgeItemIds: string[];
   bidSectionExtractionTask?: BackgroundTaskState;
   bidAnalysisTask?: BackgroundTaskState;
+  bidDocumentExtractionTask?: BackgroundTaskState;
   outlineGenerationTask?: BackgroundTaskState;
   globalFactsTask?: BackgroundTaskState;
   globalFacts: GlobalFactGroupState[];
@@ -156,6 +160,7 @@ const INITIAL_STATE = {
   outlineExpansionMode: 'ai-complement',
   mirrorProcurementEnabled: true,
   referenceKnowledgeDocumentIds: [],
+  referenceKnowledgeItemIds: [],
   globalFacts: [],
   contentGenerationSections: {},
   contentGenerationPlans: {},
@@ -172,6 +177,8 @@ const BID_ANALYSIS_TASKS: Array<{ id: string; label: string; required: boolean }
   { id: 'deliveryAndServiceRequirements', label: '交货和服务要求', required: true },
   { id: 'procurementList', label: '采购清单', required: false },
   { id: 'responseFileRequirements', label: '响应文件要求', required: false },
+  { id: 'responseFormatRules', label: '标书格式规范（自动）', required: false },
+  { id: 'fixedBidDocumentFormat', label: '固定投标文件格式', required: true },
   { id: 'agentInfo', label: '代理机构信息', required: false },
   { id: 'keyInfo', label: '投标关键节点', required: false },
   { id: 'marginInfo', label: '投标保证金', required: false },
@@ -193,6 +200,7 @@ function getBidAnalysisTasks(mode: 'full' | 'key'): typeof BID_ANALYSIS_TASKS {
 const TASK_FIELD_TYPES: Record<string, string> = {
   bidSectionExtractionTask: 'bid-section-extraction',
   bidAnalysisTask: 'bid-analysis',
+  bidDocumentExtractionTask: 'extract-bid-document-structure',
   outlineGenerationTask: 'outline-generation',
   globalFactsTask: 'global-facts-generation',
   contentGenerationTask: 'content-generation',
@@ -229,6 +237,22 @@ function normalizeWorkflowKind(value: unknown): string {
 
 function isValidStep(value: unknown): boolean {
   return ['document-analysis', 'bid-analysis', 'outline-generation', 'global-facts', 'content-edit', 'expand'].includes(value as string);
+}
+
+export function deriveResumeStep(metaStep: unknown, tasks: Record<string, BackgroundTaskState | undefined>): string {
+  const hasTask = (task: BackgroundTaskState | undefined): boolean => Boolean(
+    task && ['running', 'pausing', 'paused'].includes(task.status),
+  );
+  if (hasTask(tasks.contentGenerationTask)) return 'content-edit';
+  // 全局事实步骤已从可见流程下线，进行中的旧任务也回到正文生成，避免工作台空白。
+  if (hasTask(tasks.outlineGenerationTask)) return 'outline-generation';
+  if (hasTask(tasks.bidAnalysisTask) || hasTask(tasks.bidSectionExtractionTask)) return 'bid-analysis';
+  if (isValidStep(metaStep)) {
+    const step = String(metaStep);
+    if (step === 'global-facts' || step === 'expand') return 'content-edit';
+    return step;
+  }
+  return 'document-analysis';
 }
 
 function isValidBidMode(value: unknown): value is 'key' | 'full' | 'custom' {
@@ -302,11 +326,18 @@ function normalizeBidAnalysisTaskIds(taskIds: unknown): string[] {
   return BID_ANALYSIS_TASKS.filter((t) => requestedIds.has(t.id)).map((t) => t.id);
 }
 
+function normalizeReferenceItemIds(value: unknown): string[] {
+  const ids = Array.isArray(value) ? value : [];
+  return [...new Set(ids.map((id) => String(id || '').trim()).filter((id) => id.includes('::')))];
+}
+
 function normalizeBidAnalysisConfig(mode: unknown, selectedTaskIds: unknown): { mode: string; selectedTaskIds: string[] } {
   const allTaskIds = BID_ANALYSIS_TASKS.map((t) => t.id);
   const requiredTaskIds = getBidAnalysisTasks('key').map((t) => t.id);
   const requiredSet = new Set(requiredTaskIds);
   const selectedSet = new Set([...requiredTaskIds, ...normalizeBidAnalysisTaskIds(selectedTaskIds)]);
+  if (selectedSet.has('responseFileRequirements')) selectedSet.add('responseFormatRules');
+  if (selectedSet.has('responseFileRequirements')) selectedSet.add('fixedBidDocumentFormat');
   const selectedIds = allTaskIds.filter((id) => selectedSet.has(id));
   const hasOptional = selectedIds.some((id) => !requiredSet.has(id));
   const hasAll = selectedIds.length === allTaskIds.length;
@@ -442,6 +473,10 @@ function collectLeafItems(items?: OutlineItem[]): OutlineItem[] {
   return (items || []).flatMap((item) => (item?.children?.length ? collectLeafItems(item.children) : [item]));
 }
 
+function collectOutlineItems(items?: OutlineItem[]): OutlineItem[] {
+  return (items || []).flatMap((item) => [item, ...(item?.children?.length ? collectOutlineItems(item.children) : [])]);
+}
+
 // 扁平化大纲树为行（snake_case 内部键，对齐桌面 flattenOutlineItems:275-296）。
 function flattenOutlineItems(items: OutlineItem[] | undefined, parentNodeId: string | null = null, level = 1): Array<Record<string, unknown>> {
   const rows: Array<Record<string, unknown>> = [];
@@ -464,6 +499,7 @@ function flattenOutlineItems(items: OutlineItem[] | undefined, parentNodeId: str
       outline_attribute: normalizeOutlineAttribute(item?.outlineAttribute),
       content_mode: normalizeOutlineContentMode(item?.contentMode),
       content_mode_note: item?.contentModeNote ? String(item.contentModeNote) : null,
+      hiddenFromOutline: item?.hiddenFromOutline === true,
     });
     if (item?.children?.length) {
       rows.push(...flattenOutlineItems(item.children, nodeId, level + 1));
@@ -542,6 +578,28 @@ async function writeMarkdownFile(targetPath: string, markdown: string, prefix: s
 // ---- store 工厂 ----
 
 export function createTechnicalPlanStore(prisma: PrismaClient) {
+  // Content generation can have many workers reporting progress at once. Keep
+  // writes for one project in order so Prisma does not exhaust its short
+  // interactive-transaction wait window while competing writes hold locks.
+  const projectWriteQueues = new Map<number, Promise<void>>();
+
+  async function withProjectWriteLock<T>(projectId: number, work: () => Promise<T>): Promise<T> {
+    const previous = projectWriteQueues.get(projectId) || Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    const queued = previous.catch(() => undefined).then(() => current);
+    projectWriteQueues.set(projectId, queued);
+    await previous.catch(() => undefined);
+    try {
+      return await work();
+    } finally {
+      release();
+      if (projectWriteQueues.get(projectId) === queued) {
+        projectWriteQueues.delete(projectId);
+      }
+    }
+  }
+
   // ---- meta 单例 ----
   async function ensureMetaRow(projectId: number, client: Db = prisma) {
     const existing = await client.technicalPlanMeta.findUnique({ where: { projectId } });
@@ -621,7 +679,7 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     return acc;
   }
 
-  async function loadOutlineData(projectId: number, meta: { outlineProjectName: string | null; outlineProjectOverview: string | null }, client: Db = prisma): Promise<OutlineData | null> {
+  async function loadOutlineData(projectId: number, meta: { outlineProjectName: string | null; outlineProjectOverview: string | null; outlineWordControlOptionsJson: unknown; outlineWordControlSnapshotJson: unknown }, client: Db = prisma): Promise<OutlineData | null> {
     const rows = await client.technicalPlanOutlineNode.findMany({
       where: { projectId },
       orderBy: [{ level: 'asc' }, { parentNodeId: 'asc' }, { sortOrder: 'asc' }],
@@ -629,6 +687,9 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     if (!rows.length) return null;
     const map = new Map<string, OutlineItem>();
     for (const row of rows) {
+      // Only field/table fill leaves are implicit TOC-hidden. Official nested
+      // format entries (attachments, numbered sub-items) keep their saved flag.
+      const fixedFormatChild = /^format-part-\d+-(?:field|table)-\d+$/u.test(String(row.nodeId || ''));
       map.set(row.nodeId, {
         id: row.nodeId,
         title: row.title,
@@ -642,8 +703,41 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
         outlineAttribute: normalizeOutlineAttribute(row.outlineAttribute),
         contentMode: normalizeOutlineContentMode(row.contentMode),
         contentModeNote: row.contentModeNote || undefined,
+        hiddenFromOutline: fixedFormatChild || row.hiddenFromOutline === true,
         children: [],
       });
+    }
+    const normalizeOutlineTitle = (value: unknown) => String(value || '')
+      .trim()
+      .replace(/^第?\s*[零〇一二三四五六七八九十百千万\d]+\s*(?:章|节|部分)?\s*[、.．:：)）]?\s*/u, '')
+      .replace(/[\s\p{P}\p{S}]+/gu, '')
+      .toLocaleLowerCase();
+    // Repair snapshots written before hiddenFromOutline existed. The fixed
+    // format adapter used stable ids, so we can hide only the known field and
+    // duplicate fixed-table wrappers while keeping real attachment/response
+    // nodes visible.
+    for (const row of rows) {
+      const item = map.get(row.nodeId);
+      if (!item || item.hiddenFromOutline || !row.parentNodeId) continue;
+      if (!/^format-part-\d+-node-\d+(?:-node-\d+)*$/u.test(String(row.nodeId || ''))) continue;
+      const parent = map.get(row.parentNodeId);
+      if (!parent) continue;
+      const itemTitle = normalizeOutlineTitle(item.title);
+      if (itemTitle && itemTitle === normalizeOutlineTitle(parent.title)) {
+        item.hiddenFromOutline = true;
+        continue;
+      }
+      const duplicateFixedTable = rows
+        .filter((siblingRow) => siblingRow.parentNodeId === row.parentNodeId && siblingRow.nodeId !== row.nodeId)
+        .some((siblingRow) => {
+          const sibling = map.get(siblingRow.nodeId);
+          return Boolean(
+            sibling
+            && /^format-part-\d+-table-\d+$/u.test(String(sibling.id || ''))
+            && normalizeOutlineTitle(sibling.title) === itemTitle,
+          );
+        });
+      if (duplicateFixedTable) item.hiddenFromOutline = true;
     }
     const roots: OutlineItem[] = [];
     for (const row of rows) {
@@ -676,8 +770,7 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
 
   async function loadContentSections(projectId: number, outlineData: OutlineData | null, client: Db = prisma): Promise<Record<string, ContentGenerationSectionState>> {
     const sections = await client.technicalPlanContentSection.findMany({ where: { projectId } });
-    const nodes = await client.technicalPlanOutlineNode.findMany({ where: { projectId }, select: { nodeId: true, title: true, content: true } });
-    const nodeMap = new Map(nodes.map((n) => [n.nodeId, n]));
+    const nodeMap = new Map(collectOutlineItems(outlineData?.outline || []).map((node) => [node.id, node]));
     const result: Record<string, ContentGenerationSectionState> = {};
     for (const row of sections) {
       const node = nodeMap.get(row.nodeId);
@@ -742,6 +835,24 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     return rows.map((r) => r.documentId);
   }
 
+  async function loadReferenceItemIds(projectId: number, client: Db = prisma): Promise<string[]> {
+    const rows = await client.$queryRaw<Array<{ ids: unknown }>>`
+      SELECT "referenceKnowledgeItemIdsJson" AS ids
+      FROM technical_plan_meta
+      WHERE "projectId" = ${projectId}
+    `;
+    return normalizeReferenceItemIds(rows[0]?.ids);
+  }
+
+  async function saveReferenceItemIds(projectId: number, value: unknown, client: Db = prisma): Promise<void> {
+    const ids = normalizeReferenceItemIds(value);
+    await client.$executeRaw`
+      UPDATE technical_plan_meta
+      SET "referenceKnowledgeItemIdsJson" = ${JSON.stringify(ids)}::jsonb
+      WHERE "projectId" = ${projectId}
+    `;
+  }
+
   function loadTenderSourceFiles(meta: { tenderFilesJson: unknown; tenderMarkdownPath: string | null; tenderFileName: string | null; tenderMarkdownChars: number; tenderMarkdownHash: string | null; tenderParserLabel: string | null; tenderImportedAt: string | null; updatedAt: string }): Record<string, unknown>[] {
     const sourceFiles = readJson<Record<string, unknown>[]>(meta.tenderFilesJson, []);
     if (Array.isArray(sourceFiles) && sourceFiles.length) {
@@ -750,6 +861,8 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
           id: String(file?.id || ''),
           fileName: String(file?.fileName || '招标文件'),
           markdownPath: String(file?.markdownPath || ''),
+          sourceFilePath: file?.sourceFilePath ? String(file.sourceFilePath) : undefined,
+          sourceFileHash: file?.sourceFileHash ? String(file.sourceFileHash) : undefined,
           markdownChars: Number(file?.markdownChars || 0),
           contentHash: String(file?.contentHash || ''),
           parserLabel: file?.parserLabel ? String(file.parserLabel) : undefined,
@@ -780,12 +893,22 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     const meta = await ensureMetaRow(projectId);
     const bidAnalysisMode = isValidBidMode(meta.bidAnalysisMode) ? meta.bidAnalysisMode : 'key';
     const bidAnalysisSelectedTaskIds = getBidAnalysisTaskIdsForConfig(bidAnalysisMode, readJson(meta.bidAnalysisSelectedTaskIdsJson, []));
-    const bidAnalysisTasks = await loadBidItems(projectId);
-    const outlineData = await loadOutlineData(projectId, meta);
-    const tasks = await loadTasks(projectId);
+    const [bidAnalysisTasks, outlineData, tasks, referenceKnowledgeDocumentIds, referenceKnowledgeItemIds, globalFacts, contentGenerationPlans] = await Promise.all([
+      loadBidItems(projectId),
+      loadOutlineData(projectId, meta),
+      loadTasks(projectId),
+      loadReferenceDocumentIds(projectId),
+      loadReferenceItemIds(projectId),
+      loadGlobalFacts(projectId),
+      loadContentPlans(projectId),
+    ]);
+    const [contentGenerationSections] = await Promise.all([
+      loadContentSections(projectId, outlineData),
+    ]);
     const bidSections = normalizeBidSections(readJson(meta.bidSectionsJson, []));
     const bidSectionExtractionTask = tasks.bidSectionExtractionTask;
     const tenderFiles = loadTenderSourceFiles(meta);
+    const primaryTenderSource = tenderFiles[0];
     const tenderFile = meta.tenderMarkdownPath
       ? {
           fileName: meta.tenderFileName || '技术方案招标文件',
@@ -795,6 +918,8 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
           originalMarkdownPath: meta.tenderOriginalMarkdownPath || meta.tenderMarkdownPath,
           originalMarkdownChars: Number(meta.tenderOriginalMarkdownChars || meta.tenderMarkdownChars || 0),
           originalContentHash: meta.tenderOriginalMarkdownHash || meta.tenderMarkdownHash || '',
+          sourceFilePath: primaryTenderSource?.sourceFilePath,
+          sourceFileHash: primaryTenderSource?.sourceFileHash,
           parserLabel: meta.tenderParserLabel || undefined,
           importedAt: meta.tenderImportedAt || undefined,
           selectedSectionId: meta.selectedSectionId || undefined,
@@ -817,7 +942,7 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     return {
       ...INITIAL_STATE,
       workflowKind: normalizeWorkflowKind(meta.workflowKind),
-      step: isValidStep(meta.step) ? meta.step : 'document-analysis',
+      step: deriveResumeStep(meta.step, tasks),
       tenderFile,
       tenderFiles,
       originalPlanFile,
@@ -838,14 +963,15 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
       mirrorProcurementEnabled: meta.mirrorProcurementEnabled !== false,
       outlineWordControlOptions: readJson<Record<string, unknown> | undefined>(meta.outlineWordControlOptionsJson, undefined),
       outlineWordControlSnapshot: readJson<Record<string, unknown> | undefined>(meta.outlineWordControlSnapshotJson, undefined),
-      referenceKnowledgeDocumentIds: await loadReferenceDocumentIds(projectId),
+      referenceKnowledgeDocumentIds,
+      referenceKnowledgeItemIds,
       ...tasks,
-      globalFacts: await loadGlobalFacts(projectId),
+      globalFacts,
       contentGenerationOptions: readJson(meta.contentGenerationOptionsJson, undefined),
       contentGenerationRuntime: readJson(meta.contentGenerationRuntimeJson, undefined),
       contentIllustrationPlan: readJson(meta.contentIllustrationPlanJson, undefined),
-      contentGenerationSections: await loadContentSections(projectId, outlineData),
-      contentGenerationPlans: await loadContentPlans(projectId),
+      contentGenerationSections,
+      contentGenerationPlans,
       outlineData,
     };
   }
@@ -1031,6 +1157,7 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
           outlineAttribute: row.outline_attribute as string,
           contentMode: row.content_mode as string,
           contentModeNote: (row.content_mode_note as string | null) ?? null,
+          hiddenFromOutline: row.hiddenFromOutline === true,
           updatedAt: ts,
         })),
       });
@@ -1101,6 +1228,121 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
         updatedAt: value.updated_at || ts,
       })),
     });
+  }
+
+  async function saveContentGenerationSnapshot(
+    projectId: number,
+    snapshot: {
+      sections: Record<string, Partial<ContentGenerationSectionState> & { content?: string }>;
+      plans: Record<string, Partial<ContentGenerationPlanState>>;
+      runtime: unknown;
+    },
+    client: Db,
+  ): Promise<void> {
+    const sectionEntries = Object.entries(snapshot.sections || {});
+    const sectionRows = await client.technicalPlanContentSection.findMany({
+      where: { projectId },
+      select: { nodeId: true, status: true, error: true, updatedAt: true },
+    });
+    const sectionMap = new Map(sectionRows.map((row) => [row.nodeId, row]));
+    const sectionCreates: Prisma.TechnicalPlanContentSectionCreateManyInput[] = [];
+    const sectionUpdates: Array<{ nodeId: string; section: Partial<ContentGenerationSectionState> & { content?: string } }> = [];
+    const nodeContentUpdates: Array<{ nodeId: string; content: string }> = [];
+    const outlineRows = await client.technicalPlanOutlineNode.findMany({
+      where: { projectId },
+      select: { nodeId: true, content: true },
+    });
+    const contentMap = new Map(outlineRows.map((row) => [row.nodeId, row.content]));
+    const sectionIds = sectionEntries.map(([nodeId]) => nodeId);
+
+    for (const [nodeId, section] of sectionEntries) {
+      const status = normalizeStatus(section?.status, ['idle', 'running', 'success', 'error'], 'idle');
+      const error = section?.error ? String(section.error) : null;
+      const updatedAt = section?.updated_at || now();
+      const existing = sectionMap.get(nodeId);
+      if (!existing) {
+        sectionCreates.push({ projectId, nodeId, status, error, updatedAt });
+      } else if (existing.status !== status || existing.error !== error || existing.updatedAt !== updatedAt) {
+        sectionUpdates.push({ nodeId, section: { ...section, status, error: error || undefined, updated_at: updatedAt } });
+      }
+      if (hasOwn(section, 'content')) {
+        const content = String(section.content || '');
+        if (contentMap.get(nodeId) !== content) nodeContentUpdates.push({ nodeId, content });
+      }
+    }
+
+    if (sectionCreates.length) await client.technicalPlanContentSection.createMany({ data: sectionCreates });
+    for (const { nodeId, section } of sectionUpdates) {
+      await client.technicalPlanContentSection.updateMany({
+        where: { projectId, nodeId },
+        data: {
+          status: normalizeStatus(section.status, ['idle', 'running', 'success', 'error'], 'idle'),
+          error: section.error ? String(section.error) : null,
+          updatedAt: section.updated_at || now(),
+        },
+      });
+    }
+    if (sectionIds.length) {
+      await client.technicalPlanContentSection.deleteMany({ where: { projectId, nodeId: { notIn: sectionIds } } });
+      await client.technicalPlanContentPlan.deleteMany({ where: { projectId, nodeId: { notIn: sectionIds } } });
+    } else {
+      await client.technicalPlanContentSection.deleteMany({ where: { projectId } });
+      await client.technicalPlanContentPlan.deleteMany({ where: { projectId } });
+    }
+    for (const row of nodeContentUpdates) {
+      await client.technicalPlanOutlineNode.updateMany({
+        where: { projectId, nodeId: row.nodeId },
+        data: { content: row.content, updatedAt: now() },
+      });
+    }
+
+    const planEntries = Object.entries(snapshot.plans || {}).filter(([, value]) => value?.plan && Number(value.plan_version) > 0);
+    const planRows = await client.technicalPlanContentPlan.findMany({
+      where: { projectId },
+      select: { nodeId: true, planJson: true, updatedAt: true },
+    });
+    const planMap = new Map(planRows.map((row) => [row.nodeId, row]));
+    const planCreates: Prisma.TechnicalPlanContentPlanCreateManyInput[] = [];
+    const planUpdates: Array<{ nodeId: string; value: Partial<ContentGenerationPlanState> }> = [];
+    const planIds = planEntries.map(([nodeId]) => nodeId);
+    for (const [nodeId, value] of planEntries) {
+      const updatedAt = value.updated_at || now();
+      const existing = planMap.get(nodeId);
+      if (!existing) {
+        planCreates.push({
+          projectId,
+          nodeId,
+          planJson: {
+            plan_version: Number(value.plan_version),
+            plan: value.plan as unknown as Prisma.InputJsonValue,
+            ...(value.table_requirement ? { table_requirement: value.table_requirement } : {}),
+          } as unknown as Prisma.InputJsonValue,
+          updatedAt,
+        });
+      } else if (existing.updatedAt !== updatedAt) {
+        planUpdates.push({ nodeId, value });
+      }
+    }
+    if (planCreates.length) await client.technicalPlanContentPlan.createMany({ data: planCreates });
+    for (const { nodeId, value } of planUpdates) {
+      await client.technicalPlanContentPlan.updateMany({
+        where: { projectId, nodeId },
+        data: {
+          planJson: {
+            plan_version: Number(value.plan_version),
+            plan: value.plan as unknown as Prisma.InputJsonValue,
+            ...(value.table_requirement ? { table_requirement: value.table_requirement } : {}),
+          } as unknown as Prisma.InputJsonValue,
+          updatedAt: value.updated_at || now(),
+        },
+      });
+    }
+    if (planIds.length) {
+      await client.technicalPlanContentPlan.deleteMany({ where: { projectId, nodeId: { notIn: planIds } } });
+    } else {
+      await client.technicalPlanContentPlan.deleteMany({ where: { projectId } });
+    }
+    await updateMeta(projectId, { contentGenerationRuntimeJson: jsonOrNull(snapshot.runtime) }, client);
   }
 
   async function loadOutlinePersistenceSnapshot(projectId: number, client: Db) {
@@ -1318,6 +1560,7 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
 
     const nextBidMode = isValidBidMode(partial.bidAnalysisMode) ? partial.bidAnalysisMode : meta.bidAnalysisMode;
     if (hasOwn(partial, 'referenceKnowledgeDocumentIds')) await replaceReferenceDocumentIds(projectId, partial.referenceKnowledgeDocumentIds, client);
+    if (hasOwn(partial, 'referenceKnowledgeItemIds')) await saveReferenceItemIds(projectId, partial.referenceKnowledgeItemIds, client);
     if (hasOwn(partial, 'bidAnalysisTasks')) await saveBidItems(projectId, partial.bidAnalysisTasks as Record<string, Partial<BidAnalysisTaskState>>, nextBidMode, client);
     if (hasOwn(partial, 'projectOverview')) await upsertDerivedBidItem(projectId, 'projectOverview', partial.projectOverview, nextBidMode, client);
     if (hasOwn(partial, 'techRequirements')) await upsertDerivedBidItem(projectId, 'techRequirements', partial.techRequirements, nextBidMode, client);
@@ -1346,10 +1589,32 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
   }
 
   async function updateTechnicalPlan(projectId: number, partial: Record<string, unknown>): Promise<TechnicalPlanState> {
-    await prisma.$transaction(async (tx) => {
-      await applyPartial(projectId, partial || {}, tx);
+    await withProjectWriteLock(projectId, async () => {
+      await prisma.$transaction(async (tx) => {
+        await applyPartial(projectId, partial || {}, tx);
+      });
     });
     return loadTechnicalPlan(projectId);
+  }
+
+  async function persistTechnicalPlanTask(projectId: number, field: string, task: Partial<BackgroundTaskState> | undefined): Promise<Record<string, unknown>> {
+    const type = TASK_FIELD_TYPES[field];
+    if (!type) throw new Error(`未知的技术方案任务字段：${field}`);
+    await withProjectWriteLock(projectId, () => prisma.$transaction((tx) => saveTask(projectId, type, task, tx)));
+    return { [field]: task };
+  }
+
+  // 长任务的高频进度更新只需要写入传入字段，不需要重新装配数百个目录节点和正文小节。
+  // 调用方随后通过任务事件广播增量快照，避免每个 AI 子任务都触发一次完整 loadTechnicalPlan。
+  async function persistTechnicalPlanPatch(projectId: number, partial: Record<string, unknown>): Promise<void> {
+    await withProjectWriteLock(projectId, () => prisma.$transaction((tx) => applyPartial(projectId, partial || {}, tx)));
+  }
+
+  async function persistContentGenerationSnapshot(
+    projectId: number,
+    snapshot: { sections: Record<string, Partial<ContentGenerationSectionState> & { content?: string }>; plans: Record<string, Partial<ContentGenerationPlanState>>; runtime: unknown },
+  ): Promise<void> {
+    await withProjectWriteLock(projectId, () => prisma.$transaction((tx) => saveContentGenerationSnapshot(projectId, snapshot, tx)));
   }
 
   // ---- 公开写入方法 ----
@@ -1414,15 +1679,16 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
 
   async function saveOutlineConfig(
     projectId: number,
-    payload: { referenceKnowledgeDocumentIds?: unknown; outlineExpansionMode?: unknown; mirrorProcurementEnabled?: unknown; outlineWordControlOptions?: unknown } | undefined,
+    payload: { referenceKnowledgeDocumentIds?: unknown; referenceKnowledgeItemIds?: unknown; outlineExpansionMode?: unknown; mirrorProcurementEnabled?: unknown; outlineWordControlOptions?: unknown } | undefined,
   ): Promise<TechnicalPlanState> {
-    const { referenceKnowledgeDocumentIds, outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions } = payload || {};
+    const { referenceKnowledgeDocumentIds, referenceKnowledgeItemIds, outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions } = payload || {};
     return updateTechnicalPlan(projectId, {
       outlineMode: 'aligned',
       outlineExpansionMode: isValidOutlineExpansionMode(outlineExpansionMode) ? outlineExpansionMode : 'ai-complement',
       mirrorProcurementEnabled: mirrorProcurementEnabled !== false,
       outlineWordControlOptions: normalizeOutlineWordControlOptions(outlineWordControlOptions),
       referenceKnowledgeDocumentIds,
+      referenceKnowledgeItemIds,
     });
   }
 
@@ -1491,7 +1757,14 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
       const ts = now();
       const node = await tx.technicalPlanOutlineNode.findFirst({ where: { projectId, nodeId }, select: { nodeId: true, title: true } });
       if (!node) throw new Error('当前目录中未找到该章节');
-      const nextContent = String(content || '');
+      const project = await tx.project.findUnique({
+        where: { id: projectId },
+        select: { subjectReplacements: true },
+      });
+      const nextContent = applySubjectReplacement(
+        String(content || ''),
+        normalizeSubjectReplacements(project?.subjectReplacements),
+      );
       await tx.technicalPlanOutlineNode.updateMany({ where: { projectId, nodeId }, data: { content: nextContent, updatedAt: ts } });
       await tx.technicalPlanContentSection.upsert({
         where: { projectId_nodeId: { projectId, nodeId } },
@@ -1621,6 +1894,23 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     }
   }
 
+  async function readTenderSourceDocx(projectId: number, sourceId: string): Promise<Buffer | null> {
+    const meta = await ensureMetaRow(projectId);
+    const target = loadTenderSourceFiles(meta).find((file) => file.id === String(sourceId || ''));
+    if (!target?.sourceFilePath || !target.sourceFileHash) return null;
+    const paths = createWorkspacePaths(projectId);
+    const absolutePath = paths.resolve(String(target.sourceFilePath));
+    const relative = path.relative(paths.workspaceDir, absolutePath);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
+    try {
+      const buffer = await fs.readFile(absolutePath);
+      const hash = createHash('sha256').update(buffer).digest('hex');
+      return hash === target.sourceFileHash ? buffer : null;
+    } catch {
+      return null;
+    }
+  }
+
   async function readOriginalPlanMarkdown(projectId: number): Promise<string> {
     const meta = await ensureMetaRow(projectId);
     if (!meta.originalPlanMarkdownPath) return '';
@@ -1670,19 +1960,29 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     const fileName = docs.length > 1 ? `${docs.length} 份招标文件` : docs[0].fileName || '未命名文件';
     const parserLabel = docs.length > 1 ? null : docs[0].parserLabel || null;
 
-    // 清空旧的分源文件目录，写每份独立 markdown（对齐 clearTenderSourceFiles + writeTenderSourceMarkdown）。
-    await fs.rm(paths.technicalPlanTenderFilesDir, { recursive: true, force: true }).catch(() => undefined);
+    // Write a new immutable import version before swapping DB pointers. A failed
+    // filesystem write or transaction must leave the currently selected tender intact.
+    const importId = randomUUID();
     const tenderFilesJson: Array<Record<string, unknown>> = [];
     for (let index = 0; index < docs.length; index++) {
       const doc = docs[index];
       const markdown = String(doc.markdown || '').trim();
       const id = createTenderSourceId(doc.fileName, markdown, index);
-      const relPath = path.join('technical-plan', 'tender-files', `${id}-${safeFileNamePart(doc.fileName)}.md`).replace(/\\/g, '/');
+      const relPath = path.join('technical-plan', 'tender-imports', importId, 'sources', `${id}-${safeFileNamePart(doc.fileName)}.md`).replace(/\\/g, '/');
       await writeMarkdownFile(paths.resolve(relPath), markdown, id);
+      let sourceFilePath: string | undefined;
+      let sourceFileHash: string | undefined;
+      if (doc.sourceFileBuffer?.length && path.extname(doc.fileName).toLowerCase() === '.docx') {
+        sourceFilePath = path.join('technical-plan', 'tender-imports', importId, 'sources', `${id}-${safeFileNamePart(doc.fileName)}.source.docx`).replace(/\\/g, '/');
+        await fs.mkdir(path.dirname(paths.resolve(sourceFilePath)), { recursive: true });
+        await fs.writeFile(paths.resolve(sourceFilePath), doc.sourceFileBuffer, { flag: 'wx' });
+        sourceFileHash = createHash('sha256').update(doc.sourceFileBuffer).digest('hex');
+      }
       tenderFilesJson.push({
         id,
         fileName: doc.fileName || '招标文件',
         markdownPath: relPath,
+        ...(sourceFilePath ? { sourceFilePath, sourceFileHash } : {}),
         markdownChars: markdown.length,
         contentHash: doc.hash || shortHash(markdown),
         parserLabel: doc.parserLabel || undefined,
@@ -1690,12 +1990,14 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
         updatedAt: now(),
       });
     }
-    // 合并 markdown 落 tender.md + tender-original.md（备份，供 checkBidSections/selectBidSection 用）
-    await writeMarkdownFile(paths.technicalPlanTenderMarkdownPath, combinedMarkdown, 'tender');
-    await writeMarkdownFile(paths.technicalPlanTenderOriginalMarkdownPath, combinedMarkdown, 'tender-original');
-    const tenderMarkdownRelativePath = paths.relativize(paths.technicalPlanTenderMarkdownPath);
-    const tenderOriginalRelativePath = paths.relativize(paths.technicalPlanTenderOriginalMarkdownPath);
+    const tenderMarkdownPath = paths.resolve(path.join('technical-plan', 'tender-imports', importId, 'tender.md'));
+    const tenderOriginalPath = paths.resolve(path.join('technical-plan', 'tender-imports', importId, 'tender-original.md'));
+    await writeMarkdownFile(tenderMarkdownPath, combinedMarkdown, 'tender');
+    await writeMarkdownFile(tenderOriginalPath, combinedMarkdown, 'tender-original');
+    const tenderMarkdownRelativePath = paths.relativize(tenderMarkdownPath);
+    const tenderOriginalRelativePath = paths.relativize(tenderOriginalPath);
 
+    const previousMeta = await ensureMetaRow(projectId);
     await prisma.$transaction(async (tx) => {
       await clearDownstreamFromTender(projectId, tx);
       await updateMeta(
@@ -1715,6 +2017,18 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
         tx,
       );
     });
+    const oldTenderPaths = [
+      previousMeta.tenderMarkdownPath,
+      previousMeta.tenderOriginalMarkdownPath,
+      ...loadTenderSourceFiles(previousMeta).map((file) => String(file.markdownPath || '')),
+      ...loadTenderSourceFiles(previousMeta).map((file) => String(file.sourceFilePath || '')),
+    ].filter((value): value is string => Boolean(value));
+    const oldTenderAbsolutePaths = oldTenderPaths.map((value) => paths.resolve(value));
+    await Promise.all(oldTenderAbsolutePaths.map((oldPath) => {
+      const relative = path.relative(paths.workspaceDir, oldPath);
+      if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return Promise.resolve();
+      return fs.rm(oldPath, { force: true }).catch(() => undefined);
+    }));
     return {
       success: true,
       message: '招标文件已导入',
@@ -1734,9 +2048,12 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
       return { success: false, message: '文件内容为空或解析失败', state: await loadTechnicalPlan(projectId), markdown: '' };
     }
     const paths = createWorkspacePaths(projectId);
-    await writeMarkdownFile(paths.technicalPlanOriginalPlanMarkdownPath, markdown, 'original-plan');
-    const originalPlanRelativePath = paths.relativize(paths.technicalPlanOriginalPlanMarkdownPath);
+    const importId = randomUUID();
+    const originalPlanPath = paths.resolve(path.join('technical-plan', 'original-plan-imports', importId, 'original-plan.md'));
+    await writeMarkdownFile(originalPlanPath, markdown, 'original-plan');
+    const originalPlanRelativePath = paths.relativize(originalPlanPath);
 
+    const previousMeta = await ensureMetaRow(projectId);
     await prisma.$transaction(async (tx) => {
       await clearDownstreamFromOriginalPlan(projectId, tx);
       await updateMeta(
@@ -1753,6 +2070,13 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
         tx,
       );
     });
+    if (previousMeta.originalPlanMarkdownPath) {
+      const oldPath = paths.resolve(previousMeta.originalPlanMarkdownPath);
+      const relative = path.relative(paths.workspaceDir, oldPath);
+      if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) {
+        await fs.rm(oldPath, { force: true }).catch(() => undefined);
+      }
+    }
     return {
       success: true,
       message: '原方案已导入',
@@ -1764,6 +2088,9 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
   return {
     loadTechnicalPlan,
     updateTechnicalPlan,
+    persistTechnicalPlanTask,
+    persistTechnicalPlanPatch,
+    persistContentGenerationSnapshot,
     updateStep,
     setWorkflowKind,
     switchWorkflowKind,
@@ -1778,6 +2105,7 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     readTenderMarkdown,
     readOriginalTenderMarkdown,
     readTenderSourceMarkdown,
+    readTenderSourceDocx,
     readOriginalPlanMarkdown,
     prepareBidSectionExtraction,
     importTenderDocument,

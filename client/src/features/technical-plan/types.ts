@@ -6,7 +6,7 @@ export type BidAnalysisMode = 'key' | 'full' | 'custom';
 export type BidAnalysisTaskStatus = 'idle' | 'running' | 'success' | 'error';
 export type BidSectionMode = 'single' | 'multiple';
 export type BidSectionExtractionStatus = 'idle' | 'running' | 'success' | 'error';
-export type BackgroundTaskType = 'bid-section-extraction' | 'bid-analysis' | 'outline-generation' | 'global-facts-generation' | 'content-generation';
+export type BackgroundTaskType = 'bid-section-extraction' | 'bid-analysis' | 'extract-bid-document-structure' | 'outline-generation' | 'global-facts-generation' | 'content-generation';
 export type BackgroundTaskStatus = 'running' | 'pausing' | 'paused' | 'success' | 'error';
 export type ContentGenerationSectionStatus = 'idle' | 'running' | 'success' | 'error';
 export type ContentTableRequirement = 'none' | 'light' | 'moderate' | 'heavy';
@@ -30,6 +30,7 @@ export interface ContentGenerationOptions {
   maxHtmlImages: number;
   htmlImageTypes: string;
   tableRequirement: ContentTableRequirement;
+  fillFixedFormatNodes?: boolean;
   minimumWords?: number;
   enableConsistencyAudit: boolean;
   consistencyRepairMode: ConsistencyRepairMode;
@@ -69,6 +70,12 @@ export interface BackgroundTaskState {
       section_words?: number;
       strict_section_words?: boolean;
       current_words?: number;
+      total_adjustment_mode?: 'expand' | 'shrink' | '';
+      total_adjustment_round?: number;
+      total_adjustment_target_words?: number;
+      total_adjustment_total?: number;
+      total_adjustment_completed?: number;
+      total_adjustment_failed?: number;
       audit_group_total?: number;
       audit_group_completed?: number;
       audit_conflict_total?: number;
@@ -219,6 +226,8 @@ export interface TechnicalPlanTenderFile {
   originalMarkdownPath?: string;
   originalMarkdownChars?: number;
   originalContentHash?: string;
+  sourceFilePath?: string;
+  sourceFileHash?: string;
   parserLabel?: string;
   importedAt?: string;
   selectedSectionId?: string;
@@ -232,6 +241,8 @@ export interface TechnicalPlanTenderSourceFile {
   markdownPath: string;
   markdownChars: number;
   contentHash: string;
+  sourceFilePath?: string;
+  sourceFileHash?: string;
   parserLabel?: string;
   importedAt?: string;
   updatedAt: string;
@@ -286,6 +297,7 @@ export interface TechnicalPlanState {
   outlineWordControlSnapshot?: Record<string, unknown>;
   mirrorProcurementEnabled?: boolean;
   referenceKnowledgeDocumentIds: string[];
+  referenceKnowledgeItemIds: string[];
   bidSectionExtractionTask?: BackgroundTaskState;
   bidAnalysisTask?: BackgroundTaskState;
   outlineGenerationTask?: BackgroundTaskState;

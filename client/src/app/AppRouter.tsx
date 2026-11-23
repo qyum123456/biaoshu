@@ -25,6 +25,7 @@ import FaqPage from '../features/feedback/pages/FaqPage';
 import TechnicalPlanHome from '../features/technical-plan/pages/TechnicalPlanHome';
 import SecondaryMenuPage from '../shared/ui/SecondaryMenuPage';
 import ResponseDeviationWorkbenchPage from '../features/response-deviation/pages/ResponseDeviationWorkbenchPage';
+import { useProject } from './ProjectContext';
 
 interface AppRouterProps {
   activeSection: SectionId;
@@ -36,6 +37,7 @@ interface AppRouterProps {
 
 function AppRouter({ activeSection, developerMode, onDeveloperModeChange, onSectionChange, registerLeaveGuard }: AppRouterProps) {
   const { user } = useAuth();
+  const { activeProjectId } = useProject();
   const activeMenuItem = getAppMenuItemById(activeSection, developerMode);
   const [editingTemplateId, setEditingTemplateId] = useState<string | null>(null);
 
@@ -64,15 +66,15 @@ function AppRouter({ activeSection, developerMode, onDeveloperModeChange, onSect
     case 'dashboard':
       return <DashboardPage onSectionChange={onSectionChange} />;
     case 'project-summary':
-      return <ProjectSummaryPage onSectionChange={onSectionChange} />;
+      return <ProjectSummaryPage key={activeProjectId ?? 'no-project'} onSectionChange={onSectionChange} />;
     case 'user-management':
       return <UserManagementPage />;
     case 'prompt-management':
       return <PromptManagementPage />;
     case 'technical-plan':
-      return <TechnicalPlanHome workflowKind="technical-plan" registerLeaveGuard={registerLeaveGuard} onSectionChange={onSectionChange} />;
+      return <TechnicalPlanHome key={activeProjectId ?? 'no-project'} workflowKind="technical-plan" registerLeaveGuard={registerLeaveGuard} onSectionChange={onSectionChange} />;
     case 'existing-plan-expansion':
-      return <TechnicalPlanHome workflowKind="existing-plan-expansion" registerLeaveGuard={registerLeaveGuard} onSectionChange={onSectionChange} />;
+      return <TechnicalPlanHome key={activeProjectId ?? 'no-project'} workflowKind="existing-plan-expansion" registerLeaveGuard={registerLeaveGuard} onSectionChange={onSectionChange} />;
     case 'business-bid':
       return <BusinessBidPage />;
     case 'response-deviation-table':

@@ -16,6 +16,36 @@ function reporterFixture() {
 
 const config = { model_name: 'test-model', text_model_provider: 'test', request_mode: 'normal' };
 
+test('默认 JSON 修复保留原始资料和结构要求，切换模型无须改业务代码', async () => {
+  let calls = 0;
+  const source = '评分原文：现场服务质量；要求返回 groups，每项包含 requirement_id、title。';
+  const result = await collectJsonResponseWithConfigForTest({}, config, {
+    messages: [{ role: 'user', content: source }],
+    validator(value: any) { if (!value.groups?.length) throw new Error('groups 不能为空'); },
+  }, async (_app: any, _config: any, request: any) => {
+    calls++;
+    if (calls === 1) return '{"groups":[]}';
+    assert.ok(request.messages.some((m: any) => m.content === source), '修复请求丢失了原文及输出结构');
+    return '{"groups":[{"requirement_id":"R1","title":"现场服务质量"}]}';
+  });
+  assert.equal(result.groups[0].title, '现场服务质量');
+  assert.equal(calls, 2);
+});
+
+test('修复阶段的服务故障保留 HTTP 错误，不伪装成格式错误或叠加重试', async () => {
+  let calls = 0;
+  const upstream = Object.assign(new Error('Service temporarily unavailable'), { status: 503, isAiRequestError: true, aiRequestRetryable: false });
+  await assert.rejects(collectJsonResponseWithConfigForTest({}, config, {
+    messages: [{ role: 'user', content: '提取评分项' }],
+    failureMessage: '格式无效',
+  }, async () => {
+    calls++;
+    if (calls === 1) return '{bad';
+    throw upstream;
+  }), (error: any) => error.status === 503 && error.message === upstream.message);
+  assert.equal(calls, 2);
+});
+
 test('records malformed primary and successful repair without exposing prompt text', async () => {
   const { reporter, calls } = reporterFixture();
   const responses = ['{"groups":', '{"groups":[{"id":"term","title":"服务期限","content":"服务期限：二年"}]}'];

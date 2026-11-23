@@ -2,6 +2,7 @@
 // （is*Block 分类器 + createRawBlocks/mergeSemanticBlocks/filterBlocks + renderBlocksForPrompt）。
 // 无 Electron 耦合，仅依赖 userTextSplitter 拆分超大块。LLM 抽取/匹配留 P6，不在本模块。
 import { splitUserTextByContextLimit } from '../document/userTextSplitter';
+import { readableMath } from '../document/readableMath';
 
 const oversizedBlockChars = 8000;
 const semanticMergeTargetChars = 500;
@@ -265,10 +266,8 @@ export function filterBlocks(rawBlocks: KnowledgeBlock[]): FilterBlocksResult {
       ? 'empty'
       : isPageNumberBlock(block.content)
         ? 'page_number'
-        : getContentCharCount(block.content) < 100
-          ? 'too_short'
-          : isCatalogBlock(block.content)
-            ? 'catalog'
+        : isCatalogBlock(block.content)
+          ? 'catalog'
             : repeated
               ? 'repeated_header_footer'
               : isCoverBlock(block.content, index)
@@ -300,7 +299,19 @@ export function renderBlocksForPrompt(blocks: KnowledgeBlock[]): string {
       `type: ${block.type}`,
       `heading_path: ${headingPath}`,
       'text:',
-      block.content,
+      describeKnowledgeImages(readableMath(block.content)),
     ].join('\n');
   }).join('\n\n');
+}
+
+function describeKnowledgeImages(content: string): string {
+  return String(content || '')
+    .replace(/!\[([^\]]*)\]\(kb-image:[^)\s]+\)/g, (_match, alt: string) => {
+      const label = String(alt || '').trim();
+      return label ? `【图片】${label}` : '【图片】插图';
+    })
+    .replace(/<img\b[^>]*\bkb-image:[^>"']+[^>]*>/gi, (tag) => {
+      const alt = /\balt=["']([^"']*)["']/i.exec(tag)?.[1]?.trim();
+      return alt ? `【图片】${alt}` : '【图片】插图';
+    });
 }

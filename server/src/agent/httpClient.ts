@@ -160,7 +160,7 @@ export async function requestJson(
       fetchOptions.dispatcher = options.dispatcher;
     }
     const fetchImpl = options.dispatcher ? undiciFetch : fetch;
-    response = (await fetchImpl(`${server.baseUrl}${routePath}`, fetchOptions as RequestInit)) as Response;
+    response = (await fetchImpl(`${server.baseUrl}${routePath}`, fetchOptions as any)) as Response;
 
     const data = await readJsonResponse(response, `OpenCode 请求失败：${routePath}`);
     emitHttpActivity(options.onActivity, {

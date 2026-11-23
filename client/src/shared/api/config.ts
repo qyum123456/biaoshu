@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { http } from './http';
 import type { ClientConfig, ConfigSaveResult } from '../types/config';
+import type { DeveloperTextTokenStats } from '../types/ipc';
 
 export type { ClientConfig };
 
@@ -45,4 +46,14 @@ export function useSaveUserConfig() {
     mutationFn: (patch: Partial<ClientConfig>) => saveUserConfig(patch),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['config'] }),
   });
+}
+
+export async function fetchTokenStats(): Promise<DeveloperTextTokenStats> {
+  const { data } = await http.get<DeveloperTextTokenStats>('/config/token-stats');
+  return data;
+}
+
+export async function resetTokenStats(): Promise<DeveloperTextTokenStats> {
+  const { data } = await http.post<DeveloperTextTokenStats>('/config/token-stats/reset');
+  return data;
 }

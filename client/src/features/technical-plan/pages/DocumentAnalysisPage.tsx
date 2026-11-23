@@ -3,13 +3,13 @@ import { isLibreOfficeRequiredMessage, MarkdownFullscreenViewer, MarkdownRendere
 import { useConfirmAction } from '../hooks/useConfirmAction';
 import type { FileParserProvider } from '../../../shared/types';
 import type { TechnicalPlanOriginalPlanFile, TechnicalPlanState, TechnicalPlanTenderFile, TechnicalPlanTenderSourceFile, TechnicalPlanWorkflowKind } from '../types';
+import WorkflowRefreshButton from '../components/WorkflowRefreshButton';
 
 type TechnicalPlanUploadBusy = 'tender' | 'originalPlan' | null;
 
 const parserLabels: Record<FileParserProvider, string> = {
   local: '本地解析',
-  'mineru-accurate-api': 'MinerU 精准解析 API',
-  'mineru-agent-api': 'MinerU-Agent 轻量解析 API',
+  mineru: 'MinerU',
 };
 
 const documentLabels = {
@@ -37,6 +37,7 @@ interface DocumentAnalysisPageProps {
   originalPlanFile: TechnicalPlanOriginalPlanFile | null;
   originalPlanMarkdown: string;
   hasGeneratedOutline: boolean;
+  onRefresh: () => void;
   onFileImported: (state: TechnicalPlanState, markdown: string) => void;
   onOriginalPlanImported: (state: TechnicalPlanState, markdown: string) => void;
 }
@@ -49,11 +50,15 @@ function DocumentAnalysisPage({
   originalPlanFile,
   originalPlanMarkdown,
   hasGeneratedOutline,
+  onRefresh,
   onFileImported,
   onOriginalPlanImported,
 }: DocumentAnalysisPageProps) {
   const [configuredParserLabel, setConfiguredParserLabel] = useState(parserLabels.local);
   const [busy, setBusy] = useState<TechnicalPlanUploadBusy>(null);
+  const [pendingFileNames, setPendingFileNames] = useState<string[]>([]);
+  const [parseElapsedSeconds, setParseElapsedSeconds] = useState(0);
+  const [parseStartedAt, setParseStartedAt] = useState<number | null>(null);
   const [activeDocumentTab, setActiveDocumentTab] = useState('tender');
   const [tenderSourceMarkdowns, setTenderSourceMarkdowns] = useState<Record<string, string>>({});
   const [loadingTenderSourceId, setLoadingTenderSourceId] = useState('');
@@ -63,6 +68,26 @@ function DocumentAnalysisPage({
   const isExpansionWorkflow = workflowKind === 'existing-plan-expansion';
   const isBusy = busy !== null;
   const firstTenderSourceId = tenderFiles[0]?.id || '';
+
+  useEffect(() => {
+    if (!busy || !parseStartedAt) {
+      setParseElapsedSeconds(0);
+      return;
+    }
+    const updateElapsed = () => setParseElapsedSeconds(Math.floor((Date.now() - parseStartedAt) / 1000));
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 1000);
+    return () => window.clearInterval(timer);
+  }, [busy, parseStartedAt]);
+
+  const parseStage = !parseStartedAt
+    ? '等待选择文件'
+    : parseElapsedSeconds < 3
+    ? '文件已选择，正在上传到服务器'
+    : parseElapsedSeconds < 12
+      ? `正在使用${configuredParserLabel}提取文本和表格`
+      : '正在整理 Markdown 并保存解析结果';
+  const parseFilesText = pendingFileNames.length ? pendingFileNames.join('、') : '等待选择文件';
 
   useEffect(() => {
     let mounted = true;
@@ -143,7 +168,12 @@ function DocumentAnalysisPage({
 
     try {
       setBusy('tender');
-      const result = await window.yibiao?.technicalPlan.importTenderDocument();
+      setParseStartedAt(null);
+      setPendingFileNames([]);
+      const result = await window.yibiao?.technicalPlan.importTenderDocument((files) => {
+        if (files.length > 0) setParseStartedAt(Date.now());
+        setPendingFileNames(files.map((file) => file.name));
+      });
 
       if (!result?.success) {
         const message = result?.message || '未导入文件';
@@ -176,6 +206,8 @@ function DocumentAnalysisPage({
       showToast(message, 'error');
     } finally {
       setBusy(null);
+      setParseStartedAt(null);
+      setPendingFileNames([]);
     }
   };
 
@@ -193,7 +225,12 @@ function DocumentAnalysisPage({
 
     try {
       setBusy('originalPlan');
-      const result = await window.yibiao?.technicalPlan.importOriginalPlanDocument();
+      setParseStartedAt(null);
+      setPendingFileNames([]);
+      const result = await window.yibiao?.technicalPlan.importOriginalPlanDocument((files) => {
+        if (files.length > 0) setParseStartedAt(Date.now());
+        setPendingFileNames(files.map((file) => file.name));
+      });
 
       if (!result?.success) {
         const message = result?.message || '未导入文件';
@@ -222,6 +259,8 @@ function DocumentAnalysisPage({
       showToast(message, 'error');
     } finally {
       setBusy(null);
+      setParseStartedAt(null);
+      setPendingFileNames([]);
     }
   };
 
@@ -256,6 +295,7 @@ function DocumentAnalysisPage({
             <h2>选择标书</h2>
             <p>默认解析方案：{configuredParserLabel}</p>
           </div>
+          <WorkflowRefreshButton onClick={onRefresh} />
         </div>
 
         <div className="technical-document-upload-stack">
@@ -265,7 +305,15 @@ function DocumentAnalysisPage({
               <strong>招标文件</strong>
             </div>
             <div className="technical-document-upload-content">
-              {tenderFile ? (
+              {busy === 'tender' ? (
+                <div className="technical-document-parse-progress" role="status" aria-live="polite">
+                  <span className="technical-document-parse-spinner" aria-hidden="true" />
+                  <div>
+                    <strong>{parseStage}</strong>
+                    <span>{parseFilesText} · 已耗时 {parseElapsedSeconds} 秒</span>
+                  </div>
+                </div>
+              ) : tenderFile ? (
                 <DocumentFilePill file={tenderFile} />
               ) : (
                 <div className="technical-document-empty-upload">
@@ -288,7 +336,15 @@ function DocumentAnalysisPage({
                 <strong>原方案</strong>
               </div>
               <div className="technical-document-upload-content">
-                {originalPlanFile ? (
+                {busy === 'originalPlan' ? (
+                  <div className="technical-document-parse-progress" role="status" aria-live="polite">
+                    <span className="technical-document-parse-spinner" aria-hidden="true" />
+                    <div>
+                      <strong>{parseStage}</strong>
+                      <span>{parseFilesText} · 已耗时 {parseElapsedSeconds} 秒</span>
+                    </div>
+                  </div>
+                ) : originalPlanFile ? (
                   <DocumentFilePill file={originalPlanFile} />
                 ) : (
                   <div className="technical-document-empty-upload">

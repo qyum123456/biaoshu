@@ -33,6 +33,7 @@ function MyTemplatesPage({ onCreateTemplate, onEditTemplate }: MyTemplatesPagePr
   const [deleteTarget, setDeleteTarget] = useState<ExportTemplateRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [defaultTemplateId, setDefaultTemplateId] = useState<string | null>(null);
 
   const visibleTemplates = useMemo(() => {
     if (filter === 'shared') return templates.filter((t) => t.is_shared);
@@ -51,6 +52,8 @@ function MyTemplatesPage({ onCreateTemplate, onEditTemplate }: MyTemplatesPagePr
       const items = await window.yibiao?.templates.list();
       const nextTemplates = items || [];
       setTemplates(nextTemplates);
+      const config = await window.yibiao?.config.load();
+      setDefaultTemplateId(config?.default_export_template_id || null);
       setSelectedId((prev) => (nextTemplates.some((t) => t.template_id === prev) ? prev : nextTemplates[0]?.template_id || ''));
     } catch (error) {
       showToast(error instanceof Error ? error.message : '读取模板列表失败', 'error');
@@ -60,6 +63,21 @@ function MyTemplatesPage({ onCreateTemplate, onEditTemplate }: MyTemplatesPagePr
       setLoading(false);
     }
   }, [showToast]);
+
+  const handleSetDefault = async (template: ExportTemplateRecord) => {
+    try {
+      const nextId = defaultTemplateId === template.template_id ? null : template.template_id;
+      const result = await window.yibiao?.config.save({ default_export_template_id: nextId } as any) as { config?: { default_export_template_id?: string | null } } | undefined;
+      const persistedId = result?.config?.default_export_template_id;
+      if (nextId && persistedId !== nextId) {
+        throw new Error('默认模板保存未生效，请重启服务后重试');
+      }
+      setDefaultTemplateId(persistedId || null);
+      showToast(nextId ? `已将“${template.template_name}”设为默认模板` : '已取消默认模板', 'success');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '设置默认模板失败', 'error');
+    }
+  };
 
   useEffect(() => {
     void loadTemplates();
@@ -159,7 +177,7 @@ function MyTemplatesPage({ onCreateTemplate, onEditTemplate }: MyTemplatesPagePr
                   </span>
                   <small>
                     {filter === 'all' && template.owner_name ? `归属：${template.owner_name} · ` : ''}
-                    更新于 {formatTemplateDate(template.updated_at)}
+                    更新于 {formatTemplateDate(template.updated_at)}{template.template_file_name ? ` · Word附件：${template.template_file_name}` : ''}
                   </small>
                 </button>
                 <div className="template-library-card-actions">
@@ -176,6 +194,9 @@ function MyTemplatesPage({ onCreateTemplate, onEditTemplate }: MyTemplatesPagePr
                   ) : null}
                   {canEdit ? (
                     <>
+                      <button type="button" className={defaultTemplateId === template.template_id ? 'is-active' : ''} onClick={() => void handleSetDefault(template)}>
+                        {defaultTemplateId === template.template_id ? '默认模板' : '设为默认'}
+                      </button>
                       <button type="button" onClick={() => onEditTemplate(template.template_id)}>编辑</button>
                       <button type="button" className="is-danger" onClick={() => setDeleteTarget(template)}>删除</button>
                     </>

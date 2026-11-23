@@ -2,6 +2,7 @@
 // 忠实移植自 client/electron/services/knowledgeBaseService.cjs 的同名函数（361-676）。
 // 桌面把 aiService.collectJsonResponse 的 normalizer/validator 指向这里；web 同。
 // 这些函数无副作用、不触 DB，方便单测。
+import { readableMath } from '../document/readableMath';
 
 export interface Block {
   id: string;
@@ -83,8 +84,164 @@ export interface RecoveryStepResult {
 export function renderBlocksForPrompt(blocks: Block[]): string {
   return blocks.map((block) => {
     const headingPath = block.heading_path?.length ? block.heading_path.join(' > ') : '无';
-    return [`[${block.id}]`, `type: ${block.type}`, `heading_path: ${headingPath}`, 'text:', block.content].join('\n');
+    return [`[${block.id}]`, `type: ${block.type}`, `heading_path: ${headingPath}`, 'text:', describeKnowledgeImages(readableMath(block.content))].join('\n');
   }).join('\n\n');
+}
+
+function describeKnowledgeImages(content: string): string {
+  return String(content || '')
+    .replace(/!\[([^\]]*)\]\(kb-image:[^)\s]+\)/g, (_match, alt: string) => {
+      const label = String(alt || '').trim();
+      return label ? `【图片】${label}` : '【图片】插图';
+    })
+    .replace(/<img\b[^>]*\bkb-image:[^>"']+[^>]*>/gi, (tag) => {
+      const alt = /\balt=["']([^"']*)["']/i.exec(tag)?.[1]?.trim();
+      return alt ? `【图片】${alt}` : '【图片】插图';
+    });
+}
+
+export interface DocumentSection {
+  title: string;
+  blocks: Block[];
+}
+
+const sectionCharBudget = 12000;
+
+export function groupBlocksBySection(blocks: Block[]): DocumentSection[] {
+  if (!blocks.length) return [];
+  const groups: DocumentSection[] = [];
+  for (const block of blocks) {
+    const title = block.heading_path?.map((item) => String(item || '').trim()).filter(Boolean)[0] || '正文';
+    const last = groups[groups.length - 1];
+    if (!last || last.title !== title) groups.push({ title, blocks: [block] });
+    else last.blocks.push(block);
+  }
+
+  const sections: DocumentSection[] = [];
+  for (const group of groups) {
+    const slices: Block[][] = [];
+    let bucket: Block[] = [];
+    let chars = 0;
+    for (const block of group.blocks) {
+      const size = String(block.content || '').length + 80;
+      if (bucket.length && chars + size > sectionCharBudget) {
+        slices.push(bucket);
+        bucket = [];
+        chars = 0;
+      }
+      bucket.push(block);
+      chars += size;
+    }
+    if (bucket.length) slices.push(bucket);
+    slices.forEach((slice, index) => {
+      sections.push({
+        title: slices.length > 1 ? `${group.title}（${index + 1}/${slices.length}）` : group.title,
+        blocks: slice,
+      });
+    });
+  }
+  return sections;
+}
+
+export interface CitedItem extends CandidateItem {
+  block_ids: string[];
+}
+
+export function normalizeCitedItems(parsed: unknown, allowed: Set<string>, blockOrder: Map<string, number>): CitedItem[] {
+  const source = Array.isArray(parsed) ? parsed : (parsed as { items?: unknown })?.items;
+  if (!Array.isArray(source)) return [];
+  return (source as Array<Record<string, unknown>>)
+    .map((item) => {
+      const title = String(item?.title || '').trim();
+      const summary = String(item?.summary || item?.resume || '').trim();
+      const rawIds = Array.isArray(item?.block_ids) ? item.block_ids : Array.isArray(item?.blockIds) ? item.blockIds : [];
+      const ids = [...new Set(rawIds.map((id) => String(id || '').trim()).filter((id) => allowed.has(id)))];
+      ids.sort((left, right) => (blockOrder.get(left) ?? 0) - (blockOrder.get(right) ?? 0));
+      return { title, summary, block_ids: ids };
+    })
+    .filter((item) => item.title && item.summary && item.block_ids.length);
+}
+
+export function mergeCitedItems(groups: CitedItem[][]): Array<CandidateItemRow & { block_ids: string[] }> {
+  const merged: Array<CandidateItemRow & { block_ids: string[] }> = [];
+  const seen = new Map<string, number>();
+  for (const item of groups.flat()) {
+    const key = item.title.replace(/\s+/g, '').toLowerCase();
+    if (!key) continue;
+    const index = seen.get(key);
+    if (index === undefined) {
+      seen.set(key, merged.length);
+      merged.push({
+        id: `K${String(merged.length + 1).padStart(6, '0')}`,
+        title: item.title,
+        summary: item.summary,
+        block_ids: [...item.block_ids],
+      });
+      continue;
+    }
+    const target = merged[index];
+    for (const id of item.block_ids) {
+      if (!target.block_ids.includes(id)) target.block_ids.push(id);
+    }
+    if (item.summary.length > target.summary.length) target.summary = item.summary;
+  }
+  return merged;
+}
+
+export function matchesFromCitations(
+  items: Array<{ id: string; block_ids?: string[] }>,
+  blockOrder: Map<string, number>,
+): MatchResult[] {
+  return items
+    .map((item) => {
+      const blockIds = [...new Set((item.block_ids || []).map((id) => String(id || '').trim()))]
+        .filter((id) => blockOrder.has(id))
+        .sort((left, right) => (blockOrder.get(left) ?? 0) - (blockOrder.get(right) ?? 0));
+      return {
+        id: item.id,
+        block_ids: blockIds,
+        ranges: blockIds.map((id) => [id, id]),
+      };
+    })
+    .filter((item) => item.block_ids.length);
+}
+
+export function buildSectionItemMessages(documentName: string, sectionTitle: string, blockText: string): Array<{ role: string; content: string }> {
+  return [
+    {
+      role: 'user',
+      content: [`文档「${documentName}」的章节「${sectionTitle}」如下。`, '<document_blocks>', blockText, '</document_blocks>'].join('\n'),
+    },
+    {
+      role: 'user',
+      content: [
+        '你是知识库分析助手。只根据这一节提取可复用的知识条目。',
+        '每条必须包含 title、summary、block_ids。block_ids 按原文顺序，只能使用上面出现的编号。',
+        '以【图片】开头的行表示该处有图，条目覆盖这张图时要带上它所在的 block 编号。',
+        '只返回 JSON：{"items":[{"title":"","summary":"","block_ids":["P000001"]}]}',
+        'title 简洁；summary 说明这段内容是什么、以后可以如何复用。',
+        '这一节没有可复用内容时返回 {"items":[]}。不要输出解释文字。',
+      ].join('\n'),
+    },
+  ];
+}
+
+export function buildSectionSupplementMessages(documentName: string, sectionTitle: string, blockText: string): Array<{ role: string; content: string }> {
+  return [
+    {
+      role: 'user',
+      content: [`文档「${documentName}」里尚未被引用的章节「${sectionTitle}」如下。`, '<document_blocks>', blockText, '</document_blocks>'].join('\n'),
+    },
+    {
+      role: 'user',
+      content: [
+        '这些 block 还没有归入任何知识条目。只为其中有复用价值的内容新增条目，并给出 block_ids。',
+        'block_ids 只能使用上面出现的编号。没有可新增内容时返回 {"items":[]}。',
+        '只返回 JSON：{"items":[{"title":"","summary":"","block_ids":["P000001"]}]}',
+        '不要输出解释文字。',
+      ].join('\n'),
+    },
+  ];
 }
 
 export function normalizeCandidateItems(parsed: unknown): CandidateItem[] {
@@ -207,11 +364,11 @@ export function buildRecoveryMessages(
       role: 'user',
       content: [
         `文档名：${documentName}`,
-        '你是投标知识库遗漏段落补漏助手。必须把所有收到的遗漏 block 明确归入已有条目、新增条目或舍弃段落。',
+        '你是知识库遗漏段落补漏助手。必须把所有收到的遗漏 block 明确归入已有条目、新增条目或舍弃段落。',
         '任务：必须覆盖所有遗漏 block。每个遗漏 block 只能进入以下三类之一：',
         '1. matches：归入已有知识条目，只返回已有 id 和 ranges。',
         '2. new_items：如果没有合适的已有条目但内容有复用价值，则新增知识条目，并给出 title、summary、ranges。',
-        '3. discarded：如果内容质量低、重复、格式残留或无投标复用价值，则推荐舍弃，并给出 reason。',
+        '3. discarded：如果内容是页眉页脚残留、重复或没有可复用信息，则推荐舍弃，并给出 reason。',
         '输出 JSON：{"matches":[{"id":"K000001","ranges":[["P000001","P000003"]]}],"new_items":[{"title":"","summary":"","ranges":[["P000004","P000005"]]}],"discarded":[{"ranges":[["P000006","P000006"]],"reason":""}]}',
         '不要输出正文、Markdown 或解释文字。',
         '',

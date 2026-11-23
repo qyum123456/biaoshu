@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyPluginOptions, FastifyRequest } from 'fast
 import type { JwtPayload } from '../auth/middleware';
 import type { PrismaClient } from '@prisma/client';
 import { buildMerged, redactSecrets, saveAppConfig, saveUserConfig } from '../config/store';
+import { getTextTokenStats, resetTextTokenStats } from '../developer/tokenStats';
 
 // 受保护路由（需登录）：真实配置读写。
 // GET  /api/config       → 合并 AppConfig+UserConfig 并归一化；非管理员脱敏 AI key
@@ -33,4 +34,8 @@ export async function configRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
     const result = await saveUserConfig(prisma, user.id, (req as FastifyRequest & { body: unknown }).body);
     return result;
   });
+
+  app.get('/config/token-stats', async () => getTextTokenStats());
+
+  app.post('/config/token-stats/reset', async () => resetTextTokenStats());
 }

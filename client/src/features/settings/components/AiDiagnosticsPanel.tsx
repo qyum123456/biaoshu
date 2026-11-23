@@ -24,7 +24,7 @@ const STATUS_LABEL: Record<string, string> = {
 };
 
 const TASK_LABEL: Record<string, string> = {
-  'global-facts-generation': 'STEP04 全局事实设定',
+  'global-facts-generation': '已下线的全局事实设定',
   'outline-generation': 'STEP03 目录生成',
   'bid-analysis': 'STEP02 招标文件解析',
   'content-generation': 'STEP05 正文生成',

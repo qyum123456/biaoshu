@@ -143,7 +143,7 @@ export interface DuplicateFile {
   modified_at: string;
 }
 
-export function getTenderFilesFromPayload(payload: { tenderFiles?: unknown[]; tenderFile?: unknown } = {}): unknown[] {
+export function getTenderFilesFromPayload(payload: { tenderFiles?: unknown; tenderFile?: unknown } = {}): unknown[] {
   return Array.isArray(payload.tenderFiles) ? payload.tenderFiles : [payload.tenderFile].filter(Boolean);
 }
 
@@ -339,7 +339,7 @@ function decodeXml(value: unknown): string {
     .trim();
 }
 
-function readZipText(zip: AdmZip, entryName: string): string {
+function readZipText(zip: any, entryName: string): string {
   const entry = zip.getEntry(entryName);
   return entry ? entry.getData().toString('utf8') : '';
 }
@@ -350,10 +350,10 @@ function formatDocxTotalTime(value: unknown): string {
   return /^\d+$/.test(text) ? `${text} 分钟` : text;
 }
 
-function addDocxRsidFields(fields: Map<string, string>, zip: AdmZip): void {
+function addDocxRsidFields(fields: Map<string, string>, zip: any): void {
   const values = new Set<string>();
   let root = '';
-  const entries = zip.getEntries().filter((entry) => /^word\/.*\.xml$/i.test(entry.entryName || ''));
+  const entries = zip.getEntries().filter((entry: any) => /^word\/.*\.xml$/i.test(entry.entryName || ''));
   const rsidPattern = /\b(?:[A-Za-z0-9_]+:)?(rsid[A-Za-z0-9]*)=["']([0-9A-Fa-f]{1,16})["']/g;
 
   for (const entry of entries) {
@@ -1317,7 +1317,7 @@ function parseCatalogLine(line: string): (OutlineMarker & { source?: string; con
   if (marker) return marker;
   if (!hasPageTrail) return null;
   const title = cleanOutlineTitle(raw.replace(/(?:\.{2,}|…{2,}|·{2,}|\s{3,})\s*\d+\s*$/g, '').replace(/\s+\d{1,4}\s*$/g, ''));
-  return title && normalizeOutlineTitle(title).length >= 2 ? { title, level: 1 } : null;
+  return title && normalizeOutlineTitle(title).length >= 2 ? { number: '', title, level: 1 } : null;
 }
 
 function extractCatalogOutline(markdown: unknown) {
@@ -1625,9 +1625,9 @@ function addContentTextBlock(blocks: string[], value: unknown): void {
   }
 }
 
-function extractHtmlCellTextBlocks($: ReturnType<typeof cheerio.load>, cell: unknown): string[] {
+function extractHtmlCellTextBlocks($: ReturnType<typeof cheerio.load>, cell: Parameters<ReturnType<typeof cheerio.load>>[0]): string[] {
   const blocks: string[] = [];
-  const node = ($(cell) as ReturnType<typeof cheerio.load>).clone();
+  const node = $(cell).clone();
   node.find('img').remove();
   node.find('br').replaceWith('\n');
 
@@ -1644,7 +1644,7 @@ function extractHtmlCellTextBlocks($: ReturnType<typeof cheerio.load>, cell: unk
 }
 
 function extractHtmlTableTextBlocks(tableHtml: string): string[] {
-  const $ = cheerio.load(tableHtml, { decodeEntities: false });
+  const $ = cheerio.load(tableHtml);
   const blocks: string[] = [];
   $('tr').each((_, row) => {
     $(row).children('th, td').each((__, cell) => {
@@ -2108,7 +2108,7 @@ export function buildTenderSourceMatcher(tenderSentences: ContentSentence[]): Te
       }
       const skeletonKey = buildTenderSkeletonKey(normalized);
       if (isTenderSkeletonAllowed(normalized, skeletonKey) && skeletonSet.has(skeletonKey)) return { reason: 'skeleton' };
-      return matchNear(sentence);
+      return matchNear(sentence || {});
     },
   };
 }

@@ -5,6 +5,7 @@ import type { TaskService } from '../service';
 import { runRejectionItemsExtractionTask } from './rejection-items-extraction';
 import { runRejectionCheckTask } from './rejection-check-run';
 import { runBidAnalysisTask } from './bid-analysis';
+import { runBidDocumentStructureExtractionTask } from './bid-document-structure-extraction';
 import { runGlobalFactsGenerationTask } from './global-facts-generation';
 import { runDuplicateAnalysisTask } from './duplicate-analysis';
 import { runBidSectionExtractionTask } from './bid-section-extraction';
@@ -16,6 +17,7 @@ export function registerTaskRunners(taskService: TaskService): void {
   taskService.registerRunner('rejection-items-extraction', runRejectionItemsExtractionTask);
   taskService.registerRunner('rejection-check-run', runRejectionCheckTask);
   taskService.registerRunner('bid-analysis', runBidAnalysisTask);
+  taskService.registerRunner('extract-bid-document-structure', runBidDocumentStructureExtractionTask);
   taskService.registerRunner('global-facts-generation', runGlobalFactsGenerationTask);
   taskService.registerRunner('duplicate-analysis', runDuplicateAnalysisTask);
   taskService.registerRunner('bid-section-extraction', runBidSectionExtractionTask);

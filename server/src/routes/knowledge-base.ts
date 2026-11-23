@@ -3,6 +3,7 @@
 // 抽取为 fire-and-forget 后台任务：upload/retry 在 prepareDocument 成功后触发，
 // 进度经 EventBus 推 'kb-document' 通道给触发用户的 SSE 订阅者。
 import path from 'node:path';
+import fs from 'node:fs';
 import type { FastifyInstance, FastifyPluginOptions, FastifyRequest } from 'fastify';
 import type { PrismaClient } from '@prisma/client';
 import { createKnowledgeBaseStore } from '../knowledge-base/store';
@@ -14,10 +15,27 @@ import {
   isKnowledgeBaseSupported,
 } from '../knowledge-base/pipeline';
 import { runKnowledgeExtraction, emitProgress } from '../knowledge-base/extraction';
+import { claimSingleKnowledgeExtraction, registerActiveExtraction, releaseSingleKnowledgeExtraction, startSingleKnowledgeExtraction, unregisterActiveExtraction } from '../knowledge-base/registry';
 import { getAiService } from '../ai/service';
 import { buildMerged } from '../config/store';
 import type { JwtPayload } from '../auth/middleware';
 import { getProjectIdHeader } from '../auth/middleware';
+
+function sourceContentType(extension: string): string {
+  const types: Record<string, string> = {
+    '.pdf': 'application/pdf',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif',
+    '.webp': 'image/webp',
+    '.bmp': 'image/bmp',
+    '.txt': 'text/plain; charset=utf-8',
+    '.md': 'text/markdown; charset=utf-8',
+    '.markdown': 'text/markdown; charset=utf-8',
+  };
+  return types[extension] || 'application/octet-stream';
+}
 
 export async function knowledgeBaseRoutes(app: FastifyInstance, _opts: FastifyPluginOptions): Promise<void> {
   const prisma = (app as unknown as { prisma: PrismaClient }).prisma;
@@ -30,7 +48,9 @@ export async function knowledgeBaseRoutes(app: FastifyInstance, _opts: FastifyPl
   // fire-and-forget 抽取：失败已在 runKnowledgeExtraction 内部落 status=error + 推事件，
   // 此处 catch 仅防未预期 rejection 冒泡。config 复用触发用户的合并配置（含真实 key）。
   const kickoffExtraction = (documentId: string, projectId: string, config: Record<string, unknown>, batchSize?: number, force?: boolean): void => {
-    void runKnowledgeExtraction({ store, aiService, config, projectId, documentId, batchSize, force }).catch(() => undefined);
+    startSingleKnowledgeExtraction(documentId, () =>
+      runKnowledgeExtraction({ store, aiService, config, projectId, documentId, batchSize, force }),
+    );
   };
 
   // GET /knowledge-base → { folders, documents }（内部先 recoverInterruptedDocuments）
@@ -84,10 +104,38 @@ export async function knowledgeBaseRoutes(app: FastifyInstance, _opts: FastifyPl
     return store.readMarkdown(documentId);
   });
 
+  app.get('/knowledge-base/documents/:documentId/source', async (req, reply) => {
+    const { documentId } = (req as FastifyRequest & { params: { documentId: string } }).params;
+    try {
+      const source = await store.readSourceFile(documentId);
+      const contentType = sourceContentType(source.extension);
+      const safeName = encodeURIComponent(source.fileName || `source${source.extension}`);
+      reply.header('Content-Type', contentType);
+      reply.header('Content-Disposition', `inline; filename*=UTF-8''${safeName}`);
+      return reply.send(fs.createReadStream(source.absolutePath));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '原文不存在';
+      return reply.code(404).send({ error: message });
+    }
+  });
+
   // GET /knowledge-base/documents/:documentId/items → KnowledgeItem[]
   app.get('/knowledge-base/documents/:documentId/items', async (req) => {
     const { documentId } = (req as FastifyRequest & { params: { documentId: string } }).params;
     return store.readItems(documentId);
+  });
+
+  app.get('/knowledge-base/documents/:documentId/images/:name', async (req, reply) => {
+    const { documentId, name } = (req as FastifyRequest & { params: { documentId: string; name: string } }).params;
+    try {
+      const image = await store.readImageFile(documentId, name);
+      reply.header('Content-Type', sourceContentType(path.extname(image.fileName)));
+      reply.header('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(image.fileName)}`);
+      return reply.send(fs.createReadStream(image.absolutePath));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '图片不存在';
+      return reply.code(404).send({ error: message });
+    }
   });
 
   // GET /knowledge-base/documents/:documentId/analysis → KnowledgeAnalysisSnapshot
@@ -130,19 +178,29 @@ export async function knowledgeBaseRoutes(app: FastifyInstance, _opts: FastifyPl
         const fileName = path.basename(upload.fileName) || `source${upload.ext}`;
         const { document } = await ingestUpload(store, folderId, fileName, upload.ext, upload.buffer);
         created.push(document);
-        // 文档解析（copy/convert/build_blocks）对大 docx/pdf 可能耗时数十秒，同步等待会超过客户端
-        // 30s 超时。与 LLM 抽取一致改为后台推进：先推一条 converting 进度让前端即时反馈，
-        // prepareDocument 跑完三步后接 fire-and-forget 抽取；全程进度经 EventBus 'kb-document' 通道推送。
+        // 解析（含 MinerU）可能持续数分钟。必须先登记为进行中，否则 list/刷新里的
+        // recoverInterruptedDocuments 会把尚未进入抽取阶段的文档标成“上次任务中断”。
+        registerActiveExtraction(document.id);
         void (async () => {
-          await emitProgress(store, projectId, document.id, {
-            status: 'converting',
-            progress: 10,
-            message: '正在解析文档',
-            error: null,
-          });
-          const result = await prepareDocument(store, document.id);
-          if (result.success) kickoffExtraction(document.id, projectId, config);
-        })().catch(() => undefined);
+          let handedOff = false;
+          try {
+            await emitProgress(store, projectId, document.id, {
+              status: 'converting',
+              progress: 10,
+              message: '正在解析文档',
+              error: null,
+            });
+            const result = await prepareDocument(store, document.id);
+            if (result.success) {
+              handedOff = true;
+              kickoffExtraction(document.id, projectId, config);
+            }
+          } finally {
+            if (!handedOff) unregisterActiveExtraction(document.id);
+          }
+        })().catch(() => {
+          unregisterActiveExtraction(document.id);
+        });
       } catch (error) {
         // ingestUpload 失败（写盘/建库）；记录后继续处理下一个
         const message = error instanceof Error ? error.message : String(error);
@@ -169,13 +227,33 @@ export async function knowledgeBaseRoutes(app: FastifyInstance, _opts: FastifyPl
   // 仅 error 态可重试；重跑 prepareDocument（幂等，跳过已完成步骤），成功后 fire-and-forget 抽取。
   app.post('/knowledge-base/documents/:documentId/retry', async (req) => {
     const { documentId } = (req as FastifyRequest & { params: { documentId: string } }).params;
-    const result = await retryDocument(store, documentId);
-    if (result.success) {
-      const user = userOf(req);
-      const config = await buildMerged(prisma, user.id);
-      kickoffExtraction(documentId, getProjectIdHeader(req) ?? '', config);
+    if (!claimSingleKnowledgeExtraction(documentId)) {
+      return { success: false, message: '该文档正在处理中', document: await store.getDocument(documentId) };
     }
-    return result;
+    registerActiveExtraction(documentId);
+    let handedOff = false;
+    try {
+      const result = await retryDocument(store, documentId);
+      if (result.success) {
+        const user = userOf(req);
+        const config = await buildMerged(prisma, user.id);
+        const extraction = runKnowledgeExtraction({
+          store,
+          aiService,
+          config,
+          projectId: getProjectIdHeader(req) ?? '',
+          documentId,
+        }).finally(() => releaseSingleKnowledgeExtraction(documentId));
+        handedOff = true;
+        void extraction;
+      }
+      return result;
+    } finally {
+      if (!handedOff) {
+        unregisterActiveExtraction(documentId);
+        releaseSingleKnowledgeExtraction(documentId);
+      }
+    }
   });
 
   // POST /knowledge-base/documents/:documentId/match { batchSize? } → { success, message, document }。
@@ -191,7 +269,18 @@ export async function knowledgeBaseRoutes(app: FastifyInstance, _opts: FastifyPl
     const projectId = getProjectIdHeader(req) ?? '';
     const config = await buildMerged(prisma, user.id);
     const batchSize = Number(bodyOf(req)?.batchSize) || undefined;
-    kickoffExtraction(documentId, projectId, config, batchSize, document.status === 'success');
+    const accepted = startSingleKnowledgeExtraction(documentId, () =>
+      runKnowledgeExtraction({
+        store,
+        aiService,
+        config,
+        projectId,
+        documentId,
+        batchSize,
+        force: document.status === 'success',
+      }),
+    );
+    if (!accepted) return reply.code(409).send({ success: false, message: '该文档正在处理中', document });
     return { success: true, message: '已开始分批匹配段落', document };
   });
 }

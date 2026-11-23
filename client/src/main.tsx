@@ -7,6 +7,7 @@ import LoginPage from './app/LoginPage';
 import App from './App';
 import AppProviders from './app/providers/AppProviders';
 import WorkspaceDatabaseGate from './app/WorkspaceDatabaseGate';
+import RenderErrorBoundary from './app/RenderErrorBoundary';
 import { ThemeProvider } from './shared/theme/ThemeProvider';
 import './styles.css';
 
@@ -23,7 +24,9 @@ function Root() {
   return (
     <AppProviders>
       <WorkspaceDatabaseGate>
-        <App />
+        <RenderErrorBoundary>
+          <App />
+        </RenderErrorBoundary>
       </WorkspaceDatabaseGate>
     </AppProviders>
   );

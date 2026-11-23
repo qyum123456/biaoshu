@@ -2,10 +2,34 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildChapterContentMessages,
+  isContentGenerationTarget,
   computeGenerationWordTarget,
+  createInitialSections,
   normalizeOutlineWordControlSnapshot,
   stripRepeatedChapterTitle,
 } from './contentGenerationHelpers';
+
+test('counts fixed-format fill nodes as generation targets but excludes protected structure nodes', () => {
+  assert.equal(isContentGenerationTarget({ id: 'form-1', contentMode: 'template-fill' }), true);
+  assert.equal(isContentGenerationTarget({ id: 'section-1', contentMode: 'ai-generate' }), true);
+  assert.equal(isContentGenerationTarget({ id: 'cover', contentMode: 'other' }), false);
+  assert.equal(isContentGenerationTarget({ id: 'format-part-1-field-1', contentMode: 'template-fill', hiddenFromOutline: true }), true);
+  assert.equal(isContentGenerationTarget({ id: 'format-part-1-table-1', contentMode: 'template-fill', hiddenFromOutline: true }), true);
+  assert.equal(isContentGenerationTarget({ id: 'format-part-1-node-3', contentMode: 'template-fill', hiddenFromOutline: true }), true);
+  assert.equal(isContentGenerationTarget({ id: 'format-attachment-1', contentMode: 'other' }), true);
+  assert.equal(isContentGenerationTarget({ id: 'format-part-1', contentMode: 'other' }), false);
+  assert.equal(isContentGenerationTarget({ id: 'legacy-form-node', contentMode: 'other', contentModeNote: '固定格式，只填对应位置。' }), true);
+  assert.equal(isContentGenerationTarget({ id: 'legacy-heading', contentMode: 'other', contentModeNote: '固定格式，不改写目录结构。' }), false);
+  assert.equal(isContentGenerationTarget({ id: 'format-part-4-node-2-node-1', contentMode: 'other' }), true);
+});
+
+test('中断恢复保留小节已有正文并标记可重试', () => {
+  const sections = createInitialSections([{ item: { id: 's1', title: '服务' } }] as any, {
+    s1: { id: 's1', title: '服务', status: 'running', content: '原有正文' },
+  } as any);
+  assert.equal(sections.s1.status, 'error');
+  assert.equal(sections.s1.content, '原有正文');
+});
 
 test('does not strip the only content line when it equals the chapter title', () => {
   const result = stripRepeatedChapterTitle('签订安全保密协议', {

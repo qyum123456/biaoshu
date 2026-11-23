@@ -2,7 +2,7 @@
 // 移植自 client/electron/services/bidAnalysisTask.cjs:256-407（runBidAnalysisTask）。
 //
 // orchestration：normalizeBidAnalysisConfig → 读招标 markdown + 多标段守卫 → 切段 →
-// 先单独跑 projectOverview（DeepSeek prompt cache 预热，等 5s）→ Promise.all 并发剩余项 →
+// 先单独跑 projectOverview（用于尽早提供项目概况）→ Promise.all 并发剩余项 →
 // 检查必填项是否全部 success。每项结果落入 bidAnalysisTasks[id]；projectOverview/techRequirements
 // 额外冗余写入顶层 projectOverview/techRequirements 字段（渲染器直接读顶层）。
 //
@@ -12,26 +12,28 @@
 // 适配点（桌面→web）：
 //  - 所有 workspaceStore.* / updateTask 均 async（桌面同步），逐处 await。
 //  - readTenderMarkdown 在 web 是真读盘（P4-2 已接），不再是 P3 stub。
-//  - updateBidAnalysisState 助手对齐桌面 updateTask(taskPartial, technicalPlan) 双参语义：
-//    (B) updateTask(taskPartial) 内存任务； (C) workspaceStore.updateTechnicalPlan 持久域；
-//    (D) updateTask(taskPartial, technicalPlan) 触发 engine 重写 bidAnalysisTask 字段 + 广播
-//    {task, technicalPlanPatch} 快照（patch 从 FRESH load 装配，故 (C) 的写入可见）。
+//  - 子项只持久化本次发生变化的字段，再广播增量快照，避免重复装载完整技术方案。
 import type { TaskRunner, TaskRunnerContext } from '../types';
 import { splitUserTextByContextLimit } from '../../document/userTextSplitter';
 import {
   normalizeBidAnalysisConfig,
   buildBidSectionContextHint,
   runBidAnalysisPromptTask,
-  PROMPT_CACHE_WARMUP_DELAY_MS,
   type BidAnalysisTaskSpec,
   type BidAnalysisItem,
 } from '../utils/bidAnalysis';
 import { loadBidAnalysisCatalog } from '../../prompts/store';
+import { BidDocumentRepository } from '../../bid-document/repository';
+import { PrismaBidDocumentStorage } from '../../bid-document/prismaStorage';
+import { extractAndSaveBidDocumentDraft, type BidStructureAiService } from '../../bid-document/extraction/service';
+import { loadTenderMarkdownSources } from '../../bid-document/templateSources';
 
 interface TechnicalPlanWorkspaceStore {
   loadTechnicalPlan(): Promise<Record<string, unknown>>;
   updateTechnicalPlan(partial: Record<string, unknown>): Promise<Record<string, unknown>>;
+  persistTechnicalPlanPatch?(partial: Record<string, unknown>): Promise<void>;
   readTenderMarkdown(): Promise<string>;
+  readTenderSourceMarkdown(sourceId: string): Promise<string>;
 }
 
 interface TenderFile {
@@ -41,10 +43,6 @@ interface TenderFile {
 
 function now(): string {
   return new Date().toISOString();
-}
-
-function waitForPromptCacheWarmup(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, PROMPT_CACHE_WARMUP_DELAY_MS));
 }
 
 // 单项状态条目（bidAnalysisTasks map 的值）。
@@ -60,11 +58,18 @@ async function updateBidAnalysisState(
   updateTask: TaskRunnerContext['updateTask'],
   taskPartial: Record<string, unknown>,
   planPartial: Record<string, unknown>,
+  options: { loadState?: boolean } = {},
 ): Promise<Record<string, unknown>> {
   const task = await updateTask(taskPartial);
-  const technicalPlan = await workspaceStore.updateTechnicalPlan({ ...planPartial, bidAnalysisTask: task });
-  await updateTask(taskPartial, technicalPlan as unknown as boolean);
-  return technicalPlan;
+  const patch = { ...planPartial, bidAnalysisTask: task };
+  if (options.loadState || !workspaceStore.persistTechnicalPlanPatch) {
+    const technicalPlan = await workspaceStore.updateTechnicalPlan(patch);
+    await updateTask({}, true, { skipTaskPersist: true, technicalPlanPatch: patch });
+    return technicalPlan;
+  }
+  await workspaceStore.persistTechnicalPlanPatch(patch);
+  await updateTask({}, true, { skipTaskPersist: true, technicalPlanPatch: patch });
+  return patch;
 }
 
 export const runBidAnalysisTask: TaskRunner = async (ctx) => {
@@ -182,25 +187,21 @@ export const runBidAnalysisTask: TaskRunner = async (ctx) => {
     };
   }
 
-  let technicalPlan = await updateBidAnalysisState(workspaceStore, updateTask, { status: 'running', progress: 0, logs: initialLogs }, initialPartial);
-  const currentTasks = (technicalPlan.bidAnalysisTasks as Record<string, BidAnalysisItem>) || {};
+  let technicalPlan = await updateBidAnalysisState(workspaceStore, updateTask, { status: 'running', progress: 0, logs: initialLogs }, initialPartial, { loadState: true });
+  const currentTasks = { ...((technicalPlan.bidAnalysisTasks as Record<string, BidAnalysisItem>) || {}) };
   const tasksToRun = requestedTaskIds || forceRerun
     ? scopedTasks
     : scopedTasks.filter((task) => currentTasks[task.id]?.status !== 'success');
 
   async function runOne(task: BidAnalysisTaskSpec): Promise<void> {
-    const runningPrev = (await workspaceStore.loadTechnicalPlan()) || {};
-    const runningTasks: Record<string, BidAnalysisItem> = {
-      ...((runningPrev.bidAnalysisTasks as Record<string, BidAnalysisItem>) || {}),
-      [task.id]: makeItem(task, 'running', ''),
-    };
-    // 只落本项：并发解析时多个 runOne 同时写，传整张 map 会用各自加载的过期快照覆盖他项状态
-    // （partAInfo 写 error 后被另一项的成功落库用旧快照覆盖回 running）。单行 upsert 互不干扰。
+    const runningItem = makeItem(task, 'running', '');
+    currentTasks[task.id] = runningItem;
+    // 只落本项，避免并发子任务互相覆盖状态，也不必为每项重新读取整个项目状态。
     technicalPlan = await updateBidAnalysisState(
       workspaceStore,
       updateTask,
       { status: 'running', progress: technicalPlan.bidAnalysisProgress as number || 0 },
-      { bidAnalysisTasks: { [task.id]: runningTasks[task.id] }, bidAnalysisProgress: doneProgress(runningTasks) },
+      { bidAnalysisTasks: { [task.id]: runningItem }, bidAnalysisProgress: doneProgress(currentTasks) },
     );
 
     const content = await runBidAnalysisPromptTask({
@@ -216,17 +217,12 @@ export const runBidAnalysisTask: TaskRunner = async (ctx) => {
       throw new Error(`${task.label}解析结果为空，请重新解析`);
     }
 
-    const prev = (await workspaceStore.loadTechnicalPlan()) || {};
-    const nextTasks: Record<string, BidAnalysisItem> = {
-      ...((prev.bidAnalysisTasks as Record<string, BidAnalysisItem>) || {}),
-      [task.id]: makeItem(task, 'success', trimmedContent),
-    };
+    const successItem = makeItem(task, 'success', trimmedContent);
+    currentTasks[task.id] = successItem;
     const partial: Record<string, unknown> = {
-      bidAnalysisTasks: { [task.id]: nextTasks[task.id] },
-      bidAnalysisProgress: doneProgress(nextTasks),
+      bidAnalysisTasks: { [task.id]: successItem },
+      bidAnalysisProgress: doneProgress(currentTasks),
     };
-    if (task.id === 'projectOverview') partial.projectOverview = trimmedContent;
-    if (task.id === 'techRequirements') partial.techRequirements = trimmedContent;
     technicalPlan = await updateBidAnalysisState(
       workspaceStore,
       updateTask,
@@ -237,19 +233,15 @@ export const runBidAnalysisTask: TaskRunner = async (ctx) => {
 
   async function handleTaskError(task: BidAnalysisTaskSpec, error: unknown): Promise<void> {
     const message = error instanceof Error ? error.message : '解析失败';
-    const prev = (await workspaceStore.loadTechnicalPlan()) || {};
-    const prevItems = (prev.bidAnalysisTasks as Record<string, BidAnalysisItem>) || {};
-    const prevItem = prevItems[task.id];
-    const nextTasks: Record<string, BidAnalysisItem> = {
-      ...prevItems,
-      [task.id]: makeItem(task, 'error', prevItem?.content || '', message),
-    };
-    // 只落本项 error 态，避免被并发项的成功落库用旧快照覆盖（见 runOne 同类注释）。
+    const previousItem = currentTasks[task.id];
+    const errorItem = makeItem(task, 'error', previousItem?.content || '', message);
+    currentTasks[task.id] = errorItem;
+    // 只落本项 error 态；并发子任务共享本地 map，无需重复装载整个项目状态。
     technicalPlan = await updateBidAnalysisState(
       workspaceStore,
       updateTask,
       { status: 'running', progress: (technicalPlan.bidAnalysisProgress as number) || 0, logs: [`${task.label}解析失败：${message}`] },
-      { bidAnalysisTasks: { [task.id]: nextTasks[task.id] }, bidAnalysisProgress: doneProgress(nextTasks) },
+      { bidAnalysisTasks: { [task.id]: errorItem }, bidAnalysisProgress: doneProgress(currentTasks) },
     );
   }
 
@@ -271,10 +263,9 @@ export const runBidAnalysisTask: TaskRunner = async (ctx) => {
       technicalPlan = await updateBidAnalysisState(
         workspaceStore,
         updateTask,
-        { status: 'running', progress: (technicalPlan.bidAnalysisProgress as number) || 0, logs: ['提示词缓存预热完成，等待 5 秒后开始并发解析剩余项。'] },
+        { status: 'running', progress: (technicalPlan.bidAnalysisProgress as number) || 0, logs: ['招标概况解析完成，开始并发解析其余项目。'] },
         {},
       );
-      await waitForPromptCacheWarmup();
     }
   }
   await Promise.all(remainingTasks.map(runOneSafely));
@@ -299,4 +290,38 @@ export const runBidAnalysisTask: TaskRunner = async (ctx) => {
     { status: 'success', progress: 100, error: undefined, logs: ['招标文件解析完成。'] },
     {},
   );
+
+  // Build the source-backed template automatically so outline generation never
+  // falls back to a free-form AI directory when the user skips the review page.
+  try {
+    const repository = new BidDocumentRepository(new PrismaBidDocumentStorage(ctx.prisma));
+    const existing = await repository.list(ctx.projectId);
+    let hasSourceBackedTemplate = false;
+    for (const document of existing) {
+      const current = await repository.getCurrent(ctx.projectId, document.documentId);
+      if (current.snapshot.provenance.sourceFiles?.length) {
+        hasSourceBackedTemplate = true;
+        break;
+      }
+    }
+    if (!hasSourceBackedTemplate) {
+      const sources = await loadTenderMarkdownSources(latestPlan, workspaceStore);
+      if (sources.length) {
+        await extractAndSaveBidDocumentDraft({
+          projectId: ctx.projectId,
+          createdBy: (await ctx.prisma.project.findUnique({ where: { id: ctx.projectId }, select: { ownerId: true } }))?.ownerId,
+          sources,
+          bidAnalysisTasks: (latestPlan.bidAnalysisTasks as Record<string, unknown>) || {},
+          aiService: aiService as unknown as BidStructureAiService,
+          repository,
+          createSeparateDraft: false,
+          onProgress: async (message, progress) => {
+            await updateTask({ status: 'success', progress: Math.min(99, progress), logs: [message] }, true);
+          },
+        });
+      }
+    }
+  } catch (error) {
+    await updateTask({ status: 'success', progress: 100, logs: [`模板结构自动提取未完成：${error instanceof Error ? error.message : String(error)}，导出仍会保留原始 Word 格式。`] }, true);
+  }
 };

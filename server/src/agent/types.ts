@@ -13,6 +13,8 @@ export interface AgentTaskFile {
 }
 
 export interface AgentActivityEvent {
+  at?: string;
+  task_id?: string;
   stage?: string;
   message?: string;
   source?: string;
@@ -55,6 +57,8 @@ export interface AgentRunTaskPayload {
   timeout_ms?: number;
   /** 默认 1，钳制 [0,3]；max_retries=1 → 最多 2 次模型调用 */
   max_retries?: number;
+  /** 单次 Agent 会话最多允许的工具调用次数，防止模型反复调用 bash/read 形成无效循环。 */
+  max_tool_calls?: number;
   /** 默认 'build'（opencode agent persona） */
   agent?: string;
   /** content 路径传 AbortSignal；outline 不传。可中止排队中或运行中的任务 */

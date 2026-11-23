@@ -7,6 +7,7 @@ import type { AppMenuItem, SectionId } from '../shared/types/navigation';
 import { useAuth } from '../shared/api/auth';
 import { deleteProject, type Project } from '../shared/api/projects';
 import { useToast } from '../shared/ui';
+import { readSidebarLayout, writeSidebarLayout, SIDEBAR_LAYOUT_EVENT, type SidebarLayout } from '../shared/ui/sidebarLayout';
 import BlockCreateProjectDialog from './BlockCreateProjectDialog';
 
 interface SidebarProps {
@@ -52,7 +53,17 @@ const navigationIcons: Record<SectionId, ComponentType<SVGProps<SVGSVGElement>>>
 };
 
 function Sidebar({ activeSection, developerMode, onSectionChange }: SidebarProps) {
-  const [collapsed, setCollapsed] = useState(false);
+  const [sidebarLayout, setSidebarLayout] = useState<SidebarLayout>(() => readSidebarLayout());
+  const collapsed = sidebarLayout === 'compact';
+
+  useEffect(() => {
+    const onLayout = (event: Event) => {
+      const next = (event as CustomEvent<SidebarLayout>).detail;
+      if (next === 'classic' || next === 'compact') setSidebarLayout(next);
+    };
+    window.addEventListener(SIDEBAR_LAYOUT_EVENT, onLayout);
+    return () => window.removeEventListener(SIDEBAR_LAYOUT_EVENT, onLayout);
+  }, []);
   const { showToast } = useToast();
   const { user } = useAuth();
   const menuItems = getAppMenuItems(developerMode, user?.role, user?.modules);
@@ -85,7 +96,7 @@ function Sidebar({ activeSection, developerMode, onSectionChange }: SidebarProps
       <button
         type="button"
         className="collapse-button"
-        onClick={() => setCollapsed((value) => !value)}
+        onClick={() => writeSidebarLayout(collapsed ? 'classic' : 'compact')}
         aria-label={collapsed ? '展开菜单' : '收起菜单'}
       >
         <ChevronIcon className={collapsed ? 'rotate-180' : ''} />

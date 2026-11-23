@@ -82,6 +82,7 @@ export interface OutlineItem {
   title?: string;
   description?: string;
   content?: string;
+  hiddenFromOutline?: boolean;
   knowledge_item_ids?: string[];
   children?: OutlineItem[];
   [key: string]: unknown;
@@ -128,8 +129,8 @@ export interface ContentKnowledgeItem {
 }
 
 export interface ContentKnowledgeBaseService {
-  getOutlineReferences?(documentIds: string[]): { items: Array<{ id: string; title: string; resume: string }> };
-  readItems?(documentId: string): ContentKnowledgeItem[] | { id?: string; content?: string }[];
+  getOutlineReferences?(documentIds: string[]): { items: Array<{ id: string; title: string; resume: string }> } | Promise<{ items: Array<{ id: string; title: string; resume: string }> }>;
+  readItems?(documentId: string): Array<ContentKnowledgeItem | { id?: string; content?: string }> | Promise<Array<ContentKnowledgeItem | { id?: string; content?: string }>>;
 }
 
 export interface OutlineExpansionAddition {
@@ -290,10 +291,6 @@ const TABLE_CLEANUP_CONTEXT_CHARS = 600;
 const TABLE_CLEANUP_BATCH_CHAR_LIMIT = 30000;
 const CONTENT_GENERATION_PAUSED = 'CONTENT_GENERATION_PAUSED';
 const CONTENT_PLAN_VERSION = 4;
-const PROMPT_CACHE_WARMUP_DELAY_MS = (() => {
-  const raw = Number(process.env.AI_PROMPT_CACHE_WARMUP_MS);
-  return Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : 1000;
-})();
 const TABLE_REQUIREMENT_LABELS: Record<string, string> = {
   none: '不要',
   light: '少量',
@@ -355,12 +352,7 @@ export function createContentGenerationPausedError(): Error {
   return error;
 }
 
-// ---- 缓存预热 / 单行格式化（cjs:67-73） ----
-
-export function waitForPromptCacheWarmup(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, PROMPT_CACHE_WARMUP_DELAY_MS));
-}
-
+// ---- 单行格式化（cjs:67-73） ----
 export function singleLine(value: unknown): string {
   return String(value || '').replace(/\s+/g, ' ').trim();
 }
@@ -737,10 +729,9 @@ export function normalizeOutlineWordControlSnapshot(value: unknown): OutlineWord
 }
 
 export function computeGenerationWordTarget(wordControl: OutlineWordControlSnapshot, leafCount: number): number {
-  if (!wordControl.strictSectionWords) return 0;
   if (!(wordControl.maximumWords > 0) || !(leafCount > 0)) return 0;
   const derived = Math.floor((wordControl.maximumWords * GENERATION_WORD_TARGET_RATIO) / leafCount);
-  return Math.max(wordControl.sectionMinimumWords, derived);
+  return Math.max(1, wordControl.sectionWords > 0 ? Math.min(wordControl.sectionWords, derived) : derived);
 }
 
 export function buildSectionWordRequirement(
@@ -748,8 +739,11 @@ export function buildSectionWordRequirement(
   preserveOriginalMaterial = false,
   generationTarget = 0,
 ): string {
-  if (!wordControl || wordControl.sectionWords <= 0) return '';
+  if (!wordControl || (wordControl.sectionWords <= 0 && generationTarget <= 0)) return '';
   const targetWords = generationTarget > 0 ? generationTarget : wordControl.sectionWords;
+  if (generationTarget > 0 && !wordControl.strictSectionWords) {
+    return `本小节目标字数约 ${targetWords} 字，已根据全文上限分配预算；请控制篇幅，不要复制参考素材或重复扩写。`;
+  }
   const base = wordControl.strictSectionWords
     ? `本小节目标字数约 ${targetWords} 字，硬性上限 ${wordControl.sectionMaximumWords} 字，绝对不得超过上限；低于 ${wordControl.sectionMinimumWords} 字或超过 ${wordControl.sectionMaximumWords} 字都需要后续修正。请在信息完整、专业、不重复的前提下贴近目标字数，宁可略短也不要为凑字数扩写、堆砌或重复表达。`
     : `本小节建议字数 ${wordControl.sectionMinimumWords} 至 ${wordControl.sectionMaximumWords} 字（目标约 ${targetWords} 字）。请在内容完整、专业、不重复的前提下控制篇幅，避免明显超出该范围；如确有必要可略有出入，最终由全文字数流程统一调整。`;
@@ -1160,10 +1154,11 @@ export interface ChapterContentPlanContext {
   maxTables?: number | null;
   tableTotalSections?: number;
   knowledgeItems?: ContentKnowledgeItem[];
+  tenderContextText?: string;
 }
 
 export function buildChapterContentPlanMessages(ctx: ChapterContentPlanContext): ChatMessage[] {
-  const { chapter, parentChapters, siblingChapters, projectOverview, bidAnalysisFactsText, globalFactTitlesText, regenerateRequirement, tableRequirement, maxTables, tableTotalSections, knowledgeItems } = ctx;
+  const { chapter, parentChapters, siblingChapters, projectOverview, bidAnalysisFactsText, globalFactTitlesText, regenerateRequirement, tableRequirement, maxTables, tableTotalSections, knowledgeItems, tenderContextText } = ctx;
   const chapterId = chapter?.id || 'unknown';
   const chapterTitle = chapter?.title || '未命名章节';
   const chapterDescription = chapter?.description || '';
@@ -1198,6 +1193,9 @@ ${renderKnowledgeItemsForPrompt(knowledgeItems)}`,
   });
 
   messages.push({ role: 'user', content: `招标文件关键信息（用于判断正文需要引用哪些事实）：\n${formatBidKeyInfoForPrompt(projectOverview, bidAnalysisFactsText)}` });
+  if (String(tenderContextText || '').trim()) {
+    messages.push({ role: 'user', content: `当前填写节点的检索结果（优先使用招标要求依据和企业资料；填写格式说明只用于版式，不得当作事实来源）：\n${tenderContextText}` });
+  }
   if (String(globalFactTitlesText || '').trim()) {
     messages.push({ role: 'user', content: `Step04 全局事实变量标题清单（编排时只能选择标题，不要输出具体变量内容）：\n${globalFactTitlesText}` });
   }
@@ -1270,14 +1268,20 @@ export interface ChapterContentContext {
   wordControl?: OutlineWordControlSnapshot;
   generationTarget?: number;
   preserveOriginalMaterialForWordControl?: boolean;
+  tenderContextText?: string;
 }
 
 export function buildChapterContentMessages(ctx: ChapterContentContext): ChatMessage[] {
-  const { chapter, projectOverview, selectedFactsText, regenerateRequirement, contentPlan, knowledgeContents, preSectionInstruction, bidderName, wordControl, generationTarget, preserveOriginalMaterialForWordControl } = ctx;
+  const { chapter, projectOverview, selectedFactsText, regenerateRequirement, contentPlan, knowledgeContents, preSectionInstruction, bidderName, wordControl, generationTarget, preserveOriginalMaterialForWordControl, tenderContextText } = ctx;
   const chapterId = chapter?.id || 'unknown';
   const chapterTitle = chapter?.title || '未命名章节';
   const chapterDescription = chapter?.description || '';
-  const tableAllowed = Boolean(contentPlan?.table?.needed);
+  const templateId = String(chapter?.id || '');
+  const templateFill = chapter?.contentMode === 'template-fill'
+    || /^format-(?:part-\d+-(?:field|table|node)-\d+(?:-node-\d+)*|attachment-\d+)$/u.test(templateId);
+  const simpleTemplateField = chapter?.templateFillKind === 'field' || /format-part-\d+-field-\d+$/u.test(templateId);
+  const fixedTable = chapter?.templateFillKind === 'table' || /format-part-\d+-table-\d+$/u.test(templateId);
+  const tableAllowed = fixedTable || Boolean(contentPlan?.table?.needed);
   const messages: ChatMessage[] = [
     {
       role: 'system',
@@ -1318,10 +1322,22 @@ export function buildChapterContentMessages(ctx: ChapterContentContext): ChatMes
   if (String(projectOverview || '').trim()) {
     messages.push({ role: 'user', content: `项目概述信息：\n${projectOverview}` });
   }
+  if (String(tenderContextText || '').trim()) {
+    messages.push({ role: 'user', content: `当前填写节点的检索结果（优先使用招标要求依据和企业资料；填写格式说明只用于版式，不得当作事实来源）：\n${tenderContextText}` });
+  }
+  if (templateFill) {
+    messages.push({
+      role: 'user',
+      content: `这是招标文件中已经锁定版式的填写节点。只能依据检索到的招标要求、全局事实、企业资料和参考知识库填写对应内容；填写格式说明只说明位置和格式，不能当作事实来源；不得新增、删除或改写章节结构。${simpleTemplateField ? '当前是单个字段，优先只返回可直接填入空白位置的短值或短句，不要扩写成技术方案，不要重复解释字段含义。' : '当前是表单、声明函或响应表节点，可按原文要求输出完整响应，但仍应贴合原始节点用途。'}缺少确定资料时请明确写出“【待补充：具体缺失项】”，不得虚构企业名称、证照、报价、人员、参数、日期或签章。`,
+    });
+  }
+  if (fixedTable) {
+    messages.push({ role: 'user', content: 'This is a fixed table in the uploaded bid format. Return a Markdown table with the original column names. Fill only rows and cells supported by the tender requirements and verified project or enterprise evidence. Mark unavailable values as 【待补充：具体缺失项】. Keep the original columns and do not add prose.' });
+  }
   if (String(preSectionInstruction || '').trim()) {
     messages.push({ role: 'user', content: String(preSectionInstruction || '').trim() });
   }
-  const sectionWordRequirement = buildSectionWordRequirement(wordControl, Boolean(preserveOriginalMaterialForWordControl), generationTarget || 0);
+  const sectionWordRequirement = templateFill ? '' : buildSectionWordRequirement(wordControl, Boolean(preserveOriginalMaterialForWordControl), generationTarget || 0);
   if (sectionWordRequirement) {
     messages.push({ role: 'user', content: `本小节字数要求：\n${sectionWordRequirement}` });
   }
@@ -2035,7 +2051,7 @@ ${mode === 'shrink' ? '4. replace 表示重写并压缩某个完整 Markdown 原
     { role: 'user', content: `当前章节原正文：\n${currentContent}` },
     { role: 'user', content: mode === 'shrink'
       ? `当前章节统计字数：${currentWords}\n期望本章节精简后接近或不超过：${targetWords}\n请返回一次局部精简 JSON。`
-      : `当前章节统计字数：${currentWords}\n期望本章节扩写后至少达到：${targetWords}\n请返回一次局部扩写 JSON。` },
+      : `当前章节统计字数：${currentWords}\n本章节扩写后目标及硬性上限：${targetWords} 字；最多净新增 ${Math.max(0, targetWords - currentWords)} 字。请贴近目标，绝对不要超过上限。\n请返回一次局部扩写 JSON。` },
   ];
 }
 
@@ -2914,6 +2930,37 @@ export function collectLeafContexts(items: OutlineItem[] | null | undefined, par
   return results;
 }
 
+/**
+ * Returns whether an outline leaf is eligible for AI content generation.
+ *
+ * Fixed Word structure and generated content are separate concerns: a
+ * `template-fill` node keeps its original layout but still needs content.
+ * The format-id fallback keeps projects created before template-fill was
+ * introduced runnable without requiring a second outline extraction.
+ */
+export function isContentGenerationTarget(item: OutlineItem | null | undefined, includeTemplateFill = true): boolean {
+  const id = String(item?.id || '').trim();
+  const mode = String(item?.contentMode || '').trim();
+  const modeNote = String(item?.contentModeNote || '');
+  const fixedFillTarget = /^format-part-\d+-(?:field|table)-\d+$/u.test(id)
+    || (mode === 'template-fill' && /^format-part-\d+-node-\d+(?:-node-\d+)*$/u.test(id))
+    || (/固定格式/u.test(modeNote) && /只填对应位置|仅填写对应空白项/u.test(modeNote));
+  if (item?.hiddenFromOutline === true && !fixedFillTarget) return false;
+  if (mode === 'ai-generate' || mode === 'point-to-point') return true;
+  if (mode === 'template-fill') return includeTemplateFill;
+  if (mode && mode !== 'other') return true;
+  if (/^format-part-\d+-(?:field|table|node)-\d+(?:-node-\d+)*$/u.test(id) || /^format-attachment-\d+$/u.test(id)) return includeTemplateFill;
+  return includeTemplateFill && /固定格式/u.test(modeNote) && /只填对应位置|仅填写对应空白项/u.test(modeNote);
+}
+
+export function normalizeCompositeKnowledgeItemId(documentId: string, itemId: string): string {
+  const document = String(documentId || '').trim();
+  const item = String(itemId || '').trim();
+  if (!item) return '';
+  if (!document || item === document || item.startsWith(`${document}::`)) return item;
+  return `${document}::${item}`;
+}
+
 export function normalizeReferenceDocumentIds(storedPlan: Record<string, unknown> | null | undefined): string[] {
   const raw = storedPlan?.referenceKnowledgeDocumentIds ?? [];
   return Array.isArray(raw)
@@ -2921,40 +2968,40 @@ export function normalizeReferenceDocumentIds(storedPlan: Record<string, unknown
     : [];
 }
 
-export function loadContentKnowledgeItems(
+export async function loadContentKnowledgeItems(
   knowledgeBaseService: ContentKnowledgeBaseService | null | undefined,
   documentIds: string[],
   log: LogFn,
-): ContentKnowledgeItem[] {
+): Promise<ContentKnowledgeItem[]> {
   if (!documentIds.length) {
-    log('本次正文编排未选择参考知识库。');
+    await log('本次正文编排未选择参考知识库。');
     return [];
   }
   if (!knowledgeBaseService?.getOutlineReferences) {
-    log('未找到知识库读取服务，正文编排不使用知识库。');
+    await log('未找到知识库读取服务，正文编排不使用知识库。');
     return [];
   }
 
   try {
-    const result = knowledgeBaseService.getOutlineReferences(documentIds);
+    const result = await knowledgeBaseService.getOutlineReferences(documentIds);
     const items = Array.isArray(result?.items) ? result.items.map((item) => ({
       id: String(item?.id || '').trim(),
       title: String(item?.title || '').trim(),
       resume: String(item?.resume || '').trim(),
-    })).filter((item) => item.id && item.title && item.resume) : [];
-    log(items.length ? `正文编排已读取 ${items.length} 条知识库轻量条目。` : '未读取到可用知识库轻量条目，正文编排不使用知识库。');
+    })).filter((item) => item.id && item.title) : [];
+    await log(items.length ? `正文编排已读取 ${items.length} 条知识库轻量条目。` : '未读取到可用知识库轻量条目，正文编排不使用知识库。');
     return items;
   } catch (error) {
-    log(`读取正文编排参考知识库失败，已跳过：${(error as { message?: string }).message || String(error)}`);
+    await log(`读取正文编排参考知识库失败，已跳过：${(error as { message?: string }).message || String(error)}`);
     return [];
   }
 }
 
-export function loadContentKnowledgeContentMap(
+export async function loadContentKnowledgeContentMap(
   knowledgeBaseService: ContentKnowledgeBaseService | null | undefined,
   documentIds: string[],
   log: LogFn,
-): Map<string, { content: string }> {
+): Promise<Map<string, { content: string }>> {
   const map = new Map<string, { content: string }>();
   if (!documentIds.length || !knowledgeBaseService?.readItems) {
     return map;
@@ -2962,7 +3009,7 @@ export function loadContentKnowledgeContentMap(
 
   for (const documentId of documentIds) {
     try {
-      const items = knowledgeBaseService.readItems(documentId);
+      const items = await knowledgeBaseService.readItems(documentId);
       for (const item of Array.isArray(items) ? items : []) {
         const i = item as { id?: string; content?: string };
         const itemId = String(i?.id || '').trim();
@@ -2970,15 +3017,15 @@ export function loadContentKnowledgeContentMap(
         if (!itemId || !content) {
           continue;
         }
-        map.set(`${documentId}::${itemId}`, { content });
+        map.set(normalizeCompositeKnowledgeItemId(documentId, itemId), { content });
       }
     } catch (error) {
-      log(`读取知识库正文素材失败，已跳过文档 ${documentId}：${(error as { message?: string }).message || String(error)}`);
+      await log(`读取知识库正文素材失败，已跳过文档 ${documentId}：${(error as { message?: string }).message || String(error)}`);
     }
   }
 
   if (map.size) {
-    log(`正文生成可用知识库正文素材 ${map.size} 条。`);
+    await log(`正文生成可用知识库正文素材 ${map.size} 条。`);
   }
   return map;
 }
@@ -3515,12 +3562,15 @@ export function createInitialSections(leaves: LeafContext[], existingSections?: 
     const id = item.id as string;
     const existing = next[id];
     const interrupted = existing?.status === 'running';
-    const content = interrupted ? '' : existing?.content || item.content || '';
+    // 目录节点上的 content 可能只是解析/导入时的占位文本。正文生成状态
+    // 只能由 contentGenerationSections 中持久化的正文决定，不能回退到 item.content。
+    const content = existing?.content || '';
     const existingStatus = interrupted ? 'error' : existing?.status;
     next[id] = {
       id,
       title: item.title || '未命名章节',
-      status: existingStatus || (content.trim() ? 'success' : 'idle'),
+      // item.content 可能只是目录导入的占位文本；不能据此证明正文已生成。
+      status: existingStatus || 'idle',
       content,
       error: interrupted ? INTERRUPTED_SECTION_ERROR : existing?.error,
       updated_at: existing?.updated_at,
@@ -3535,12 +3585,22 @@ export function progressFor(leaves: LeafContext[], sections: ContentSectionMap):
     return 0;
   }
 
-  const done = leaves.filter(({ item }) => ['success', 'error'].includes(sections[item.id as string]?.status || '')).length;
+  const done = leaves.filter(({ item }) => {
+    const section = sections[item.id as string];
+    return section?.status === 'success' && Boolean(String(section.content || '').trim());
+  }).length;
   return Math.round((done / leaves.length) * 100);
 }
 
 export function taskStatusFor(leaves: LeafContext[], sections: ContentSectionMap): string {
   if (leaves.some(({ item }) => sections[item.id as string]?.status === 'error')) {
+    return 'error';
+  }
+
+  if (leaves.some(({ item }) => {
+    const section = sections[item.id as string];
+    return section?.status !== 'success' || !String(section.content || '').trim();
+  })) {
     return 'error';
   }
 

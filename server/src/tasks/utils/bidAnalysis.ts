@@ -172,7 +172,54 @@ export const bidAnalysisTasks: BidAnalysisTaskSpec[] = [
 7. 如果没有找到明确响应文件要求，请说明“未找到明确响应文件要求”，并列出可能相关的投标/响应文件格式段落摘要。
 8. 只输出整理结果，不要输出分析过程。`,
   },
-  { id: 'agentInfo', label: '代理机构信息', required: false, output: 'json', description: '代理机构联系方式和账户信息。', prompt: () => jsonTask('提取代理机构信息', '提取代理机构名称、地址、联系人、电话、邮箱和银行账户信息。', `{"company_name":"公司名称","address":"地址","contact_person":"联系人","contact_phone":"联系电话","email":"联系邮箱","bank_account_name":"银行账户名称","bank_account_number":"银行账户账号","bank_account_address":"银行账户开户行","bank_account_address_detail":"银行账户开户行地址"}`) },
+  { id: 'responseFormatRules', label: '标书格式规范（自动）', required: false, output: 'json', description: '从响应文件要求中提取可自动应用到 Word 的纸张、页边距、字体、字号和行距规则。', prompt: () => jsonTask('提取可执行的标书格式规范', '从招标文件中提取投标文件/技术方案的页面、字体、字号、行距、缩进、标题分页、页码和目录编号要求。只提取招标文件明确写出的规则；没有明确规定的字段填“没有提及”。', `{"paper_size":"a4/a3/a5/16k/没有提及","orientation":"portrait/landscape/没有提及","body_font":"正文中文字体或没有提及","body_size":"正文中文字号或没有提及","heading_font":"标题字体或没有提及","heading_size":"标题字号或没有提及","line_spacing_multiple":"行距倍数或没有提及","first_line_indent_chars":"首行缩进字符数或没有提及","margin_top_cm":"上边距厘米或没有提及","margin_bottom_cm":"下边距厘米或没有提及","margin_left_cm":"左边距厘米或没有提及","margin_right_cm":"右边距厘米或没有提及","heading_level1_page_break_before":"true/false/没有提及","page_number_required":"true/false/没有提及","numbering_rule":"编号规则或没有提及","evidence":["对应章节、条款或页码"]}`) },
+  {
+    id: 'fixedBidDocumentFormat', label: '固定投标文件格式', required: true, output: 'json', description: '提取投标文件组成、章节顺序、附件模板、表格字段、占位符和填写说明。',
+    prompt: () => `任务：从上传的招标文件、采购文件或询比文件中提取“固定投标文件格式/响应文件格式”。这项任务关注文件结构和模板内容，不是字体字号排版设置。
+
+适用范围：固定格式可能出现在文件任意位置，包括“投标文件格式”“响应文件格式”“附件”“投标文件组成”“技术文件格式”“商务文件格式”“报价文件格式”“承诺函”“响应表”“偏离表”等章节，也可能分散在目录、正文和附件中。不要只查找某个固定章节名称。
+
+请严格只提取原文明确出现的结构和字段，不要替投标人填写公司名称、报价、日期、资质或承诺内容。
+
+必须输出合法 JSON，严格使用以下结构：
+{
+  "document_format_title": "原文中对固定投标文件格式的总称，没有提及则为空",
+  "document_parts": [
+    {
+      "order": 1,
+      "title": "文件部分或章节名称",
+      "kind": "cover|qualification|business|technical|price|response_table|deviation_table|commitment|authorization|other",
+      "required": "required|optional|conditional|unknown",
+      "source": "章节、条款、页码或原文标题",
+      "instructions": "该部分的填写、签字、盖章、装订、上传或提交说明",
+      "fields": [
+        {"name":"字段名称","type":"text|date|number|company|person|table|signature|stamp|unknown","required":"required|optional|conditional|unknown","placeholder":"原文中的横线/下划线/括号/空白提示，没有则为空","instruction":"字段填写说明"}
+      ],
+      "tables": [
+        {"title":"表格名称","columns":["原文列名"],"row_requirement":"行数或填写要求，没有提及则为空","source":"表格所在章节或页码"}
+      ],
+      "nodes": [
+        {"title":"????????????","kind":"fixed_form|fixed_table|response_table|generated_content|attachment|signature|other","instructions":"?????????","fields":[],"tables":[]}
+      ]
+    }
+  ],
+  "attachments": [
+    {"order":1,"name":"附件名称","required":"required|optional|conditional|unknown","purpose":"用途","source":"章节、条款、页码或原文标题","fill_instructions":"填写说明","fields":["字段名称"]}
+  ],
+  "global_requirements": ["文件命名、份数、签字盖章、密封、上传格式等明确要求"],
+  "unresolved_items": ["原文存在但无法完整结构化还原的图片表格、盖章位置或复杂附件"],
+  "evidence": ["支持上述提取的原文标题、条款或页码"]
+}
+
+识别规则：
+1. 按原文顺序保留 document_parts.order，不要把“格式要求”改写成系统默认的技术方案目录。
+2. 看到空白线、下划线、括号、日期栏、签字栏、盖章栏时，作为 fields.placeholder 或 type=signature/stamp 保留。
+3. 看到 Markdown/HTML 表格时，保留原文列名；无法可靠识别行内容时只提取 columns，不要编造行数据。
+4. “必须提供”“应附”“须填写”通常标记 required；“如有”“如适用”标记 conditional；原文没有明确说明时标记 unknown。
+5. 固定格式内容可能跨多个页面或章节，要合并同一附件/表格，但保留每个来源依据。
+6. 没有发现固定格式时，返回空数组，并在 unresolved_items 中写“未发现明确固定投标文件格式”。
+7. 只输出 JSON，不要输出 Markdown 代码块、解释或分析过程。`,
+  },
   { id: 'keyInfo', label: '投标关键节点', required: false, output: 'json', description: '公告、获取文件、递交、截止和开标信息。', prompt: () => jsonTask('提取投标关键节点', '提取招标公告发布日期、招标文件获取方式、售价、获取时间、提交地点、截止时间、开标时间、开标地点和其他注意事项。', `{"bid_announcement_time":"招标公告发布日期","bid_file_get_way":"招标文件获取方式","bid_file_price":"招标文件售价","get_bid_file_time":"获取招标文件时间","bid_document_submission_location":"投标文件提交地点","bid_submission_deadline":"投标截止时间","bid_opening_time":"开标时间","bid_opening_address":"开标地点","other_notes":"其他注意事项"}`) },
   { id: 'marginInfo', label: '投标保证金', required: false, output: 'json', description: '保证金金额、方式、截止和退还条件。', prompt: () => jsonTask('提取投标保证金信息', '提取投标保证金、缴纳方式、截止日期、退还条件、不予退还情形和其他注意事项。', `{"bidding_deposit":"投标保证金","payment_method":"缴纳方式","due_date":"截止日期","refund_conditions":"退还条件","non_refundable_conditions":"不予退还的情形","other_notes":"其他注意事项"}`) },
   { id: 'qualificationReview', label: '资格性审查', required: false, output: 'markdown', description: '投标人资格条件和资格审查要求。', prompt: () => '任务：提取招标文件中关于投标人资格性审查的信息。整理成方便阅读的 Markdown，不要使用表格；如果招标文件是表格，请转换为列表。仅输出整理结果。' },
@@ -196,13 +243,6 @@ export function getBidAnalysisTaskById(taskId: string, tasks: BidAnalysisTaskSpe
 // 内置常量别名：提示词管理 store 的 seed 源 + DB 读失败兜底。
 export const BUILTIN_BID_ANALYSIS_TASKS = bidAnalysisTasks;
 export const BUILTIN_SYSTEM_PROMPT = stableSystemPrompt;
-
-// DeepSeek prompt cache 预热延迟：projectOverview 先跑，等若干 ms 让前缀进入缓存，再并发剩余项。
-// 默认 1000ms（env AI_PROMPT_CACHE_WARMUP_MS 可调，设 0 关闭）。
-export const PROMPT_CACHE_WARMUP_DELAY_MS = (() => {
-  const raw = Number(process.env.AI_PROMPT_CACHE_WARMUP_MS);
-  return Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : 1000;
-})();
 
 function normalizeBidAnalysisTaskIds(taskIds: unknown, tasks: BidAnalysisTaskSpec[] = bidAnalysisTasks): string[] {
   const requestedIds = new Set((Array.isArray(taskIds) ? taskIds : [])

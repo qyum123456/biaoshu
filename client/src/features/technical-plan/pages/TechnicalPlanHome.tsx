@@ -3,13 +3,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import DocumentAnalysisPage from './DocumentAnalysisPage';
 import BidAnalysisPage from './BidAnalysisPage';
 import OutlineEditPage from './OutlineEditPage';
-import GlobalFactsPage from './GlobalFactsPage';
 import ContentEditPage from './ContentEditPage';
 import AgentQuestionDialog from '../components/AgentQuestionDialog';
+import WordPreviewDialog from '../components/WordPreviewDialog';
 import { TemplatePreview } from '../../export-format/pages/ExportFormatPage';
 import { useTechnicalPlanWorkflow } from '../hooks/useTechnicalPlanWorkflow';
 import { useBidAnalysisCatalog } from '../hooks/useBidAnalysisCatalog';
-import { FloatingToolbar, ToolbarArrowLeftIcon, ToolbarArrowRightIcon, ToolbarDocumentIcon, useToast } from '../../../shared/ui';
+import { FloatingToolbar, ToolbarArrowLeftIcon, ToolbarArrowRightIcon, ToolbarDocumentIcon, ToolbarOutlineIcon, useToast } from '../../../shared/ui';
 import { useProject } from '../../../app/ProjectContext';
 import { updateProject } from '../../../shared/api/projects';
 import { answerAgentQuestion, getPendingAgentQuestion, type AgentPendingQuestion } from '../../../shared/api/agent';
@@ -20,10 +20,11 @@ import type { ExportFormatConfig, ExportTemplateRecord } from '../../../shared/t
 import { DEFAULT_EXPORT_FORMAT } from '../../../shared/types/exportFormat';
 import type { SectionId } from '../../../shared/types/navigation';
 import { buildExportFormatCssVars } from '../../../shared/utils/exportFormatCss';
-import { shouldBlockSubjectIdentityBeforeNext } from '../utils/subjectIdentity';
 import { responseDeviationApi } from '../../../shared/api/response-deviation';
 import type { ResponseDeviationAvailability } from '../../response-deviation/types';
 import { writeResponseDeviationIntent } from '../../response-deviation/utils/navigationIntent';
+import { applyResponseFormatRules, extractResponseFormatRules } from '../utils/responseFormatRules';
+import { collectContentGenerationLeaves } from '../utils/contentGenerationTargets';
 
 interface TechnicalPlanHomeProps {
   workflowKind: TechnicalPlanWorkflowKind;
@@ -47,16 +48,14 @@ const steps: TechnicalPlanStep[] = [
   'document-analysis',
   'bid-analysis',
   'outline-generation',
-  'global-facts',
   'content-edit',
-  'expand',
 ];
 
 const stepLabels: Record<TechnicalPlanStep, string> = {
   'document-analysis': '选择标书',
   'bid-analysis': '招标文件解析',
   'outline-generation': '目录生成',
-  'global-facts': '全局事实设定',
+  'global-facts': '项目上下文',
   'content-edit': '生成正文',
   expand: '扩写改写',
 };
@@ -87,6 +86,7 @@ const resetState = {
     forceSectionWords: false,
   },
   referenceKnowledgeDocumentIds: [] as string[],
+  referenceKnowledgeItemIds: [] as string[],
   bidSectionExtractionTask: undefined,
   bidAnalysisTask: undefined,
   outlineGenerationTask: undefined,
@@ -187,7 +187,7 @@ function hasWorkflowSpecificProgress(state: TechnicalPlanState) {
     || state.outlineGenerationTask
     || state.globalFactsTask
     || state.contentGenerationTask
-    || ['outline-generation', 'global-facts', 'content-edit', 'expand'].includes(state.step),
+    || ['outline-generation', 'content-edit', 'expand'].includes(state.step),
   );
 }
 
@@ -203,13 +203,71 @@ function updateOutlineItemContent(items: OutlineItem[], itemId: string, content:
   });
 }
 
+
+function extractBuyerNameFromBidAnalysis(tasks: BidAnalysisTasks | undefined): string {
+  const pickFromRecord = (value: unknown): string => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return '';
+    const record = value as Record<string, unknown>;
+    for (const key of ['company_name', 'companyName', '采购人名称', '招标人名称', '甲方名称', 'buyer_name', 'buyerName']) {
+      const raw = record[key];
+      if (typeof raw === 'string' && raw.trim()) return raw.trim();
+    }
+    return '';
+  };
+
+  const pickFromText = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      const direct = pickFromRecord(parsed);
+      if (direct) return direct;
+      if (parsed && typeof parsed === 'object') {
+        for (const nested of Object.values(parsed as Record<string, unknown>)) {
+          const found = pickFromRecord(nested);
+          if (found) return found;
+        }
+      }
+    } catch {
+      // 非 JSON 时按标题文本提取
+    }
+    const match = trimmed.match(/(?:采购人|招标人|甲方)(?:名称|全称)?[：:]\s*([^\n，。；]{2,80})/);
+    return match?.[1]?.trim() || '';
+  };
+
+  const ordered = [
+    tasks?.partAInfo?.content,
+    ...Object.values(tasks || {}).map((task) => task?.content),
+  ];
+  for (const content of ordered) {
+    const found = pickFromText(String(content || ''));
+    if (found) return found;
+  }
+  return '';
+}
+
 function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }: TechnicalPlanHomeProps) {
-  const { hydrated, state, setState } = useTechnicalPlanWorkflow();
+  const workflow = useTechnicalPlanWorkflow();
+  if (!workflow.hydrated) {
+    return (
+      <div className="page-stack technical-workbench technical-workbench-loading">
+        <section className="markdown-empty-state">
+          <strong>{workflow.loadError ? '项目状态加载失败' : '正在恢复项目状态'}</strong>
+          <p>{workflow.loadError ? '请检查连接后重试，当前项目进度不会被清空。' : '正在读取当前项目进度。'}</p>
+          {workflow.loadError && <button type="button" onClick={() => { void workflow.reload().catch(() => {}); }}>重试</button>}
+        </section>
+      </div>
+    );
+  }
+  return <TechnicalPlanHomeContent workflowKind={workflowKind} registerLeaveGuard={registerLeaveGuard} onSectionChange={onSectionChange} workflow={workflow} />;
+}
+
+function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionChange, workflow }: TechnicalPlanHomeProps & { workflow: ReturnType<typeof useTechnicalPlanWorkflow> }) {
+  const { hydrated, state, setState, reload } = workflow;
   const { showToast } = useToast();
   const { activeProject, refresh: refreshProject } = useProject();
   const projectId = activeProject?.id ?? null;
   const bidderName = activeProject?.bidderName ?? '';
-  const subjectIdentityPromptKey = projectId ? `yibiao_subject_identity_prompt_${projectId}` : undefined;
   const handleBidderNameChange = useCallback((value: string) => {
     if (!projectId) return Promise.resolve();
     return updateProject(projectId, { bidderName: value }).then(() => {
@@ -220,6 +278,7 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
     });
   }, [projectId, refreshProject, showToast]);
   const subjectReplacements = activeProject?.subjectReplacements ?? [];
+
   const handleSubjectReplacementsChange = useCallback((list: import('../../../shared/api/projects').SubjectReplacement[]) => {
     if (!projectId) return Promise.resolve();
     return updateProject(projectId, { subjectReplacements: list }).then(() => {
@@ -229,38 +288,28 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
       throw error;
     });
   }, [projectId, refreshProject, showToast]);
+  const buyerName = useMemo(
+    () => extractBuyerNameFromBidAnalysis(state.bidAnalysisTasks),
+    [state.bidAnalysisTasks],
+  );
+  const subjectIdentityPromptKey = projectId ? `yibiao-subject-identity:${projectId}` : undefined;
   // 采购人（甲方）名称：从投标分析 partAInfo 结果里取 company_name（扫描所有任务 JSON）。
-  const bidAnalysisBuyerName = useMemo(() => {
-    const tasks = state.bidAnalysisTasks;
-    if (!tasks) return '';
-    for (const task of Object.values(tasks)) {
-      if (task.status !== 'success' || !task.content) continue;
-      try {
-        const obj = JSON.parse(task.content);
-        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-          const v = (obj as Record<string, unknown>).company_name;
-          if (typeof v === 'string' && v.trim()) return v.trim();
-        }
-      } catch {
-        /* 忽略非 JSON 内容 */
-      }
-    }
-    return '';
-  }, [state.bidAnalysisTasks]);
   const [tenderMarkdown, setTenderMarkdown] = useState('');
   const [originalPlanMarkdown, setOriginalPlanMarkdown] = useState('');
   const [exportProgress, setExportProgress] = useState<ExportProgressState>(initialExportProgress);
   const [exportFormat, setExportFormat] = useState<ExportFormatConfig>(DEFAULT_EXPORT_FORMAT);
   const [exportTemplateDialogOpen, setExportTemplateDialogOpen] = useState(false);
+  const [defaultTemplateStructure, setDefaultTemplateStructure] = useState('');
   const [exportTemplates, setExportTemplates] = useState<ExportTemplateRecord[]>([]);
   const [exportTemplatesLoading, setExportTemplatesLoading] = useState(false);
   const [exportTemplateSearch, setExportTemplateSearch] = useState('');
+  const [wordPreviewOpen, setWordPreviewOpen] = useState(false);
+  const refreshingWorkflowRef = useRef(false);
   const [selectedExportTemplateId, setSelectedExportTemplateId] = useState('');
   const [sortLeaveDialogOpen, setSortLeaveDialogOpen] = useState(false);
   const [savingSortBeforeLeave, setSavingSortBeforeLeave] = useState(false);
   const [workflowSwitchRequest, setWorkflowSwitchRequest] = useState<WorkflowSwitchRequest | null>(null);
   const [switchingWorkflow, setSwitchingWorkflow] = useState(false);
-  const [subjectIdentityOpenSignal, setSubjectIdentityOpenSignal] = useState(0);
   const [agentQuestion, setAgentQuestion] = useState<AgentPendingQuestion | null>(null);
   const [answeringAgentQuestion, setAnsweringAgentQuestion] = useState(false);
   const [responseDeviationAvailability, setResponseDeviationAvailability] = useState<ResponseDeviationAvailability | null>(null);
@@ -269,6 +318,7 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
   const workflowSwitchResolverRef = useRef<((allowed: boolean) => void) | null>(null);
   const skippedWorkflowSwitchPromptRef = useRef<TechnicalPlanWorkflowKind | null>(null);
   const lastExecutedWorkflowSwitchRef = useRef<TechnicalPlanWorkflowKind | null>(null);
+  const workflowSwitchInFlightRef = useRef<{ target: TechnicalPlanWorkflowKind; promise: Promise<boolean> } | null>(null);
   const activeIndex = steps.indexOf(state.step);
   const { tasks: bidAnalysisCatalogTasks } = useBidAnalysisCatalog();
   const requiredBidAnalysisTaskIds = useMemo(
@@ -283,10 +333,15 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
   const bidSectionReady = state.bidSectionMode !== 'multiple'
     || (state.bidSectionExtractionStatus === 'success' && !isBidSectionExtractionRunning && selectedBidSectionValid);
   const bidAnalysisReady = requiredBidAnalysisReady && !isBidAnalysisTaskRunning && bidSectionReady;
-  const globalFactsReady = state.globalFacts.length > 0 && state.globalFactsTask?.status === 'success';
   const contentTaskStatus = state.contentGenerationTask?.status;
   const isContentGenerating = contentTaskStatus === 'running' || contentTaskStatus === 'pausing';
   const isContentPaused = contentTaskStatus === 'paused';
+  const contentGenerationIncomplete = Boolean(state.outlineData?.outline?.length)
+    && collectContentGenerationLeaves(state.outlineData?.outline || [])
+      .some((item) => {
+        const section = state.contentGenerationSections?.[item.id];
+        return section?.status !== 'success' || !String(section.content || '').trim();
+      });
   const isExporting = exportProgress.running;
   const shouldPromptResponseDeviation = Boolean(responseDeviationAvailability?.available
     && (!responseDeviationAvailability.workspaceExists || responseDeviationAvailability.workspaceStatus === 'stale'));
@@ -308,13 +363,25 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
     return () => { alive = false; };
   }, [workflowKind, state.step, projectId, state.tenderFile?.selectedSectionId]);
   const selectedExportTemplate = filteredExportTemplates.find((template) => template.template_id === selectedExportTemplateId) || filteredExportTemplates[0] || null;
-  const exportTemplatePreviewStyle = useMemo(() => buildExportFormatCssVars(selectedExportTemplate?.config || exportFormat), [exportFormat, selectedExportTemplate]);
+  const hasOriginalWordTemplate = Boolean(
+    state.tenderFile?.sourceFileHash
+    || state.tenderFile?.sourceFilePath
+    || (state.tenderFiles || []).some((file) => Boolean(file.sourceFileHash || file.sourceFilePath)),
+  );
+  const responseFormatRules = useMemo(
+    () => extractResponseFormatRules(state.bidAnalysisTasks.responseFormatRules?.content || ''),
+    [state.bidAnalysisTasks.responseFormatRules?.content],
+  );
+  const selectedExportFormat = useMemo(
+    () => applyResponseFormatRules(selectedExportTemplate?.config || exportFormat, responseFormatRules),
+    [exportFormat, responseFormatRules, selectedExportTemplate],
+  );
+  const exportTemplatePreviewStyle = useMemo(() => buildExportFormatCssVars(selectedExportFormat), [selectedExportFormat]);
   const requiresOriginalPlan = workflowKind === 'existing-plan-expansion';
   const isNextDisabled = activeIndex >= steps.length - 1
     || (state.step === 'document-analysis' && (!state.tenderFile || (requiresOriginalPlan && !state.originalPlanFile)))
     || (state.step === 'bid-analysis' && !bidAnalysisReady)
-    || (state.step === 'outline-generation' && !state.outlineData)
-    || (state.step === 'global-facts' && !globalFactsReady);
+    || (state.step === 'outline-generation' && !state.outlineData);
   const nextTooltip = state.step === 'document-analysis' && !state.tenderFile
       ? '上传完招标文件后才能进入下一步'
       : state.step === 'document-analysis' && requiresOriginalPlan && !state.originalPlanFile
@@ -329,11 +396,9 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
                 ? '招标文件解析任务仍在运行，请等待当前任务结束'
                 : state.step === 'bid-analysis' && !requiredBidAnalysisReady
                   ? '招标文件解析完成后才能进入目录生成'
-                  : state.step === 'outline-generation' && !state.outlineData
-                    ? '目录生成完成后才能进入全局事实设定'
-                    : state.step === 'global-facts' && !globalFactsReady
-                      ? '全局事实设定完成后才能进入正文生成'
-                      : activeIndex >= steps.length - 1
+                   : state.step === 'outline-generation' && !state.outlineData
+                     ? '目录生成完成后才能进入正文生成'
+                    : activeIndex >= steps.length - 1
                         ? '当前已经是最后一步'
                         : `进入${stepLabels[steps[activeIndex + 1]]}`;
 
@@ -388,26 +453,36 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
     setSortLeaveDialogOpen(false);
   };
 
-  const executeWorkflowSwitch = useCallback(async (targetWorkflowKind: TechnicalPlanWorkflowKind) => {
-    if (!window.yibiao?.technicalPlan.switchWorkflowKind) {
+  const executeWorkflowSwitch = useCallback((targetWorkflowKind: TechnicalPlanWorkflowKind): Promise<boolean> => {
+    const current = workflowSwitchInFlightRef.current;
+    if (current?.target === targetWorkflowKind) return current.promise;
+
+    const technicalPlanApi = window.yibiao?.technicalPlan;
+    if (!technicalPlanApi?.switchWorkflowKind) {
       showToast('技术方案工作流切换服务尚未初始化', 'error');
-      return false;
+      return Promise.resolve(false);
     }
 
-    try {
-      setSwitchingWorkflow(true);
-      const saved = await window.yibiao.technicalPlan.switchWorkflowKind(targetWorkflowKind);
-      lastExecutedWorkflowSwitchRef.current = targetWorkflowKind;
-      setState((prev) => ({ ...prev, ...saved, workflowKind: targetWorkflowKind }));
-      setOriginalPlanMarkdown('');
-      showToast(`已切换到${workflowLabel(targetWorkflowKind)}`, 'success');
-      return true;
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : '切换技术方案工作流失败', 'error');
-      return false;
-    } finally {
-      setSwitchingWorkflow(false);
-    }
+    let promise!: Promise<boolean>;
+    promise = (async () => {
+      try {
+        setSwitchingWorkflow(true);
+        const saved = await technicalPlanApi.switchWorkflowKind(targetWorkflowKind);
+        lastExecutedWorkflowSwitchRef.current = targetWorkflowKind;
+        setState((prev) => ({ ...prev, ...saved, workflowKind: targetWorkflowKind }));
+        setOriginalPlanMarkdown('');
+        showToast(`已切换到${workflowLabel(targetWorkflowKind)}`, 'success');
+        return true;
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : '切换技术方案工作流失败', 'error');
+        return false;
+      } finally {
+        if (workflowSwitchInFlightRef.current?.promise === promise) workflowSwitchInFlightRef.current = null;
+        setSwitchingWorkflow(false);
+      }
+    })();
+    workflowSwitchInFlightRef.current = { target: targetWorkflowKind, promise };
+    return promise;
   }, [setState, showToast]);
 
   const resolveWorkflowSwitch = useCallback((allowed: boolean) => {
@@ -544,16 +619,6 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
   }, [state.workflowKind, workflowKind]);
 
   useEffect(() => {
-    let cancelled = false;
-    window.yibiao?.config.load().then((cfg) => {
-      if (!cancelled && cfg?.export_format) {
-        setExportFormat(cfg.export_format);
-      }
-    }).catch(() => {});
-    return () => { cancelled = true; };
-  }, []);
-
-  useEffect(() => {
     if (!registerLeaveGuard) return;
     registerLeaveGuard(confirmPendingSortLeave);
     return () => registerLeaveGuard(null);
@@ -577,16 +642,6 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
   const goToOffset = async (offset: number) => {
     const nextStep = steps[activeIndex + offset];
     if (nextStep) {
-      if (offset > 0 && state.step === 'global-facts' && nextStep === 'content-edit') {
-        const promptStatus = subjectIdentityPromptKey
-          ? window.localStorage.getItem(subjectIdentityPromptKey)
-          : null;
-        if (shouldBlockSubjectIdentityBeforeNext(promptStatus === 'confirmed' || promptStatus === 'dismissed' ? promptStatus : null)) {
-          setSubjectIdentityOpenSignal((value) => value + 1);
-          showToast('请先确认投标主体与代称替换，再进入正文生成', 'info');
-          return;
-        }
-      }
       await switchStep(nextStep);
     }
   };
@@ -600,6 +655,10 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
       const taskType = (event.task as { type?: string } | undefined)?.type;
       const latestTask = trimTaskLogs(event.task as BackgroundTaskState | undefined);
       const technicalPlan = event.technicalPlanPatch || event.technicalPlan;
+
+      if (taskType === 'content-generation' && latestTask?.status === 'success') {
+        void refreshProject();
+      }
 
       if (!technicalPlan) {
         return;
@@ -623,6 +682,7 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
             outlineData: hasOwnField(technicalPlan, 'outlineData') ? (technicalPlan.outlineData || null) : prev.outlineData,
             outlineGenerationTask: hasOwnField(technicalPlan, 'outlineGenerationTask') ? trimTaskLogs(technicalPlan.outlineGenerationTask) : prev.outlineGenerationTask,
             referenceKnowledgeDocumentIds: Array.isArray(technicalPlan.referenceKnowledgeDocumentIds) ? technicalPlan.referenceKnowledgeDocumentIds : prev.referenceKnowledgeDocumentIds,
+            referenceKnowledgeItemIds: Array.isArray(technicalPlan.referenceKnowledgeItemIds) ? technicalPlan.referenceKnowledgeItemIds : prev.referenceKnowledgeItemIds,
             globalFactsTask: hasOwnField(technicalPlan, 'globalFactsTask') ? trimTaskLogs(technicalPlan.globalFactsTask) : prev.globalFactsTask,
             globalFacts: hasOwnField(technicalPlan, 'globalFacts') ? (technicalPlan.globalFacts || []) : prev.globalFacts,
             contentGenerationTask: hasOwnField(technicalPlan, 'contentGenerationTask') ? trimTaskLogs(technicalPlan.contentGenerationTask) : prev.contentGenerationTask,
@@ -678,6 +738,9 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
             referenceKnowledgeDocumentIds: Array.isArray(technicalPlan.referenceKnowledgeDocumentIds)
               ? technicalPlan.referenceKnowledgeDocumentIds
               : prev.referenceKnowledgeDocumentIds,
+            referenceKnowledgeItemIds: Array.isArray(technicalPlan.referenceKnowledgeItemIds)
+              ? technicalPlan.referenceKnowledgeItemIds
+              : prev.referenceKnowledgeItemIds,
             outlineData: nextOutlineData,
             globalFactsTask: hasOwnField(technicalPlan, 'globalFactsTask') ? trimTaskLogs(technicalPlan.globalFactsTask) : prev.globalFactsTask,
             globalFacts: hasOwnField(technicalPlan, 'globalFacts') ? (technicalPlan.globalFacts || []) : prev.globalFacts,
@@ -686,21 +749,6 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
             contentGenerationPlans: hasOwnField(technicalPlan, 'contentGenerationPlans') ? (technicalPlan.contentGenerationPlans || {}) : (outlineDataChanged ? {} : prev.contentGenerationPlans),
             contentIllustrationPlan: hasOwnField(technicalPlan, 'contentIllustrationPlan') ? technicalPlan.contentIllustrationPlan : (outlineDataChanged ? undefined : prev.contentIllustrationPlan),
             contentGenerationRuntime: hasOwnField(technicalPlan, 'contentGenerationRuntime') ? technicalPlan.contentGenerationRuntime : (outlineDataChanged ? undefined : prev.contentGenerationRuntime),
-          };
-        }
-
-        if (taskType === 'global-facts-generation') {
-          const hasGlobalFacts = hasOwnField(technicalPlan, 'globalFacts');
-          const globalFactsChanged = hasGlobalFacts && technicalPlan.globalFacts !== prev.globalFacts;
-          return {
-            ...prev,
-            globalFactsTask: trimTaskLogs(technicalPlan.globalFactsTask) || latestTask,
-            globalFacts: hasGlobalFacts ? (technicalPlan.globalFacts || []) : prev.globalFacts,
-            contentGenerationTask: globalFactsChanged ? undefined : prev.contentGenerationTask,
-            contentGenerationSections: globalFactsChanged ? {} : prev.contentGenerationSections,
-            contentGenerationPlans: globalFactsChanged ? {} : prev.contentGenerationPlans,
-            contentIllustrationPlan: globalFactsChanged ? undefined : prev.contentIllustrationPlan,
-            contentGenerationRuntime: globalFactsChanged ? undefined : prev.contentGenerationRuntime,
           };
         }
 
@@ -725,6 +773,9 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
             referenceKnowledgeDocumentIds: Array.isArray(technicalPlan.referenceKnowledgeDocumentIds)
               ? technicalPlan.referenceKnowledgeDocumentIds
               : prev.referenceKnowledgeDocumentIds,
+            referenceKnowledgeItemIds: Array.isArray(technicalPlan.referenceKnowledgeItemIds)
+              ? technicalPlan.referenceKnowledgeItemIds
+              : prev.referenceKnowledgeItemIds,
             contentGenerationSections: nextSections,
             contentGenerationPlans: hasOwnField(technicalPlan, 'contentGenerationPlans') ? (technicalPlan.contentGenerationPlans || {}) : prev.contentGenerationPlans,
             contentIllustrationPlan: hasOwnField(technicalPlan, 'contentIllustrationPlan') ? technicalPlan.contentIllustrationPlan : prev.contentIllustrationPlan,
@@ -741,7 +792,7 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
     });
 
     return unsubscribe;
-  }, [setState]);
+  }, [refreshProject, setState]);
 
   useEffect(() => {
     if (state.step !== 'document-analysis') {
@@ -785,10 +836,22 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
   const loadExportTemplates = useCallback(async () => {
     setExportTemplatesLoading(true);
     try {
-      const templates = await window.yibiao?.templates.list();
+      const [templates, cfg] = await Promise.all([
+        window.yibiao?.templates.list(),
+        window.yibiao?.config.load(),
+      ]);
       const nextTemplates = templates || [];
       setExportTemplates(nextTemplates);
-      setSelectedExportTemplateId((prev) => nextTemplates.some((template) => template.template_id === prev) ? prev : nextTemplates[0]?.template_id || '');
+      if (cfg?.export_format) {
+        setExportFormat(cfg.export_format);
+      }
+      const defaultTemplate = nextTemplates.find((template) => template.template_id === cfg?.default_export_template_id)
+        || nextTemplates.find((template) => template.template_id === 'default' || template.template_name === '默认模板');
+      setSelectedExportTemplateId(defaultTemplate?.template_id || nextTemplates[0]?.template_id || '');
+      if (defaultTemplate?.config) {
+        setExportFormat(defaultTemplate.config);
+        setDefaultTemplateStructure(String((defaultTemplate.config as any).template_preview?.markdown || ''));
+      }
     } catch (error) {
       setExportTemplates([]);
       setSelectedExportTemplateId('');
@@ -798,18 +861,44 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
     }
   }, [showToast]);
 
+  useEffect(() => {
+    if (!projectId) return;
+    void loadExportTemplates();
+  }, [loadExportTemplates, projectId]);
+
   const openExportTemplateDialog = async () => {
     if (!state.outlineData?.outline?.length) {
       showToast('请先生成目录', 'info');
       return;
     }
 
-    setExportTemplateDialogOpen(true);
-    setExportTemplateSearch('');
-    await loadExportTemplates();
+    if (hasOriginalWordTemplate) {
+      showToast('已检测到原始 Word 文件，将直接沿用其格式导出', 'info');
+      await runExportWord(exportFormat);
+      return;
+    }
+
+    // 原始 DOCX 由服务端自动作为格式模板；没有 DOCX 时使用默认版式，
+    // 导出不再要求用户先选择或创建系统模板。
+    await runExportWord(exportFormat);
+  };
+
+  const openWordPreview = async () => {
+    if (!state.outlineData?.outline?.length) {
+      showToast('请先生成目录', 'info');
+      return;
+    }
+    if (isContentGenerating || (contentGenerationIncomplete && !isContentPaused)) {
+      showToast(isContentGenerating
+        ? '正文生成仍在进行中，请等待任务结束后再预览。'
+        : '请先完成正文生成后再预览 Word。', 'info');
+      return;
+    }
+    setWordPreviewOpen(true);
   };
 
   const runExportWord = async (latestExportFormat: ExportFormatConfig) => {
+
     if (!state.outlineData?.outline?.length) {
       showToast('请先生成目录', 'info');
       return;
@@ -849,6 +938,7 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
 
       const result = await window.yibiao?.export.exportWord({
         requestId,
+        template_id: selectedExportTemplate?.template_id,
         project_name: state.outlineData.project_name,
         outline: state.outlineData.outline,
         export_format: latestExportFormat,
@@ -916,7 +1006,8 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
     }
 
     setExportTemplateDialogOpen(false);
-    await runExportWord(selectedExportTemplate.config);
+    setExportFormat(selectedExportFormat);
+    await runExportWord(selectedExportFormat);
   };
 
   const createExportTemplate = () => {
@@ -979,9 +1070,21 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
     setState((prev) => ({ ...prev, ...(saved || {}), contentGenerationOptions }));
   };
 
-  const saveGlobalFacts = async (globalFacts: GlobalFactGroupState[]) => {
-    const saved = await window.yibiao?.technicalPlan.saveGlobalFacts(globalFacts);
-    setState((prev) => ({ ...prev, ...(saved || {}), globalFacts }));
+  const saveContentReferenceKnowledge = async (referenceKnowledgeDocumentIds: string[], referenceKnowledgeItemIds: string[]) => {
+    const payload = {
+      referenceKnowledgeDocumentIds,
+      referenceKnowledgeItemIds,
+      outlineExpansionMode: state.outlineExpansionMode,
+      mirrorProcurementEnabled: state.mirrorProcurementEnabled,
+      outlineWordControlOptions: state.outlineWordControlOptions,
+    };
+    const saved = await window.yibiao?.technicalPlan.saveOutlineConfig(payload);
+    setState((prev) => ({
+      ...prev,
+      ...(saved || {}),
+      referenceKnowledgeDocumentIds,
+      referenceKnowledgeItemIds,
+    }));
   };
 
   const saveOutline = async (request: SaveOutlineRequest) => {
@@ -990,7 +1093,11 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
   };
 
   const generatedContentCount = state.outlineData?.outline
-    ? collectLeafItems(state.outlineData.outline).filter((item) => item.content?.trim()).length
+    ? collectContentGenerationLeaves(state.outlineData.outline)
+      .filter((item) => {
+        const section = state.contentGenerationSections?.[item.id];
+        return section?.status === 'success' && Boolean(String(section.content || '').trim());
+      }).length
     : 0;
   const workflowSwitchClearText = workflowSwitchRequest?.to === 'technical-plan'
     ? '原方案、目录、全局事实、正文和生成进度'
@@ -1007,12 +1114,20 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
         onClick: () => { void goToOffset(-1); },
       },
       {
+        id: 'preview-word',
+        label: '预览 Word',
+        icon: <ToolbarOutlineIcon />,
+        disabled: isContentGenerating || isExporting || !state.outlineData || (contentGenerationIncomplete && !isContentPaused),
+        tooltip: isContentGenerating ? '正文生成或暂停处理中，完成暂停后再预览' : isExporting ? 'Word 正在导出，请稍候' : isContentPaused ? '正文生成已暂停，可预览当前已完成内容' : generatedContentCount ? '预览即将导出的官方格式 Word，可编辑空白后保存再导出' : '可先预览空目录文档，建议先生成正文',
+        onClick: () => { void openWordPreview(); },
+      },
+      {
         id: 'export-word',
         label: isExporting ? '导出中...' : '导出 Word',
         icon: <ToolbarDocumentIcon />,
         variant: 'primary' as const,
-        disabled: isContentGenerating || isExporting || !state.outlineData,
-        tooltip: isContentGenerating ? '正文生成或暂停处理中，完成暂停后再导出' : isExporting ? 'Word 正在导出，请稍候' : isContentPaused ? '正文生成已暂停，可导出当前已完成内容' : generatedContentCount ? '导出当前技术方案正文' : '可导出空目录文档，建议先生成正文',
+        disabled: isContentGenerating || isExporting || !state.outlineData || (contentGenerationIncomplete && !isContentPaused),
+        tooltip: isContentGenerating ? '正文生成或暂停处理中，完成暂停后再导出' : isExporting ? 'Word 正在导出，请稍候' : isContentPaused ? '正文生成已暂停，可导出当前已完成内容' : generatedContentCount ? '若已保存 Word 预览，将导出该预览稿；否则按最新正文编译导出' : '可导出空目录文档，建议先生成正文',
         onClick: () => { void openExportTemplateDialog(); },
       },
     ]
@@ -1062,10 +1177,23 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
     },
   ];
 
+  const refreshWorkflow = async () => {
+    if (refreshingWorkflowRef.current) return;
+    refreshingWorkflowRef.current = true;
+    try {
+      await reload();
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '刷新项目进度失败', 'error');
+    } finally {
+      refreshingWorkflowRef.current = false;
+    }
+  };
+
   return (
     <div className="page-stack technical-workbench">
       {state.step === 'document-analysis' && (
         <DocumentAnalysisPage
+          onRefresh={refreshWorkflow}
           workflowKind={workflowKind}
           tenderFile={state.tenderFile}
           tenderFiles={state.tenderFiles || []}
@@ -1086,6 +1214,7 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
 
       {state.step === 'bid-analysis' && (
         <BidAnalysisPage
+          onRefresh={refreshWorkflow}
           hasTenderFile={Boolean(state.tenderFile)}
           mode={state.bidAnalysisMode}
           selectedTaskIds={state.bidAnalysisSelectedTaskIds}
@@ -1105,19 +1234,22 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
       )}
       {state.step === 'outline-generation' && (
         <OutlineEditPage
+          onRefresh={refreshWorkflow}
           workflowKind={workflowKind}
           projectOverview={state.projectOverview}
           techRequirements={state.techRequirements}
           outlineExpansionMode={state.outlineExpansionMode || 'ai-complement'}
           mirrorProcurementEnabled={state.mirrorProcurementEnabled !== false}
           outlineWordControlOptions={state.outlineWordControlOptions}
+          templateStructure={defaultTemplateStructure}
           referenceKnowledgeDocumentIds={state.referenceKnowledgeDocumentIds}
+          referenceKnowledgeItemIds={state.referenceKnowledgeItemIds || []}
           outlineData={state.outlineData}
           task={state.outlineGenerationTask}
           contentTaskStatus={state.contentGenerationTask?.status}
-          onOutlineConfigChange={({ referenceKnowledgeDocumentIds, outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions }) => {
-            setState((prev) => ({ ...prev, outlineMode: 'aligned', outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions, referenceKnowledgeDocumentIds }));
-            window.yibiao?.technicalPlan.saveOutlineConfig({ referenceKnowledgeDocumentIds, outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions }).then((saved) => {
+          onOutlineConfigChange={({ referenceKnowledgeDocumentIds, referenceKnowledgeItemIds, outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions }) => {
+            setState((prev) => ({ ...prev, outlineMode: 'aligned', outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions, referenceKnowledgeDocumentIds, referenceKnowledgeItemIds }));
+            window.yibiao?.technicalPlan.saveOutlineConfig({ referenceKnowledgeDocumentIds, referenceKnowledgeItemIds, outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions }).then((saved) => {
               setState((prev) => ({ ...prev, ...saved }));
             }).catch((error) => {
               showToast(error instanceof Error ? error.message : '保存目录配置失败', 'error');
@@ -1129,32 +1261,28 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
           }}
         />
       )}
-      {state.step === 'global-facts' && (
-        <GlobalFactsPage
-          outlineData={state.outlineData}
-          globalFacts={state.globalFacts}
-          task={state.globalFactsTask}
-          subjectReplacements={subjectReplacements}
-          bidderName={bidderName}
-          bidAnalysisBuyerName={bidAnalysisBuyerName}
-          tenderMarkdown={tenderMarkdown}
-          subjectIdentityPromptKey={subjectIdentityPromptKey}
-          subjectIdentityOpenSignal={subjectIdentityOpenSignal}
-          onBidderNameChange={handleBidderNameChange}
-          onSubjectReplacementsChange={handleSubjectReplacementsChange}
-          onGlobalFactsSaved={saveGlobalFacts}
-          onTaskStarted={(task) => setState((prev) => ({ ...prev, globalFactsTask: task }))}
-        />
-      )}
       {state.step === 'content-edit' && (
         <ContentEditPage
+          key={projectId ?? 'no-project'}
+          onRefresh={refreshWorkflow}
           workflowKind={workflowKind}
           outlineData={state.outlineData}
           task={state.contentGenerationTask}
           contentGenerationOptions={state.contentGenerationOptions}
+          referenceKnowledgeDocumentIds={state.referenceKnowledgeDocumentIds}
+          referenceKnowledgeItemIds={state.referenceKnowledgeItemIds || []}
           contentIllustrationPlan={state.contentIllustrationPlan}
           sections={state.contentGenerationSections}
+          onTaskStarted={(task) => setState((prev) => ({ ...prev, contentGenerationTask: task }))}
           onContentGenerationOptionsChange={saveContentGenerationOptions}
+          onReferenceKnowledgeChange={saveContentReferenceKnowledge}
+          bidderName={bidderName}
+          buyerName={buyerName}
+          tenderMarkdown={tenderMarkdown}
+          subjectIdentityPromptKey={subjectIdentityPromptKey}
+          subjectReplacements={subjectReplacements}
+          onBidderNameChange={handleBidderNameChange}
+          onSubjectReplacementsChange={handleSubjectReplacementsChange}
           onContentSaved={saveChapterContent}
         />
       )}
@@ -1219,6 +1347,16 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
         </Dialog.Portal>
       </Dialog.Root>
 
+      <WordPreviewDialog
+        open={wordPreviewOpen}
+        onOpenChange={setWordPreviewOpen}
+        exporting={isExporting}
+        onExport={async () => {
+          setWordPreviewOpen(false);
+          await runExportWord(exportFormat);
+        }}
+      />
+
       <Dialog.Root open={exportTemplateDialogOpen} onOpenChange={(open) => !open && !isExporting && setExportTemplateDialogOpen(false)}>
         <Dialog.Portal>
           <Dialog.Overlay className="content-regenerate-modal" />
@@ -1227,7 +1365,7 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
               <div>
                 <span className="section-kicker">Word 导出</span>
                 <Dialog.Title>选择导出模板</Dialog.Title>
-                <Dialog.Description>选择一个已保存模板后继续导出。模板样式应用范围保持现有导出逻辑。</Dialog.Description>
+                <Dialog.Description>选择一个版式模板后继续导出。已从招标文件中识别的格式规范会优先应用到可自动控制的 Word 样式。</Dialog.Description>
               </div>
               <Dialog.Close className="detail-help-close" type="button" aria-label="关闭模板选择" disabled={isExporting}>×</Dialog.Close>
             </div>
@@ -1261,7 +1399,7 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
                         key={template.template_id}
                         onClick={() => setSelectedExportTemplateId(template.template_id)}
                       >
-                        <strong>{template.template_name}</strong>
+                        <strong>{template.template_name}{template.template_file_name ? ' · 已上传Word模板' : ''}</strong>
                       </button>
                     );
                   })}
@@ -1275,7 +1413,10 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
                       <span className="section-kicker">预览</span>
                       <strong>{selectedExportTemplate.template_name}</strong>
                     </div>
-                    <TemplatePreview config={selectedExportTemplate.config} previewStyle={exportTemplatePreviewStyle} />
+                    <TemplatePreview
+                      config={selectedExportTemplate.config}
+                      previewStyle={exportTemplatePreviewStyle}
+                    />
                   </>
                 ) : (
                   <div className="export-template-select-preview-empty">
@@ -1285,6 +1426,14 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
                 )}
               </section>
             </div>
+
+            {responseFormatRules.sourceAvailable ? (
+              <div className="export-format-rules-notice">
+                <strong>已识别招标格式规范</strong>
+                <span>{responseFormatRules.applied.length ? `自动应用 ${responseFormatRules.applied.length} 项：${responseFormatRules.applied.join('、')}` : '暂未识别到可自动应用的版式字段。'}</span>
+                {responseFormatRules.unresolved.length ? <small>仍需人工核对：{responseFormatRules.unresolved.join('；')}</small> : null}
+              </div>
+            ) : null}
 
             <div className="content-regenerate-actions export-template-select-actions">
               <button type="button" className="secondary-action" onClick={createExportTemplate} disabled={isExporting}>新建模板</button>
@@ -1346,6 +1495,7 @@ function TechnicalPlanHome({ workflowKind, registerLeaveGuard, onSectionChange }
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
+
 
       <AgentQuestionDialog
         question={agentQuestion}

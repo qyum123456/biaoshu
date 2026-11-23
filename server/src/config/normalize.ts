@@ -2,9 +2,8 @@
 // 持久化由 store.ts 改走 Prisma；归一化/默认值/校验逻辑保持等价，避免行为漂移。
 import { randomUUID } from 'node:crypto';
 
-const textModelProviders = ['jinlong', 'volcengine', 'deepseek', 'agnes', 'custom'];
-const legacyTextModelProviders = ['longcat'];
-const imageModelProviders = ['jinlong', 'volcengine', 'google-ai-studio', 'agnes', 'custom'];
+const textModelProviders = ['deepseek', 'custom'];
+const imageModelProviders = ['aliyun', 'custom'];
 const aiRequestModes = ['normal', 'stream'];
 const updateChannels = ['github', 'cloudflare'];
 const DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT = 400000;
@@ -26,42 +25,15 @@ const defaultAgentModeScenarios = {
 };
 
 const textProviderBaseUrls = {
-  jinlong: 'https://jlaudeapi.com/v1',
-  volcengine: 'https://ark.cn-beijing.volces.com/api/v3',
   deepseek: 'https://api.deepseek.com',
-  agnes: 'https://apihub.agnes-ai.com/v1',
   custom: '',
 };
 
 const defaultTextModelProfiles: any = {
-  jinlong: {
-    api_key: '',
-    base_url: textProviderBaseUrls.jinlong,
-    model_name: 'gpt-3.5-turbo',
-    context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT,
-    concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT,
-    request_mode: 'stream',
-  },
-  volcengine: {
-    api_key: '',
-    base_url: textProviderBaseUrls.volcengine,
-    model_name: '',
-    context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT,
-    concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT,
-    request_mode: 'stream',
-  },
   deepseek: {
     api_key: '',
     base_url: textProviderBaseUrls.deepseek,
-    model_name: '',
-    context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT,
-    concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT,
-    request_mode: 'stream',
-  },
-  agnes: {
-    api_key: '',
-    base_url: textProviderBaseUrls.agnes,
-    model_name: '',
+    model_name: 'deepseek-chat',
     context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT,
     concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT,
     request_mode: 'stream',
@@ -76,61 +48,14 @@ const defaultTextModelProfiles: any = {
   },
 };
 
-const legacyTextModelProfiles: any = {
-  longcat: {
-    api_key: '',
-    base_url: 'https://api.longcat.chat/openai/v1',
-    model_name: '',
-    context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT,
-    concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT,
-    request_mode: 'stream',
-  },
-};
-
 const defaultImageModelProfiles: any = {
-  jinlong: {
-    provider: 'jinlong',
-    base_url: 'https://img-api.jlaudeapi.com/v1',
+  aliyun: {
+    provider: 'aliyun',
+    base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     api_key: '',
-    model_name: 'gpt-image-2',
+    model_name: 'qwen-image-plus',
     image_size: '1024x1024',
     request_mode: 'normal',
-    concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
-    status: 'untested',
-    tested_at: '',
-    last_error: '',
-  },
-  volcengine: {
-    provider: 'volcengine',
-    base_url: 'https://ark.cn-beijing.volces.com/api/v3',
-    api_key: '',
-    model_name: '',
-    image_size: '1024x1024',
-    request_mode: 'stream',
-    concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
-    status: 'untested',
-    tested_at: '',
-    last_error: '',
-  },
-  'google-ai-studio': {
-    provider: 'google-ai-studio',
-    base_url: 'https://generativelanguage.googleapis.com/v1beta',
-    api_key: '',
-    model_name: 'gemini-3.1-flash-image-preview',
-    image_size: '1K',
-    request_mode: 'stream',
-    concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
-    status: 'untested',
-    tested_at: '',
-    last_error: '',
-  },
-  agnes: {
-    provider: 'agnes',
-    base_url: 'https://apihub.agnes-ai.com/v1',
-    api_key: '',
-    model_name: '',
-    image_size: '1024x1024',
-    request_mode: 'stream',
     concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
     status: 'untested',
     tested_at: '',
@@ -226,22 +151,27 @@ const defaultExportFormat: any = {
 };
 
 const defaultConfig: any = {
-  text_model_provider: 'jinlong',
+  text_model_provider: 'deepseek',
   text_model_profiles: defaultTextModelProfiles,
   api_key: '',
-  base_url: textProviderBaseUrls.jinlong,
-  model_name: 'gpt-3.5-turbo',
+  base_url: textProviderBaseUrls.deepseek,
+  model_name: 'deepseek-chat',
   context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT,
   concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT,
   text_request_queue_limit: DEFAULT_TEXT_REQUEST_QUEUE_LIMIT,
   request_mode: 'stream',
   image_model: {
-    ...defaultImageModelProfiles.jinlong,
+    ...defaultImageModelProfiles.aliyun,
   },
   image_model_profiles: defaultImageModelProfiles,
   file_parser: {
     provider: 'local',
     mineru_token: '',
+    mineru_model: 'vlm',
+    mineru_ocr: true,
+    mineru_formula: true,
+    mineru_table: true,
+    mineru_language: 'ch',
   },
   update_channel: 'github',
   gpu_hardware_acceleration_enabled: true,
@@ -273,10 +203,6 @@ function createAnalyticsCreatedAt(): string {
 
 function isTextModelProvider(value: any): boolean {
   return textModelProviders.includes(value);
-}
-
-function isLegacyTextModelProvider(value: any): boolean {
-  return legacyTextModelProviders.includes(value);
 }
 
 function isImageModelProvider(value: any): boolean {
@@ -312,7 +238,7 @@ function normalizeImageConcurrencyLimit(value: any, fallback = DEFAULT_IMAGE_CON
 }
 
 function normalizeTextModelProfile(provider: any, profile: any): any {
-  const defaults = defaultTextModelProfiles[provider] || legacyTextModelProfiles[provider];
+  const defaults = defaultTextModelProfiles[provider];
   const source = profile || {};
   const sourceBaseUrl = provider === 'custom'
     ? source.base_url !== undefined ? source.base_url : defaults.base_url
@@ -334,11 +260,6 @@ function normalizeTextModelProfiles(sourceProfiles: any): any {
       provider,
       sourceProfiles && typeof sourceProfiles === 'object' ? sourceProfiles[provider] : null,
     );
-  });
-  legacyTextModelProviders.forEach((provider) => {
-    if (sourceProfiles && typeof sourceProfiles === 'object' && sourceProfiles[provider]) {
-      profiles[provider] = normalizeTextModelProfile(provider, sourceProfiles[provider]);
-    }
   });
   return profiles;
 }
@@ -383,7 +304,7 @@ function textProfileFromUnknownProvider(source: any, sourceProvider: any, fallba
     base_url: pickTextProfileField(source.base_url, selectedProfile?.base_url, fallback.base_url),
     model_name: pickTextProfileField(source.model_name, selectedProfile?.model_name, fallback.model_name),
     context_length_limit: normalizeTextContextLengthLimit(pickTextProfileField(source.context_length_limit, selectedProfile?.context_length_limit, fallback.context_length_limit), fallback.context_length_limit),
-    concurrency_limit: normalizeTextConcurrencyLimit(pickTextProfileField(source.concurrency_limit, selectedProfile?.context_length_limit, fallback.concurrency_limit), fallback.concurrency_limit),
+    concurrency_limit: normalizeTextConcurrencyLimit(pickTextProfileField(source.concurrency_limit, selectedProfile?.concurrency_limit, fallback.concurrency_limit), fallback.concurrency_limit),
     request_mode: normalizeAiRequestMode(pickTextProfileField(source.request_mode, selectedProfile?.request_mode, fallback.request_mode), fallback.request_mode),
   };
 }
@@ -410,7 +331,7 @@ function normalizeImageSize(provider: any, value: any, fallback: any): string {
 function normalizeImageModelProfile(provider: any, profile: any): any {
   const defaults = defaultImageModelProfiles[provider];
   const source = profile || {};
-  const useProviderDefaultImageModel = provider === 'jinlong' && !String(source.model_name ?? '').trim();
+  const useProviderDefaultImageModel = provider === 'aliyun' && !String(source.model_name ?? '').trim();
   return {
     provider,
     base_url: provider === 'custom'
@@ -603,26 +524,45 @@ function normalizeExportFormat(source: any): any {
 export function normalizeConfig(config?: any): any {
   const source = config || {};
   const fileParser = source.file_parser ? source.file_parser : {};
-  const hasTextProvider = Object.prototype.hasOwnProperty.call(source, 'text_model_provider');
   const rawTextProvider = typeof source.text_model_provider === 'string' ? source.text_model_provider : '';
-  const sourceTextProvider = isTextModelProvider(rawTextProvider) || isLegacyTextModelProvider(rawTextProvider)
+  const hasLegacyFlatTextConfig = ['api_key', 'base_url', 'model_name'].some((key) => String(source[key] || '').trim());
+  const textModelProvider = isTextModelProvider(rawTextProvider)
     ? rawTextProvider
-    : '';
-  const textModelProvider = sourceTextProvider || (hasTextProvider || config ? 'custom' : defaultConfig.text_model_provider);
+    : rawTextProvider || hasLegacyFlatTextConfig ? 'custom' : 'deepseek';
   const textModelProfiles = normalizeTextModelProfiles(source.text_model_profiles);
-  if (sourceTextProvider) {
-    const fallbackProfile = textModelProfiles[textModelProvider]
-      || defaultTextModelProfiles[textModelProvider]
-      || legacyTextModelProfiles[textModelProvider];
-    textModelProfiles[textModelProvider] = textProfileFromFlatConfig(source, fallbackProfile, textModelProvider);
-  } else if (textModelProvider === 'custom' && !hasTextModelProfileData(textModelProfiles.custom)) {
-    textModelProfiles.custom = textProfileFromUnknownProvider(source, rawTextProvider, textModelProfiles.custom);
-  }
+  const fallbackProfile = textModelProfiles[textModelProvider] || defaultTextModelProfiles[textModelProvider];
+  textModelProfiles[textModelProvider] = isTextModelProvider(rawTextProvider)
+    ? textProfileFromFlatConfig(source, fallbackProfile, textModelProvider)
+    : textProfileFromUnknownProvider(source, rawTextProvider, fallbackProfile);
   const activeTextProfile = textModelProfiles[textModelProvider];
   const sourceImageModel = source.image_model && typeof source.image_model === 'object' ? source.image_model : {};
-  const imageModelProvider = isImageModelProvider(sourceImageModel.provider) ? sourceImageModel.provider : defaultConfig.image_model.provider;
+  const rawImageProvider = typeof sourceImageModel.provider === 'string' ? sourceImageModel.provider : '';
+  const hasLegacyImageConfig = ['api_key', 'base_url', 'model_name'].some((key) => String(sourceImageModel[key] || '').trim());
+  const imageModelProvider = isImageModelProvider(rawImageProvider)
+    ? rawImageProvider
+    : rawImageProvider || hasLegacyImageConfig ? 'custom' : defaultConfig.image_model.provider;
   const imageModelProfiles = normalizeImageModelProfiles(source.image_model_profiles);
-  imageModelProfiles[imageModelProvider] = normalizeImageModelProfile(imageModelProvider, sourceImageModel);
+  const legacyImageProfile = rawImageProvider && source.image_model_profiles && typeof source.image_model_profiles === 'object'
+    ? source.image_model_profiles[rawImageProvider]
+    : null;
+  const migratedImageProfile = legacyImageProfile
+    ? {
+      ...sourceImageModel,
+      api_key: pickTextProfileField(sourceImageModel.api_key, legacyImageProfile.api_key, ''),
+      base_url: pickTextProfileField(sourceImageModel.base_url, legacyImageProfile.base_url, ''),
+      model_name: pickTextProfileField(sourceImageModel.model_name, legacyImageProfile.model_name, ''),
+      image_size: pickTextProfileField(sourceImageModel.image_size, legacyImageProfile.image_size, '1024x1024'),
+      request_mode: pickTextProfileField(sourceImageModel.request_mode, legacyImageProfile.request_mode, 'normal'),
+      concurrency_limit: sourceImageModel.concurrency_limit ?? legacyImageProfile.concurrency_limit,
+      status: sourceImageModel.status ?? legacyImageProfile.status,
+      tested_at: sourceImageModel.tested_at ?? legacyImageProfile.tested_at,
+      last_error: sourceImageModel.last_error ?? legacyImageProfile.last_error,
+    }
+    : sourceImageModel;
+  imageModelProfiles[imageModelProvider] = normalizeImageModelProfile(
+    imageModelProvider,
+    migratedImageProfile,
+  );
   const activeImageProfile = imageModelProfiles[imageModelProvider];
   const hasGpuHardwareAccelerationEnabled = typeof source.gpu_hardware_acceleration_enabled === 'boolean';
   const hasGpuHardwareAccelerationConfigured = typeof source.gpu_hardware_acceleration_configured === 'boolean';
@@ -647,13 +587,23 @@ export function normalizeConfig(config?: any): any {
     image_model: activeImageProfile,
     image_model_profiles: imageModelProfiles,
     file_parser: {
-      provider: fileParser.provider || defaultConfig.file_parser.provider,
+      provider: fileParser.provider === 'mineru' || fileParser.provider === 'mineru-accurate-api' ? 'mineru' : 'local',
       mineru_token: fileParser.mineru_token || defaultConfig.file_parser.mineru_token,
+      mineru_model: fileParser.mineru_model === 'pipeline' ? 'pipeline' : 'vlm',
+      mineru_ocr: fileParser.mineru_ocr === undefined ? true : Boolean(fileParser.mineru_ocr),
+      mineru_formula: fileParser.mineru_formula === undefined ? true : Boolean(fileParser.mineru_formula),
+      mineru_table: fileParser.mineru_table === undefined ? true : Boolean(fileParser.mineru_table),
+      mineru_language: ['ch', 'en', 'japan', 'korean', 'chinese_cht', 'latin', 'arabic', 'cyrillic'].includes(fileParser.mineru_language)
+        ? fileParser.mineru_language
+        : 'ch',
     },
     update_channel: normalizeUpdateChannel(source.update_channel),
     gpu_hardware_acceleration_enabled: gpuHardwareAccelerationEnabled,
     gpu_hardware_acceleration_configured: gpuHardwareAccelerationConfigured === false ? true : gpuHardwareAccelerationConfigured,
     export_format: normalizeExportFormat(source.export_format),
+    default_export_template_id: typeof source.default_export_template_id === 'string' && source.default_export_template_id.trim()
+      ? source.default_export_template_id.trim()
+      : null,
     agent_mode_scenarios: normalizeAgentModeScenarios(source.agent_mode_scenarios),
     developer_mode: source.developer_mode === undefined ? defaultConfig.developer_mode : Boolean(source.developer_mode),
     developer_token_stats_auto_open: source.developer_token_stats_auto_open === undefined ? defaultConfig.developer_token_stats_auto_open : Boolean(source.developer_token_stats_auto_open),

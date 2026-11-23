@@ -72,13 +72,15 @@ const WORKSPACE_WATCH_INTERVAL_MS = 2000;
 const BUSY_MESSAGE = 'Agent 正在处理其他任务，请耐心等待';
 const DEFAULT_AGENT_MAX_RETRIES = 1;
 const MAX_AGENT_MAX_RETRIES = 3;
+const DEFAULT_AGENT_MAX_TOOL_CALLS = 80;
+const MAX_AGENT_MAX_TOOL_CALLS = 200;
 
 const SELF_CHECK_TASK_ID = 'pi-self-check';
 const SELF_CHECK_OUTPUT_FILE = 'agent-self-check-result.json';
 const SELF_CHECK_OK_MESSAGE = 'YIBIAO_PI_AGENT_SELF_CHECK_OK';
 const SELF_CHECK_INPUT = 'YIBIAO_PI_AGENT_SELF_CHECK_INPUT';
 const SELF_CHECK_NODE_MARKER = 'YIBIAO_PI_NODE_OK';
-const SELF_CHECK_TIMEOUT_MS = 5 * 60 * 1000;
+const SELF_CHECK_TIMEOUT_MS = 10 * 60 * 1000;
 const SELF_CHECK_OUTPUT_SCHEMA = {
   type: 'object',
   required: ['message', 'input', 'node'],
@@ -154,6 +156,12 @@ function normalizeMaxRetries(value: unknown, fallback = DEFAULT_AGENT_MAX_RETRIE
   const number = Number(value);
   if (!Number.isFinite(number)) return fallback;
   return Math.max(0, Math.min(MAX_AGENT_MAX_RETRIES, Math.floor(number)));
+}
+
+function normalizeMaxToolCalls(value: unknown): number {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return DEFAULT_AGENT_MAX_TOOL_CALLS;
+  return Math.max(1, Math.min(MAX_AGENT_MAX_TOOL_CALLS, Math.floor(number)));
 }
 
 function compactText(value: unknown, maxLength = 300): string {
@@ -803,8 +811,10 @@ export function createPiRuntimeService(options: CreatePiRuntimeServiceOptions = 
   }
 
   // pi Session 事件 → touchActivity（tool / assistant_text / model_retry / compaction 等）。
-  function subscribeSession(session: PiSessionRuntime, taskToken: string, diffEntries: Array<Record<string, unknown>>): () => void {
+  function subscribeSession(session: PiSessionRuntime, taskToken: string, diffEntries: Array<Record<string, unknown>>, maxToolCalls: number): () => void {
     let streamedText = '';
+    let toolCallCount = 0;
+    let limitTriggered = false;
     return session.subscribe((event) => {
       const type = String(event.type || '');
       if (type === 'message_start' && (event.message as Record<string, unknown> | undefined)?.role === 'assistant') {
@@ -829,6 +839,23 @@ export function createPiRuntimeService(options: CreatePiRuntimeServiceOptions = 
         return;
       }
       if (type === 'tool_execution_start') {
+        toolCallCount += 1;
+        if (toolCallCount > maxToolCalls) {
+          if (!limitTriggered) {
+            limitTriggered = true;
+            touchActivity({
+              task_token: taskToken,
+              stage: 'tool-limit',
+              message: `Agent 工具调用已达到上限（${maxToolCalls} 次），已停止重复调用并进入保底处理`,
+              source: 'pi.guard',
+              visible: true,
+              activity: false,
+              meta: { tool_call_count: toolCallCount, max_tool_calls: maxToolCalls },
+            });
+            void session.abort?.();
+          }
+          return;
+        }
         touchActivity({
           task_token: taskToken,
           stage: 'tool',
@@ -1213,6 +1240,7 @@ export function createPiRuntimeService(options: CreatePiRuntimeServiceOptions = 
     taskActivity: (event: AgentActivityEvent) => void;
     validateOutput: AgentRunTaskPayload['validateOutput'];
     maxRetries: number;
+    maxToolCalls: number;
     retryAttempts: AgentRetryAttempt[];
     jsonValidationSchemas?: Record<string, object>;
     sessionsDir?: string;
@@ -1234,7 +1262,7 @@ export function createPiRuntimeService(options: CreatePiRuntimeServiceOptions = 
     const session = created.session as unknown as PiSessionRuntime;
     input.onSessionCreated(session, created.snapshot);
     const diffEntries: Array<Record<string, unknown>> = [];
-    const unsubscribe = subscribeSession(session, activeTask?.activity_token || '', diffEntries);
+    const unsubscribe = subscribeSession(session, activeTask?.activity_token || '', diffEntries, input.maxToolCalls);
     let nextPrompt = input.prompt;
     let assistantText = '';
     let validationResult: unknown = null;
@@ -1328,6 +1356,7 @@ export function createPiRuntimeService(options: CreatePiRuntimeServiceOptions = 
     const outputFile = payload.output_file || 'agent-result.md';
     const timeoutMs = normalizeTimeoutMs(payload.timeout_ms, DEFAULT_AGENT_IDLE_TIMEOUT_MS);
     const maxRetries = normalizeMaxRetries(payload.max_retries);
+    const maxToolCalls = normalizeMaxToolCalls(payload.max_tool_calls);
     const retryAttempts: AgentRetryAttempt[] = [];
     const startedAt = nowIso();
     const layout = ensureEnvironment().layout;
@@ -1372,6 +1401,7 @@ export function createPiRuntimeService(options: CreatePiRuntimeServiceOptions = 
         taskActivity,
         validateOutput: payload.validateOutput,
         maxRetries,
+        maxToolCalls,
         retryAttempts,
         jsonValidationSchemas: payload.json_validation_schemas,
         sessionsDir: persistentTask?.paths.sessionsDir,
@@ -1862,7 +1892,11 @@ export function createPiRuntimeService(options: CreatePiRuntimeServiceOptions = 
         setStep('loopback', 'skipped', String(loopbackCheck.message));
       }
 
-      if (runtimeStarted) {
+      const modelAgentCompatible = Boolean((modelCheck as { agent_compatible?: unknown } | null)?.agent_compatible);
+      if (runtimeStarted && !modelAgentCompatible && !topLevelError) {
+        topLevelError = new Error('当前文本模型未通过 Agent 工具调用兼容性检查；请确认 OpenAI 兼容接口支持 tools/tool_calls，并检查模型名称与 request_mode');
+      }
+      if (runtimeStarted && modelAgentCompatible) {
         setStep('agent', 'running', '正在执行 Pi Agent 极简自检任务');
         try {
           agentCheck = await runAgentLinkSelfCheck();
@@ -1871,6 +1905,8 @@ export function createPiRuntimeService(options: CreatePiRuntimeServiceOptions = 
           agentCheck = null;
           setStep('agent', 'error', (error as Error)?.message || String(error));
         }
+      } else if (runtimeStarted) {
+        setStep('agent', 'skipped', '文本模型未通过工具调用兼容性检查，已跳过 Agent 任务，避免无意义等待超时');
       } else {
         setStep('agent', 'skipped', 'Pi Runtime 未启动，智能体任务未执行');
       }
@@ -1894,7 +1930,7 @@ export function createPiRuntimeService(options: CreatePiRuntimeServiceOptions = 
       }
 
       const initialSuccess = Boolean(
-        runtimeStarted && toolCheck?.success && loopbackCheck?.success && agentCheck?.success,
+        runtimeStarted && toolCheck?.success && loopbackCheck?.success && modelAgentCompatible && agentCheck?.success,
       );
       setStep('diagnosis', 'skipped', initialSuccess ? 'Pi Agent 端到端链路正常' : 'M1 暂不执行 LLM 自动诊断，请参考失败步骤排查');
       setStep('repair', 'skipped', 'M1 跳过安全自动修复');

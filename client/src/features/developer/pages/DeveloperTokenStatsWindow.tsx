@@ -19,12 +19,14 @@ function formatPercent(value: number) {
   return `${percent.toFixed(percent >= 10 ? 1 : 2)}%`;
 }
 
-function DeveloperTokenStatsWindow() {
+function DeveloperTokenStatsWindow({ onClose }: { onClose?: () => void }) {
   const [stats, setStats] = useState<DeveloperTextTokenStats>(emptyStats);
 
   useEffect(() => {
-    document.documentElement.classList.add('token-stats-transparent-root');
-    document.body.classList.add('token-stats-transparent-root');
+    if (!onClose) {
+      document.documentElement.classList.add('token-stats-transparent-root');
+      document.body.classList.add('token-stats-transparent-root');
+    }
 
     let mounted = true;
     void window.yibiao?.developerTokenStats.get()
@@ -49,7 +51,7 @@ function DeveloperTokenStatsWindow() {
       document.documentElement.classList.remove('token-stats-transparent-root');
       document.body.classList.remove('token-stats-transparent-root');
     };
-  }, []);
+  }, [onClose]);
 
   const resetStats = async () => {
     try {
@@ -79,7 +81,7 @@ function DeveloperTokenStatsWindow() {
           </div>
           <div className="token-stats-actions">
             <button type="button" onClick={resetStats}>重置</button>
-            <button type="button" aria-label="关闭 Token 统计小窗" onClick={() => window.close()}>×</button>
+            <button type="button" aria-label="关闭 Token 统计小窗" onClick={() => (onClose ? onClose() : window.close())}>×</button>
           </div>
         </header>
 

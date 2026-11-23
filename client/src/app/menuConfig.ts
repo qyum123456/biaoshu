@@ -29,7 +29,6 @@ export const appMenuItems: AppMenuItem[] = [
         label: '投标计算器',
         description: '综合报价、技术、商务评分标准计算标书最终得分',
         icon: 'briefcase',
-        notice: { message: '正在开发中，敬请期待。' },
       },
       {
         id: 'response-deviation-table',

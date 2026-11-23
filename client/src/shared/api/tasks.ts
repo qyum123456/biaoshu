@@ -31,6 +31,9 @@ export const tasksApi = {
   startBidAnalysis(payload?: Record<string, unknown>): Promise<BackgroundTaskState> {
     return http.post<BackgroundTaskState>('/tasks/start-bid-analysis', payload ?? {}).then((r) => r.data);
   },
+  startBidDocumentStructureExtraction(payload?: Record<string, unknown>): Promise<BackgroundTaskState> {
+    return http.post<BackgroundTaskState>('/tasks/start-bid-document-structure-extraction', payload ?? {}).then((r) => r.data);
+  },
   startOutlineGeneration(payload?: Record<string, unknown>): Promise<BackgroundTaskState> {
     return http.post<BackgroundTaskState>('/tasks/start-outline-generation', payload ?? {}).then((r) => r.data);
   },

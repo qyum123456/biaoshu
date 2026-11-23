@@ -31,7 +31,7 @@ export const technicalPlanApi = {
   saveBidAnalysisConfig(payload: { mode: string; selectedTaskIds: string[]; bidSectionMode?: string }): Promise<TechnicalPlanState> {
     return http.post<TechnicalPlanState>('/technical-plan/bid-analysis-config', payload).then((r) => r.data);
   },
-  saveOutlineConfig(payload: { referenceKnowledgeDocumentIds: string[]; outlineExpansionMode?: string; mirrorProcurementEnabled?: boolean; outlineWordControlOptions?: unknown }): Promise<TechnicalPlanState> {
+  saveOutlineConfig(payload: { referenceKnowledgeDocumentIds: string[]; referenceKnowledgeItemIds?: string[]; outlineExpansionMode?: string; mirrorProcurementEnabled?: boolean; outlineWordControlOptions?: unknown }): Promise<TechnicalPlanState> {
     return http.post<TechnicalPlanState>('/technical-plan/outline-config', payload).then((r) => r.data);
   },
   saveOutline(payload: unknown): Promise<TechnicalPlanState> {
@@ -69,11 +69,11 @@ export const technicalPlanApi = {
   importTenderDocument(files: File[]): Promise<ImportResult> {
     const fd = new FormData();
     files.forEach((f) => fd.append('files', f, f.name));
-    return http.post<ImportResult>('/technical-plan/import-tender-document', fd).then((r) => r.data);
+    return http.post<ImportResult>('/technical-plan/import-tender-document', fd, { timeout: 10 * 60 * 1000 }).then((r) => r.data);
   },
   importOriginalPlanDocument(files: File[]): Promise<ImportResult> {
     const fd = new FormData();
     if (files[0]) fd.append('file', files[0], files[0].name);
-    return http.post<ImportResult>('/technical-plan/import-original-plan-document', fd).then((r) => r.data);
+    return http.post<ImportResult>('/technical-plan/import-original-plan-document', fd, { timeout: 10 * 60 * 1000 }).then((r) => r.data);
   },
 };

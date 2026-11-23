@@ -7,9 +7,10 @@ export interface SubjectReplacement {
 }
 
 // 前后缀黑名单：防止把「非/未/不/无 + synonym」或「synonym + 员/类/们/份/者」这类
-// 构成不同词的复合形式误替换。不用全 CJK 边界（会误伤「的+中标人」「和+采购人」）。
-const REPLACEMENT_PREFIX_BLOCK = '[非未不无]';
-const REPLACEMENT_SUFFIX_BLOCK = '[员类们份者]';
+// 构成不同词的复合形式误替换。也不替换「各/所有/其他投标人」或「投标人须知/资格/名称」
+// 这类标题和统称。不用全 CJK 边界（会误伤「的+中标人」「和+采购人」）。
+const REPLACEMENT_PREFIX_BLOCK = '(?:[非未不无]|各|所有|其他|其余|全体)';
+const REPLACEMENT_SUFFIX_BLOCK = '(?:[员类们份者]|须知|资格|名称)';
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -37,7 +38,7 @@ function rangesOverlap(a: [number, number], b: [number, number]): boolean {
  * - 入参为空 / content 为空 → 原样返回。
  * - synonym 按长度降序匹配，长同义词优先（避免短者拆解长者）。
  * - 文本中已存在的 fullname 区间受保护，不会被其中的 synonym 二次替换（幂等）。
- * - 前后缀黑名单边界，跳过「非中标人」「中标人员」等复合词。
+ * - 前后缀黑名单边界，跳过「非中标人」「中标人员」「投标人须知」「各投标人」等。
  */
 export function applySubjectReplacement(
   content: string,

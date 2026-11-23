@@ -15,19 +15,22 @@ import type { DocumentDto } from './store';
 import { eventBus } from '../events/bus';
 import { registerActiveExtraction, unregisterActiveExtraction } from './registry';
 import {
-  buildInitialItemMessages,
-  buildSupplementItemMessages,
+  buildSectionItemMessages,
+  buildSectionSupplementMessages,
   buildMatchMessages,
   buildRecoveryMessages,
   createFinalItems,
   createReport,
   getBlockOrder,
   getMissingBlocks,
+  groupBlocksBySection,
   isRecoveryStepResult,
   isSameStringList,
+  matchesFromCitations,
   mergeCandidateItems,
+  mergeCitedItems,
   nextKnowledgeItemId,
-  normalizeCandidateItems,
+  normalizeCitedItems,
   normalizeMatchResult,
   normalizeRecoveryResult,
   renderBlocksForPrompt,
@@ -37,7 +40,9 @@ import {
   type Block,
   type CandidateItem,
   type CandidateItemRow,
+  type CitedItem,
   type DiscardedResult,
+  type DocumentSection,
   type MatchResult,
   type NewItemResult,
   type RecoveryStepResult,
@@ -66,9 +71,24 @@ function stepCanReuse(step: { status: string } | null, hasArtifact: boolean): bo
   return Boolean(hasArtifact && (!step || step.status === 'success'));
 }
 
-function getStepItems(step: { result: unknown } | null): CandidateItem[] | null {
+function getStepItems(step: { result: unknown } | null): Array<CandidateItem & { block_ids?: string[] }> | null {
   const result = step?.result as { items?: unknown } | undefined;
-  return Array.isArray(result?.items) ? (result.items as CandidateItem[]) : null;
+  return Array.isArray(result?.items) ? (result.items as Array<CandidateItem & { block_ids?: string[] }>) : null;
+}
+
+function hasBlockCitations(items: Array<{ block_ids?: unknown }> | null): boolean {
+  return Array.isArray(items) && items.every((item) => Array.isArray(item.block_ids));
+}
+
+function citedRowsFromStep(step: { result: unknown } | null): Array<CandidateItemRow & { block_ids: string[] }> {
+  const items = (step?.result as { items?: unknown } | undefined)?.items;
+  if (!Array.isArray(items) || !items.length) return [];
+  const rows = items.filter((item): item is CandidateItemRow & { block_ids: string[] } => {
+    if (!item || typeof item !== 'object') return false;
+    const row = item as { id?: unknown; title?: unknown; summary?: unknown; block_ids?: unknown };
+    return typeof row.id === 'string' && typeof row.title === 'string' && typeof row.summary === 'string' && Array.isArray(row.block_ids);
+  });
+  return rows.length === items.length ? rows : [];
 }
 
 export interface RunKnowledgeExtractionParams {
@@ -128,74 +148,111 @@ export async function runKnowledgeExtraction(params: RunKnowledgeExtractionParam
     const blockRows = await store.readBlocks(documentId);
     const blocks = blockRows.map(toBlock);
     if (!blocks.length) throw new Error('缺少正文 block，请重新上传文档');
+    const blockOrder = getBlockOrder(blocks);
     const blockText = renderBlocksForPrompt(blocks);
+
+    const extractCitedSections = async (
+      sections: DocumentSection[],
+      buildMessages: (sectionTitle: string, text: string) => Array<{ role: string; content: string }>,
+      label: string,
+      progressStart: number,
+      progressEnd: number,
+    ): Promise<CitedItem[]> => {
+      const collected: CitedItem[] = [];
+      for (let index = 0; index < sections.length; index += 1) {
+        const section = sections[index];
+        const progress = progressStart + Math.round(((index + 1) / sections.length) * (progressEnd - progressStart));
+        await emitProgress(store, projectId, documentId, {
+          status: 'extracting',
+          progress,
+          message: `${label} ${index + 1}/${sections.length}：${section.title}`,
+          error: null,
+        });
+        const allowed = new Set(section.blocks.map((block) => block.id));
+        const parsed = await aiService.collectJsonResponse({ ...config, __sseProjectId: projectId }, {
+          messages: buildMessages(section.title, renderBlocksForPrompt(section.blocks)),
+          temperature: 0.2,
+          response_format: { type: 'json_object' },
+          normalizer: (value: unknown) => ({ items: normalizeCitedItems(value, allowed, blockOrder) }),
+          validator: validateCandidateItems,
+          failureMessage: '知识库条目提取失败，AI 未返回有效 JSON',
+          progressLabel: label,
+          logTitle: `${label}-${document.file_name}-${section.title}`,
+        });
+        collected.push(...(Array.isArray(parsed?.items) ? parsed.items as CitedItem[] : []));
+      }
+      return collected;
+    };
 
     // ---- 步骤 4: extract_first_items ----
     let firstItems = getStepItems(await store.getDocumentStep(documentId, 'extract_first_items'));
     const firstStep = await store.getDocumentStep(documentId, 'extract_first_items');
-    if (stepCanReuse(firstStep, Array.isArray(firstItems))) {
+    if (stepCanReuse(firstStep, hasBlockCitations(firstItems))) {
       if (!firstStep) {
         await store.saveDocumentStep(documentId, 'extract_first_items', { status: 'success', result: { items: firstItems } });
       }
     } else {
       await store.clearDocumentProcessingFromStep(documentId, 'extract_first_items');
-      await emitProgress(store, projectId, documentId, {
-        status: 'extracting',
-        progress: 35,
-        message: 'AI 正在首次提取知识条目',
-        error: null,
-      });
-      const result = await runStep(store, documentId, 'extract_first_items', async () => {
-        const first = await aiService.collectJsonResponse({ ...config, __sseProjectId: projectId }, {
-          messages: buildInitialItemMessages(document.file_name, blockText),
-          temperature: 0.2,
-          response_format: { type: 'json_object' },
-          normalizer: (value: unknown) => ({ items: normalizeCandidateItems(value) }),
-          validator: validateCandidateItems,
-          failureMessage: '知识库条目提取失败，AI 未返回有效 JSON',
-          progressLabel: '知识库条目提取',
-          logTitle: `知识库条目提取-${document.file_name}`,
-        });
-        return { items: Array.isArray(first?.items) ? first.items : [] };
-      });
+      const result = await runStep(store, documentId, 'extract_first_items', async () => ({
+        items: await extractCitedSections(
+          groupBlocksBySection(blocks),
+          (sectionTitle, text) => buildSectionItemMessages(document.file_name, sectionTitle, text),
+          'AI 正在提取',
+          35,
+          50,
+        ),
+      }));
       firstItems = result.items;
     }
 
     // ---- 步骤 5: extract_supplement_items ----
     let supplementItems = getStepItems(await store.getDocumentStep(documentId, 'extract_supplement_items'));
     const supplementStep = await store.getDocumentStep(documentId, 'extract_supplement_items');
-    if (stepCanReuse(supplementStep, Array.isArray(supplementItems))) {
+    if (stepCanReuse(supplementStep, hasBlockCitations(supplementItems))) {
       if (!supplementStep) {
         await store.saveDocumentStep(documentId, 'extract_supplement_items', { status: 'success', result: { items: supplementItems } });
       }
     } else {
       await store.clearDocumentProcessingFromStep(documentId, 'extract_supplement_items');
-      await emitProgress(store, projectId, documentId, {
-        status: 'extracting',
-        progress: 55,
-        message: 'AI 正在补充遗漏知识条目',
-        error: null,
-      });
-      const result = await runStep(store, documentId, 'extract_supplement_items', async () => {
-        const supplement = await aiService.collectJsonResponse({ ...config, __sseProjectId: projectId }, {
-          messages: buildSupplementItemMessages(document.file_name, blockText, firstItems as CandidateItem[]),
-          temperature: 0.2,
-          response_format: { type: 'json_object' },
-          normalizer: (value: unknown) => ({ items: normalizeCandidateItems(value) }),
-          validator: validateCandidateItems,
-          failureMessage: '知识库条目补充失败，AI 未返回有效 JSON',
-          progressLabel: '知识库条目补充',
-          logTitle: `知识库条目补充-${document.file_name}`,
-        });
-        return { items: Array.isArray(supplement?.items) ? supplement.items : [] };
-      });
+      const citedIds = new Set((firstItems || []).flatMap((item) => item.block_ids || []));
+      const missing = blocks.filter((block) => !citedIds.has(block.id));
+      const result = await runStep(store, documentId, 'extract_supplement_items', async () => ({
+        items: await extractCitedSections(
+          groupBlocksBySection(missing),
+          (sectionTitle, text) => buildSectionSupplementMessages(document.file_name, sectionTitle, text),
+          'AI 正在补充',
+          51,
+          62,
+        ),
+      }));
       supplementItems = result.items;
     }
+
+    const citeMode = hasBlockCitations(firstItems) && hasBlockCitations(supplementItems);
 
     // ---- 步骤 6: merge_candidates ----
     let candidateItems = await store.readCandidateItems(documentId);
     const mergeStep = await store.getDocumentStep(documentId, 'merge_candidates');
-    if (stepCanReuse(mergeStep, candidateItems.length > 0)) {
+    let citedCandidates = citedRowsFromStep(mergeStep);
+    if (citeMode) {
+      if (!stepCanReuse(mergeStep, citedCandidates.length > 0)) {
+        await store.clearDocumentProcessingFromStep(documentId, 'merge_candidates');
+        const mergedItems = mergeCitedItems([firstItems as CitedItem[], supplementItems as CitedItem[]]);
+        for (const item of mergedItems) {
+          item.block_ids = [...new Set(item.block_ids)]
+            .filter((id) => blockOrder.has(id))
+            .sort((left, right) => (blockOrder.get(left) ?? 0) - (blockOrder.get(right) ?? 0));
+        }
+        const usable = mergedItems.filter((item) => item.block_ids.length);
+        if (!usable.length) throw new Error('AI 未提取出可用知识条目');
+        await runStep(store, documentId, 'merge_candidates', async () => {
+          await store.saveCandidateItems(documentId, usable);
+          return { candidate_item_count: usable.length, items: usable };
+        });
+        citedCandidates = usable;
+      }
+      candidateItems = citedCandidates;
+    } else if (stepCanReuse(mergeStep, candidateItems.length > 0)) {
       if (!mergeStep) {
         await store.saveDocumentStep(documentId, 'merge_candidates', { status: 'success', result: { candidate_item_count: candidateItems.length } });
       }
@@ -220,8 +277,7 @@ export async function runKnowledgeExtraction(params: RunKnowledgeExtractionParam
       lastBatchSize: batchSize,
     });
 
-    // ---- 步骤 7: match_batches（逐批 checkpoint）----
-    const blockOrder = getBlockOrder(blocks);
+    // ---- 步骤 7: match_batches（引用回填，或旧数据仍走全文匹配）----
     const candidateItemIds = new Set(candidateItems.map((item) => item.id));
     const batches: CandidateItemRow[][] = [];
     for (let i = 0; i < candidateItems.length; i += batchSize) {
@@ -256,20 +312,22 @@ export async function runKnowledgeExtraction(params: RunKnowledgeExtractionParam
       await emitProgress(store, projectId, documentId, {
         status: 'matching',
         progress,
-        message: `AI 正在匹配段落 ${batchIndex}/${batches.length}`,
+        message: citeMode ? `正在回填引用段落 ${batchIndex}/${batches.length}` : `AI 正在匹配段落 ${batchIndex}/${batches.length}`,
       });
       await store.saveMatchBatch(documentId, batchIndex, { status: 'running', itemIds: batchItemIds, matches: [] });
       try {
-        const parsed = await aiService.collectJsonResponse({ ...config, __sseProjectId: projectId }, {
-          messages: buildMatchMessages(document.file_name, blockText, batches[index]),
-          temperature: 0.1,
-          response_format: { type: 'json_object' },
-          normalizer: (value: unknown) => normalizeMatchResult(value, candidateItemIds, blocks, blockOrder),
-          validator: validateMatchResult,
-          failureMessage: '知识库段落匹配失败，AI 未返回有效 JSON',
-          progressLabel: '知识库段落匹配',
-          logTitle: `知识库段落匹配-${document.file_name}-第${batchIndex}批`,
-        });
+        const parsed = citeMode
+          ? { matches: matchesFromCitations(batches[index], blockOrder) }
+          : await aiService.collectJsonResponse({ ...config, __sseProjectId: projectId }, {
+            messages: buildMatchMessages(document.file_name, blockText, batches[index]),
+            temperature: 0.1,
+            response_format: { type: 'json_object' },
+            normalizer: (value: unknown) => normalizeMatchResult(value, candidateItemIds, blocks, blockOrder),
+            validator: validateMatchResult,
+            failureMessage: '知识库段落匹配失败，AI 未返回有效 JSON',
+            progressLabel: '知识库段落匹配',
+            logTitle: `知识库段落匹配-${document.file_name}-第${batchIndex}批`,
+          });
         await store.saveMatchBatch(documentId, batchIndex, { status: 'success', itemIds: batchItemIds, matches: parsed.matches });
         matchBatches.push({ batch_index: batchIndex, item_ids: batchItemIds, matches: parsed.matches });
         matches.push(...parsed.matches);
@@ -299,24 +357,27 @@ export async function runKnowledgeExtraction(params: RunKnowledgeExtractionParam
         for (let attempt = 0; attempt < RECOVERY_MAX_ATTEMPTS; attempt += 1) {
           const missingBlocks = getMissingBlocks(blocks, recoveredMatches, discarded, systemDiscarded);
           if (!missingBlocks.length) break;
-          await emitProgress(store, projectId, documentId, {
-            status: 'recovering',
-            progress: Math.min(96, 90 + attempt * 3),
-            message: `AI 正在补漏遗漏段落 ${attempt + 1}/${RECOVERY_MAX_ATTEMPTS}，剩余 ${missingBlocks.length} 个 block`,
-          });
-          const currentItemIds = new Set(items.map((item) => item.id));
-          const parsed = await aiService.collectJsonResponse({ ...config, __sseProjectId: projectId }, {
-            messages: buildRecoveryMessages(document.file_name, items, missingBlocks),
-            temperature: 0.1,
-            response_format: { type: 'json_object' },
-            normalizer: (value: unknown) => normalizeRecoveryResult(value, currentItemIds, blocks, blockOrder),
-            validator: validateRecoveryResult,
-            failureMessage: '知识库遗漏段落补漏失败，AI 未返回有效 JSON',
-            progressLabel: '知识库遗漏补漏',
-            logTitle: `知识库遗漏补漏-${document.file_name}-第${attempt + 1}轮`,
-          });
+          const missingSections = groupBlocksBySection(missingBlocks);
+          for (let sectionIndex = 0; sectionIndex < missingSections.length; sectionIndex += 1) {
+            const section = missingSections[sectionIndex];
+            await emitProgress(store, projectId, documentId, {
+              status: 'recovering',
+              progress: Math.min(96, 90 + attempt * 3),
+              message: `AI 正在补漏遗漏段落 ${attempt + 1}/${RECOVERY_MAX_ATTEMPTS}：${section.title}，剩余 ${missingBlocks.length} 个 block`,
+            });
+            const currentItemIds = new Set(items.map((item) => item.id));
+            const parsed = await aiService.collectJsonResponse({ ...config, __sseProjectId: projectId }, {
+              messages: buildRecoveryMessages(document.file_name, items, section.blocks),
+              temperature: 0.1,
+              response_format: { type: 'json_object' },
+              normalizer: (value: unknown) => normalizeRecoveryResult(value, currentItemIds, blocks, blockOrder),
+              validator: validateRecoveryResult,
+              failureMessage: '知识库遗漏段落补漏失败，AI 未返回有效 JSON',
+              progressLabel: '知识库遗漏补漏',
+              logTitle: `知识库遗漏补漏-${document.file_name}-第${attempt + 1}轮-${section.title}`,
+            });
 
-          const newItemsWithIds = parsed.new_items.map((item: NewItemResult) => {
+            const newItemsWithIds = parsed.new_items.map((item: NewItemResult) => {
             const id = nextKnowledgeItemId(items);
             const next: CandidateItemRow = { id, title: item.title, summary: item.summary };
             items.push(next);
@@ -325,13 +386,14 @@ export async function runKnowledgeExtraction(params: RunKnowledgeExtractionParam
           });
           recoveredMatches.push(...parsed.matches);
           discarded.push(...parsed.discarded.map((item: DiscardedResult) => ({ ...item, source: 'ai' })));
-          recoveryAttempts.push({
-            attempt: attempt + 1,
-            missing_before_count: missingBlocks.length,
-            matches: parsed.matches,
-            new_items: newItemsWithIds,
-            discarded: parsed.discarded,
-          });
+            recoveryAttempts.push({
+              attempt: attempt + 1,
+              missing_before_count: missingBlocks.length,
+              matches: parsed.matches,
+              new_items: newItemsWithIds,
+              discarded: parsed.discarded,
+            });
+          }
         }
 
         const remaining = getMissingBlocks(blocks, recoveredMatches, discarded, systemDiscarded);
@@ -399,7 +461,7 @@ export async function runKnowledgeExtraction(params: RunKnowledgeExtractionParam
     await emitProgress(store, projectId, documentId, {
       status: 'success',
       progress: 100,
-      message: `整理完成，共 ${saveResult.final_item_count} 条，覆盖率 ${Math.round(saveResult.report.coverage_rate * 100)}%`,
+      message: `整理完成，共 ${saveResult.final_item_count} 条，匹配率 ${Math.round(saveResult.report.matched_rate * 100)}%`,
       itemCount: saveResult.final_item_count,
       candidateItemCount: recovery.items.length,
       discardedBlockCount: saveResult.report.discarded_blocks_count,

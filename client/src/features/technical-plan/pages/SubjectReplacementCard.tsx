@@ -1,6 +1,6 @@
 // 代称替换表编辑卡（STEP 04）。
 // 受控外观：接收当前 value，编辑后内部草稿 + 600ms 防抖，再 emit onChange。
-// 透传给父级（GlobalFactsPage → TechnicalPlanHome）做 PATCH 落库。
+// 透传给父级（ContentEditPage → TechnicalPlanHome）做 PATCH 落库。
 import { useEffect, useRef, useState } from 'react';
 import type { SubjectReplacement } from '../../../shared/api/projects';
 
@@ -104,7 +104,7 @@ function SubjectReplacementCard({ value, onChange, onConfirmIdentity }: SubjectR
             {draft.length === 0 && (
               <div className="subject-replacement-empty">
                 <strong>暂无替换组</strong>
-                <p>在 STEP 04 确认投标主体后可自动生成；或点击下方新增一组。</p>
+                <p>在本步骤确认投标主体后可自动生成；或点击下方新增一组。</p>
               </div>
             )}
             {draft.map((group) => (

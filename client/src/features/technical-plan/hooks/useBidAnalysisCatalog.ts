@@ -18,6 +18,27 @@ export function useBidAnalysisCatalog() {
   const query = usePromptCatalog('bid-analysis');
   const tasks = useMemo<BidAnalysisCatalogTask[]>(() => {
     const items = (query.data ?? []).filter((it) => it.enabled && !it.isSystem);
+    const fallbackItems: BidAnalysisCatalogTask[] = [
+      {
+        id: 'responseFormatRules',
+        label: '标书格式规范（自动）',
+        description: '从同一份文件中提取可自动应用到 Word 的纸张、页边距、字体、字号和行距规则。',
+        required: false,
+        output: 'json',
+        groupName: '采购与响应',
+        sortOrder: 6,
+      },
+      {
+        id: 'fixedBidDocumentFormat',
+        label: '固定投标文件格式',
+        description: '提取投标文件组成、章节顺序、附件模板、表格字段、占位符和填写说明。',
+        required: false,
+        output: 'json',
+        groupName: '采购与响应',
+        sortOrder: 7,
+      },
+    ];
+    const existingIds = new Set(items.map((item) => item.itemKey));
     return items
       .map((it) => ({
         id: it.itemKey,
@@ -28,6 +49,7 @@ export function useBidAnalysisCatalog() {
         groupName: it.groupName,
         sortOrder: it.sortOrder,
       }))
+      .concat(fallbackItems.filter((item) => !existingIds.has(item.id)))
       .sort((a, b) => a.sortOrder - b.sortOrder);
   }, [query.data]);
   return { tasks, isLoading: query.isLoading };

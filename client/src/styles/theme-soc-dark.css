@@ -450,9 +450,7 @@ html[data-theme='soc-dark'] :where(
   .image-preview-card,
   .workspace-database-card,
   .license-status-card,
-  .offline-license-dialog,
-  .gpu-acceleration-card,
-  .required-online-services-card
+  .offline-license-dialog
 ) {
   color: var(--yb-text);
   background: rgba(14, 19, 16, 0.97);
@@ -1365,8 +1363,7 @@ html[data-theme='soc-dark'] .settings-tab:hover:not(.is-active) {
 /* 黄色/红色校验提示保留语义但降低浅色底亮度。 */
 html[data-theme='soc-dark'] :where(
   .rd-issue.is-warning,
-  .rd-warning,
-  .required-online-services-offline-note
+  .rd-warning
 ) {
   color: #ffc35f !important;
   background: rgba(240, 160, 32, 0.1) !important;

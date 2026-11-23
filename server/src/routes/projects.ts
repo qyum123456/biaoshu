@@ -33,6 +33,22 @@ const STEP_PROGRESS: Record<string, number> = {
   'content-edit': 85,
 };
 
+const TASK_RESUME_STEP: Record<string, string> = {
+  'bid-section-extraction': 'bid-analysis',
+  'bid-analysis': 'bid-analysis',
+  'outline-generation': 'outline-generation',
+  'global-facts-generation': 'global-facts',
+  'content-generation': 'content-edit',
+};
+
+function resumeStepForProject(metaStep: string | undefined, tasks: Array<{ type: string; status: string }>): string {
+  const activeTask = tasks.find((task) => ['running', 'pausing', 'paused'].includes(task.status));
+  if (activeTask && TASK_RESUME_STEP[activeTask.type]) return TASK_RESUME_STEP[activeTask.type];
+  return metaStep && Object.prototype.hasOwnProperty.call(STEP_PROGRESS, metaStep)
+    ? metaStep
+    : 'document-analysis';
+}
+
 function pad4(n: number): string {
   return String(n).padStart(4, '0');
 }
@@ -112,15 +128,34 @@ export async function projectRoutes(app: FastifyInstance, _opts: FastifyPluginOp
     const user = getUser(req);
     const where = user.role === 'admin' ? {} : { ownerId: user.id };
     const rows = await prisma.project.findMany({ where, orderBy: { updatedAt: 'desc' } });
+    const projectIds = rows.map((row) => row.id);
     const ownerIds = [...new Set(rows.map((r) => r.ownerId))];
-    const owners = ownerIds.length
-      ? await prisma.user.findMany({ where: { id: { in: ownerIds } }, select: { id: true, displayName: true, username: true } })
-      : [];
+    const [owners, metaRows, taskRows] = await Promise.all([
+      ownerIds.length
+        ? prisma.user.findMany({ where: { id: { in: ownerIds } }, select: { id: true, displayName: true, username: true } })
+        : Promise.resolve([]),
+      projectIds.length
+        ? (prisma as any).technicalPlanMeta.findMany({ where: { projectId: { in: projectIds } }, select: { projectId: true, step: true } })
+        : Promise.resolve([]),
+      projectIds.length
+        ? (prisma as any).technicalPlanTask.findMany({ where: { projectId: { in: projectIds }, type: { in: Object.keys(TASK_RESUME_STEP) } }, select: { projectId: true, type: true, status: true, updatedAt: true }, orderBy: { updatedAt: 'desc' } })
+        : Promise.resolve([]),
+    ]);
     const ownerMap = new Map(owners.map((o) => [o.id, o]));
+    const metaByProject = new Map<number, string>((metaRows as Array<{ projectId: number; step: string }>).map((meta) => [meta.projectId, meta.step]));
+    const tasksByProject = new Map<number, Array<{ type: string; status: string }>>();
+    for (const task of taskRows as Array<{ projectId: number; type: string; status: string }>) {
+      const list = tasksByProject.get(task.projectId) || [];
+      list.push({ type: task.type, status: task.status });
+      tasksByProject.set(task.projectId, list);
+    }
     // 逐项目推算进度（technical_plan_meta.step → %）。项目数通常很少，逐条可接受。
     const withProgress = await Promise.all(
       rows.map(async (r) => {
         const isComplete = await isProjectComplete(prisma, r.id);
+        if (isComplete && (r.status === 'active' || r.status === 'draft')) {
+          await prisma.project.update({ where: { id: r.id }, data: { status: 'completed' } }).catch(() => undefined);
+        }
         return {
           id: r.id,
           projectCode: r.projectCode,
@@ -128,11 +163,12 @@ export async function projectRoutes(app: FastifyInstance, _opts: FastifyPluginOp
           description: r.description,
           bidderName: r.bidderName,
           subjectReplacements: normalizeSubjectReplacements(r.subjectReplacements),
-          status: r.status,
+          status: isComplete && (r.status === 'active' || r.status === 'draft') ? 'completed' : r.status,
           ownerId: r.ownerId,
           ownerName: ownerMap.get(r.ownerId)?.displayName || ownerMap.get(r.ownerId)?.username || '',
           progress: await progressOf(prisma, r.id, isComplete),
           isComplete,
+          resumeStep: resumeStepForProject(metaByProject.get(r.id), tasksByProject.get(r.id) || []),
           createdAt: r.createdAt,
           updatedAt: r.updatedAt,
         };
@@ -215,7 +251,10 @@ export async function projectRoutes(app: FastifyInstance, _opts: FastifyPluginOp
     const isComplete = await isProjectComplete(prisma, access.project.id);
     const progress = await progressOf(prisma, access.project.id, isComplete);
     const { subjectReplacements: rawReplacements, ...rest } = (p || {}) as { subjectReplacements?: string | null } & Record<string, unknown>;
-    return { ...rest, subjectReplacements: normalizeSubjectReplacements(rawReplacements), progress, isComplete };
+    if (isComplete && ((rest.status as string) === 'active' || (rest.status as string) === 'draft')) {
+      await prisma.project.update({ where: { id: access.project.id }, data: { status: 'completed' } }).catch(() => undefined);
+    }
+    return { ...rest, status: isComplete && ((rest.status as string) === 'active' || (rest.status as string) === 'draft') ? 'completed' : rest.status, subjectReplacements: normalizeSubjectReplacements(rawReplacements), progress, isComplete };
   });
 
   // PATCH /projects/:id { name?, description?, status? }

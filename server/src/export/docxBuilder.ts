@@ -37,6 +37,9 @@ import {
   type ParagraphChild,
 } from 'docx';
 import type { CheerioAPI } from 'cheerio';
+type DocxAlignment = (typeof AlignmentType)[keyof typeof AlignmentType];
+type DocxBorderStyle = (typeof BorderStyle)[keyof typeof BorderStyle];
+type DocxOrientation = (typeof PageOrientation)[keyof typeof PageOrientation];
 import { renderMarkdownHtml } from './markdown';
 import {
   loadImageWithRetry,
@@ -121,12 +124,12 @@ interface ExportContext {
   bodyListStyle?: string;
   bodyOrderedListStyle?: string;
   bodyListIndentChars?: number;
-  bodyAlignment?: AlignmentType;
+  bodyAlignment?: DocxAlignment;
   bodyIndent?: Record<string, number>;
   bodyBeforeSpacing?: number;
 }
 
-interface BuildProgress {
+export interface BuildProgress {
   phase: string;
   progress: number;
   message: string;
@@ -172,7 +175,7 @@ function reportProgress(context: ExportContext, progress: number, message: strin
 
 class ExportCommentRegistry {
   private nextId = 0;
-  private readonly comments: ICommentsOptions['children'] = [];
+  private readonly comments: Array<ICommentsOptions['children'][number]> = [];
 
   add(text: string): number {
     const id = this.nextId;
@@ -289,7 +292,7 @@ interface RunOptions {
 interface ParagraphOptions {
   heading?: (typeof HeadingLevel)[keyof typeof HeadingLevel];
   pageBreakBefore?: boolean;
-  alignment?: AlignmentType;
+  alignment?: DocxAlignment;
   bullet?: { level: number };
   numbering?: { reference: string; level: number };
   before?: number;
@@ -584,7 +587,7 @@ function tableBorderSize(context: ExportContext): number {
   return Math.max(1, Math.round(width * 6));
 }
 
-function tableBorders(context: ExportContext): Record<string, { style: BorderStyle; size: number; color: string }> {
+function tableBorders(context: ExportContext): Record<string, { style: DocxBorderStyle; size: number; color: string }> {
   const size = tableBorderSize(context);
   const none = { style: BorderStyle.NIL, size: 0, color: 'FFFFFF' };
   if (size <= 0) {
@@ -608,7 +611,7 @@ function tableCellRunMarks(style: Record<string, unknown>): RunOptions {
   };
 }
 
-function tableCellParagraphOptions(style: Record<string, unknown>): { after: number; alignment: AlignmentType } {
+function tableCellParagraphOptions(style: Record<string, unknown>): { after: number; alignment: DocxAlignment } {
   return { after: 80, alignment: alignmentToWordType((style?.alignment as string) || DEFAULT_TABLE_STYLE.body_cell.alignment) };
 }
 
@@ -653,7 +656,7 @@ function createDocxTable(rows: TableRow[], columnCount: number, context: ExportC
     layout: fullWidth ? TableLayoutType.FIXED : TableLayoutType.AUTOFIT,
     borders: tableBorders(context) as never,
   };
-  if (fullWidth) options.columnWidths = tableColumnWidths(columnCount);
+  if (fullWidth) (options as { columnWidths?: number[] }).columnWidths = tableColumnWidths(columnCount);
   return new Table(options);
 }
 
@@ -938,12 +941,24 @@ function numberToRoman(num: number, upper = false): string {
 }
 
 function outlineNumberParts(id: string): number[] {
-  return String(id || '').split('.').map((part) => parseInt(part, 10)).filter((part) => Number.isFinite(part) && part > 0);
+  const value = String(id || '');
+  const formatPart = /^format-part-(\d+)(?:-(?:field|table|node)-(\d+)(.*))?$/u.exec(value);
+  if (formatPart) {
+    const parts = [Number(formatPart[1])];
+    if (formatPart[2]) parts.push(Number(formatPart[2]));
+    const nested = String(formatPart[3] || '').match(/-node-(\d+)/gu) || [];
+    for (const token of nested) parts.push(Number(token.replace('-node-', '')));
+    return parts.filter((part) => Number.isFinite(part) && part > 0);
+  }
+  const attachment = /^format-attachment-(\d+)$/u.exec(value);
+  if (attachment) return [Number(attachment[1])];
+  return value.split('.').map((part) => parseInt(part, 10)).filter((part) => Number.isFinite(part) && part > 0);
 }
 
 function formatOutlineNumber(id: string, headingStyle: Record<string, unknown> | null): string {
   const parts = outlineNumberParts(id);
   if (!parts.length) return '';
+  if (String(id || '').startsWith('format-part-') || String(id || '').startsWith('format-attachment-')) return parts.join('.');
   if (headingStyle?.numbering_format === 'outline-decimal') return parts.join('.');
   if (headingStyle?.numbering_format !== 'custom') return '';
   const lastPart = parts[parts.length - 1];
@@ -1037,7 +1052,7 @@ async function imageRunFromNode(node: ImageNode, context: ExportContext, options
       description: cleanText(node.alt || node.url || 'Markdown 图片'),
       name: cleanText(node.alt || 'image'),
     },
-  });
+  }) as unknown as TextRun;
 }
 
 async function imageParagraphFromSource(source: string, alt: string, context: ExportContext): Promise<Paragraph> {
@@ -1411,7 +1426,7 @@ function buildOutlineHeadingParagraph(item: OutlineItemLike, context: ExportCont
   const nativeHeadingNumbering = levelUsesNativeNumbering(context.exportFormat, level) && !options.manualNumbering && !options.omitNumbering;
   const displayTitle = options.omitNumbering
     ? String(item.title || '')
-    : (nativeHeadingNumbering ? String(item.title || '') : formatOutlineTitle(item.id, String(item.title || ''), style));
+    : (nativeHeadingNumbering ? String(item.title || '') : formatOutlineTitle(item.id, String(item.title || ''), style || { numbering_format: 'outline-decimal' }));
   const runOptions: RunOptions = { bold: false };
   if (style) {
     runOptions.font = (style.font as string) || '黑体';
@@ -1692,7 +1707,7 @@ export async function buildDocxResult(
   } : { top: 1440, right: 1440, bottom: 1440, left: 1440, footer: cmToTwips(1.75) };
   const firstPageDifferent = pageSetup ? pageSetup.first_page_different === true : false;
 
-  const pageSizeConfig: { size?: { width: number; height: number; orientation: PageOrientation } } = {};
+  const pageSizeConfig: { size?: { width: number; height: number; orientation: DocxOrientation } } = {};
   if (pageSetup && pageSetup.paper_size) {
     const dims = PAPER_DIMENSIONS_MM[pageSetup.paper_size as string];
     if (dims) {
@@ -1741,7 +1756,7 @@ export async function buildDocxResult(
       footers: footers as never,
       children: sectionChildren as never,
     }],
-  });
+  } as any);
 
   const buffer = await Packer.toBuffer(doc);
   return { buffer, warnings: context.warnings, stats };

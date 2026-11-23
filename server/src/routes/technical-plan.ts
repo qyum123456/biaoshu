@@ -60,7 +60,7 @@ export async function technicalPlanRoutes(app: FastifyInstance, _opts: FastifyPl
 
   // 文件导入（multipart）：bridge 侧 pickFiles → FormData 上传，route 解析后交 store 落盘+写库。
   app.post('/technical-plan/import-tender-document', async (req, reply) => {
-    const { docs, errors, officeMissing } = await collectParsedImports(req);
+    const { docs, errors, officeMissing } = await collectParsedImports(req, { retainDocxSource: true });
     if (!docs.length) {
       return reply.code(officeMissing ? 415 : 422).send({
         error: errors.join('; ') || '未导入文件',

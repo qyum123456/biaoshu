@@ -1,6 +1,7 @@
 // 项目汇总页（只读）：仪表盘「查看」已完成全流程项目时进入。复用 useTechnicalPlanWorkflow()
 // hydrate 当前激活项目的状态，渲染三块纯只读内容：招标文件解析核心信息 / 全局事实设定 / 技术方案正文。
 // 无任何编辑控件；顶部「返回仪表盘」回到 dashboard。
+import { useEffect, useRef, useState } from 'react';
 import { MarkdownRenderer } from '../../../shared/ui';
 import { useTechnicalPlanWorkflow } from '../../technical-plan/hooks/useTechnicalPlanWorkflow';
 import type { SectionId } from '../../../shared/types/navigation';
@@ -10,6 +11,34 @@ interface ProjectSummaryPageProps {
   onSectionChange: (section: SectionId) => void;
 }
 
+function DeferredMarkdown({ content, className }: { content: string; className?: string }) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [shouldRender, setShouldRender] = useState(false);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host || shouldRender) return undefined;
+    if (!('IntersectionObserver' in window)) {
+      setShouldRender(true);
+      return undefined;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        setShouldRender(true);
+        observer.disconnect();
+      }
+    }, { rootMargin: '700px 0px' });
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, [shouldRender]);
+
+  return (
+    <div ref={hostRef} className={className || 'project-summary-deferred-markdown'}>
+      {shouldRender ? <MarkdownRenderer>{content}</MarkdownRenderer> : <span className="project-summary-deferred-placeholder" aria-hidden="true" />}
+    </div>
+  );
+}
+
 function OutlineNode({ item, depth }: { item: OutlineItem; depth: number }) {
   const hasChildren = !!item.children?.length;
   return (
@@ -17,7 +46,7 @@ function OutlineNode({ item, depth }: { item: OutlineItem; depth: number }) {
       <strong className="project-summary-outline-title">{item.title}</strong>
       {!hasChildren && item.content?.trim() && (
         <div className="project-summary-outline-content">
-          <MarkdownRenderer>{item.content ?? ''}</MarkdownRenderer>
+          <DeferredMarkdown content={item.content} />
         </div>
       )}
       {hasChildren && item.children!.map((child) => (

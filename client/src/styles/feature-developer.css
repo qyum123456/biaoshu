@@ -410,6 +410,58 @@
   overflow: hidden;
 }
 
+.business-bid-calculator {
+  display: grid;
+  gap: 18px;
+  height: 100%;
+  overflow: auto;
+  padding: 2px;
+}
+
+.bid-calculator-header,
+.bid-calculator-card {
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid var(--yb-border-soft);
+  border-radius: 20px;
+  box-shadow: var(--yb-shadow);
+}
+
+.bid-calculator-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 24px 28px;
+}
+
+.bid-calculator-header h2 { margin: 8px 0; color: var(--yb-text); }
+.bid-calculator-header p { margin: 0; color: var(--yb-text-soft); }
+.bid-calculator-actions { display: flex; gap: 10px; flex-shrink: 0; }
+.bid-calculator-grid { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.bid-calculator-card { padding: 22px; min-width: 0; }
+.bid-calculator-card h3 { margin: 0 0 16px; color: var(--yb-text); }
+.bid-method-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.bid-method-grid label { display: grid; gap: 5px; padding: 12px; border: 1px solid var(--yb-border-soft); border-radius: 12px; cursor: pointer; }
+.bid-method-grid label.is-selected { border-color: #2174fd; background: #eef5ff; }
+.bid-method-grid input { margin-right: 6px; }
+.bid-method-grid small { color: var(--yb-text-soft); line-height: 1.5; }
+.bid-input-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
+.bid-input-grid label { display: grid; gap: 5px; color: var(--yb-text-soft); font-size: 13px; }
+.bid-input-grid input, .bid-scenario-row input { min-width: 0; min-height: 34px; padding: 7px 9px; border: 1px solid var(--yb-border-soft); border-radius: 8px; color: var(--yb-text); background: var(--yb-surface); }
+.bid-scenario-list { display: grid; gap: 10px; margin-bottom: 14px; }
+.bid-scenario-row { display: grid; grid-template-columns: minmax(100px, 1.3fr) repeat(3, minmax(70px, 1fr)) auto; align-items: center; gap: 8px; }
+.bid-scenario-row label { color: var(--yb-text-soft); font-size: 12px; white-space: nowrap; }
+.bid-results-card { grid-column: 1 / -1; overflow: auto; }
+.bid-results-card table { width: 100%; border-collapse: collapse; }
+.bid-results-card th, .bid-results-card td { padding: 10px; border-bottom: 1px solid var(--yb-border-soft); text-align: left; }
+.bid-results-card th { color: var(--yb-text-soft); font-size: 12px; }
+
+@media (max-width: 900px) {
+  .bid-calculator-header { align-items: stretch; flex-direction: column; }
+  .bid-calculator-grid { grid-template-columns: 1fr; }
+  .bid-results-card { grid-column: auto; }
+}
+
 .demo-hero-card,
 .demo-panel,
 .demo-preview-card {
@@ -794,6 +846,20 @@ html.token-stats-transparent-root,
 body.token-stats-transparent-root,
 body.token-stats-transparent-root #root {
   background: transparent;
+}
+
+.token-stats-overlay {
+  position: fixed;
+  z-index: 80;
+  right: 16px;
+  bottom: 16px;
+  width: min(440px, calc(100vw - 32px));
+  filter: drop-shadow(0 16px 40px rgba(8, 18, 36, 0.28));
+}
+
+.token-stats-overlay .token-stats-window {
+  width: 100%;
+  height: auto;
 }
 
 .token-stats-window {

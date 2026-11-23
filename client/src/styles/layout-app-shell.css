@@ -605,37 +605,6 @@
   text-transform: uppercase;
 }
 
-.open-source-notice.is-app {
-  position: fixed;
-  right: 18px;
-  bottom: 10px;
-  z-index: 20;
-  display: flex;
-  max-width: min(640px, calc(100vw - 36px));
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 2px 8px;
-  padding: 5px 9px;
-  color: var(--yb-text-muted);
-  font-size: 10px;
-  line-height: 1.4;
-  text-align: right;
-  background: rgba(255, 255, 255, 0.92);
-  border: 1px solid var(--yb-border-soft);
-  border-radius: 8px;
-  box-shadow: 0 3px 10px rgba(20, 43, 80, 0.08);
-  backdrop-filter: blur(8px);
-}
-
-.open-source-notice.is-app a {
-  color: var(--yb-primary);
-  text-decoration: none;
-}
-
-.open-source-notice.is-app a:hover {
-  text-decoration: underline;
-}
-
 /* [539-557] content-shell + :has() overflow rules */
 .content-shell {
   position: relative;
@@ -674,6 +643,33 @@
   flex-direction: column;
   gap: 26px;
   overflow: auto;
+}
+
+.render-error-state {
+  display: grid;
+  min-height: 100vh;
+  place-content: center;
+  gap: 12px;
+  padding: 32px;
+  color: var(--yb-text);
+  text-align: center;
+  background: var(--yb-bg, #f6f8fb);
+}
+
+.render-error-state h1,
+.render-error-state p {
+  margin: 0;
+}
+
+.render-error-state p {
+  color: var(--yb-text-soft);
+}
+
+.render-error-actions {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 8px;
 }
 
 /* [11182-11691] (rewritten, shared-range) layout responsive rules extracted from mixed media(860px) block */

@@ -30,7 +30,7 @@ function source() {
 
 test('确定性场景零 Pi 调用并保存一行项目原则', async () => {
   const updates: Record<string, unknown>[] = [];
-  let saved: Record<string, unknown> | null = null;
+  const captured: { saved?: Record<string, unknown> } = {};
   let agentCalls = 0;
   await runResponseDeviationGenerationTask({
     projectId: 10,
@@ -39,19 +39,19 @@ test('确定性场景零 Pi 调用并保存一行项目原则', async () => {
     agentService: { runTask: async () => { agentCalls += 1; throw new Error('不应调用'); } } as never,
     workspaceStore: {
       getTenderSourceSnapshot: async () => source(),
-      saveGeneratedRows: async (args: Record<string, unknown>) => { saved = args; return {}; },
+      saveGeneratedRows: async (args: Record<string, unknown>) => { captured.saved = args; return {}; },
     },
     knowledgeBaseService: {},
     config: {},
     updateTask: async (partial: Record<string, unknown>) => { updates.push(partial); return partial as never; },
     payload: {},
-    taskControl: { queueScopeId: 'q', pauseRequested: false, isPauseRequested: () => false, requestPause: async () => ({} as never) },
+    taskControl: { queueScopeId: 'q', pauseRequested: false, isPauseRequested: () => false, isCurrent: () => true, requestPause: async () => ({} as never) },
     previousState: {},
   });
 
   assert.equal(agentCalls, 0);
-  assert.equal((saved?.extraction as { rows: unknown[] }).rows.length, 1);
-  assert.equal((saved?.extraction as { rows: { aggregation: string }[] }).rows[0].aggregation, 'principles');
+  assert.equal((captured.saved?.extraction as { rows: unknown[] }).rows.length, 1);
+  assert.equal((captured.saved?.extraction as { rows: { aggregation: string }[] }).rows[0].aggregation, 'principles');
   assert.equal(updates.at(-1)?.status, 'success');
   assert.equal(updates.at(-1)?.progress, 100);
 });
@@ -62,11 +62,12 @@ test('没有招标文件时明确失败', async () => {
     prisma: {} as never,
     aiService: {} as never,
     workspaceStore: { getTenderSourceSnapshot: async () => null },
+    agentService: {} as never,
     knowledgeBaseService: {},
     config: {},
     updateTask: async (partial: Record<string, unknown>) => partial as never,
     payload: {},
-    taskControl: { queueScopeId: 'q', pauseRequested: false, isPauseRequested: () => false, requestPause: async () => ({} as never) },
+    taskControl: { queueScopeId: 'q', pauseRequested: false, isPauseRequested: () => false, isCurrent: () => true, requestPause: async () => ({} as never) },
     previousState: {},
   }), /请先在生成技术方案中上传招标文件/);
 });
@@ -91,7 +92,7 @@ test('多包项目用裁剪后的当前包来源生成偏离表行', async () =>
     '',
     '包1采购需求',
   ].join('\n');
-  let saved: Record<string, unknown> | null = null;
+  const captured: { saved?: Record<string, unknown> } = {};
 
   await runResponseDeviationGenerationTask({
     projectId: 10,
@@ -112,17 +113,17 @@ test('多包项目用裁剪后的当前包来源生成偏离表行', async () =>
         bidSectionMode: 'multiple',
         analysis: { projectInfo: null, procurementList: null, responseFileRequirements: null },
       }),
-      saveGeneratedRows: async (args: Record<string, unknown>) => { saved = args; return {}; },
+      saveGeneratedRows: async (args: Record<string, unknown>) => { captured.saved = args; return {}; },
     },
     knowledgeBaseService: {},
     config: {},
     updateTask: async (partial: Record<string, unknown>) => partial as never,
     payload: {},
-    taskControl: { queueScopeId: 'q', pauseRequested: false, isPauseRequested: () => false, requestPause: async () => ({} as never) },
+    taskControl: { queueScopeId: 'q', pauseRequested: false, isPauseRequested: () => false, isCurrent: () => true, requestPause: async () => ({} as never) },
     previousState: {},
   });
 
-  const rows = (saved?.extraction as { rows: Array<{ requirementPlainText: string }> }).rows;
+  const rows = (captured.saved?.extraction as { rows: Array<{ requirementPlainText: string }> }).rows;
   assert.equal(rows.length, 1);
   assert.match(rows[0].requirementPlainText, /包1采购需求/);
   assert.doesNotMatch(rows[0].requirementPlainText, /包2采购需求不得进入结果/);

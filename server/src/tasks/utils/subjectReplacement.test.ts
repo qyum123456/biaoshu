@@ -163,7 +163,50 @@ assertEq(
   assert(ok.length === 1 && ok[0].synonyms.length === 1, 'synonym 等于 fullname 时剔除该 synonym');
 }
 
-console.log('\n[8] serializeSubjectReplacements：数组 ↔ JSON 字符串（空→null）');
+console.log('\n[8] 防误伤补充：须知/统称/名称字段不应替换');
+assertEq(
+  applySubjectReplacement('根据投标人须知前附表第3条', REPLACEMENTS),
+  '根据投标人须知前附表第3条',
+  '投标人须知 不换',
+);
+assertEq(
+  applySubjectReplacement('各投标人应提交投标保证金', REPLACEMENTS),
+  '各投标人应提交投标保证金',
+  '各投标人 不换',
+);
+assertEq(
+  applySubjectReplacement('所有投标人须按期递交', REPLACEMENTS),
+  '所有投标人须按期递交',
+  '所有投标人 不换',
+);
+assertEq(
+  applySubjectReplacement('其他投标人不得围标', REPLACEMENTS),
+  '其他投标人不得围标',
+  '其他投标人 不换',
+);
+assertEq(
+  applySubjectReplacement('投标人名称：________', REPLACEMENTS),
+  '投标人名称：________',
+  '投标人名称 不换',
+);
+assertEq(
+  applySubjectReplacement('详见采购人须知', REPLACEMENTS),
+  '详见采购人须知',
+  '采购人须知 不换',
+);
+assertEq(
+  applySubjectReplacement('投标人资格要求见本章', REPLACEMENTS),
+  '投标人资格要求见本章',
+  '投标人资格 不换',
+);
+assertEq(
+  applySubjectReplacement('投标文件由投标人编制', REPLACEMENTS),
+  '投标文件由湖南金盾信息评估中心有限公司编制',
+  '由投标人编制 仍替换',
+);
+
+console.log('\n[9] serializeSubjectReplacements：数组 ↔ JSON 字符串（空→null）');
+
 assertEq(serializeSubjectReplacements([]), null, '空数组 → null');
 assertEq(serializeSubjectReplacements(null), null, 'null → null');
 assertEq(

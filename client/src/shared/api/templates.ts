@@ -12,6 +12,9 @@ export interface TemplateDto {
   owner_id?: number;
   owner_name?: string | null;
   can_edit?: boolean;
+  template_file_name?: string | null;
+  template_file_mime_type?: string | null;
+  template_file_size?: number | null;
 }
 
 export const templatesApi = {
@@ -27,6 +30,15 @@ export const templatesApi = {
   },
   update(templateId: string, config: Record<string, unknown>): Promise<TemplateDto> {
     return http.put<TemplateDto>(`/templates/${encodeURIComponent(templateId)}`, config).then((r) => r.data);
+  },
+  uploadFile(templateId: string, file: File): Promise<TemplateDto> {
+    const body = new FormData();
+    body.append('file', file);
+    return http.post<TemplateDto>(`/templates/${encodeURIComponent(templateId)}/file`, body, {
+      // MinerU document parsing can take several minutes for a large template.
+      timeout: 600000,
+      headers: { 'Content-Type': 'multipart/form-data' },
+    }).then((r) => r.data);
   },
   delete(templateId: string): Promise<{ success: boolean; message: string }> {
     return http.delete<{ success: boolean; message: string }>(`/templates/${encodeURIComponent(templateId)}`).then((r) => r.data);

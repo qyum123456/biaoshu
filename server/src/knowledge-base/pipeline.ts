@@ -62,21 +62,26 @@ export async function ingestUpload(
   const sourcePath = norm(path.join(documentDir, sourceName));
   const markdownPath = norm(path.join(documentDir, 'content.md'));
 
-  const document = await store.createDocument({
-    id: documentId,
-    folder_id: folderId,
-    file_name: fileName,
-    document_dir: documentDir,
-    source_path: sourcePath,
-    markdown_path: markdownPath,
-    source_extension: ext.toLowerCase(),
-    status: 'pending',
-    progress: 0,
-    message: '等待处理',
-  });
-
-  await fs.mkdir(kb.resolve(documentDir), { recursive: true });
-  await fs.writeFile(kb.resolve(sourcePath), buffer);
+  let document: Awaited<ReturnType<KnowledgeBaseStore['createDocument']>>;
+  try {
+    await fs.mkdir(kb.resolve(documentDir), { recursive: true });
+    await fs.writeFile(kb.resolve(sourcePath), buffer);
+    document = await store.createDocument({
+      id: documentId,
+      folder_id: folderId,
+      file_name: fileName,
+      document_dir: documentDir,
+      source_path: sourcePath,
+      markdown_path: markdownPath,
+      source_extension: ext.toLowerCase(),
+      status: 'pending',
+      progress: 0,
+      message: '等待处理',
+    });
+  } catch (error) {
+    await fs.rm(kb.resolve(documentDir), { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
 
   return { document, sourcePath };
 }
@@ -153,11 +158,21 @@ export async function prepareDocument(
         error: null,
       });
       await runStep(store, documentId, 'convert_markdown', async () => {
-        const parsed = stripMarkdownFence((await parseDocument(sourcePath)).markdown.trim());
+        const result = await parseDocument(sourcePath, { keepImages: true, preferMineru: true });
+        const parsed = stripMarkdownFence(result.markdown.trim());
         if (!parsed) throw new Error('文档未解析出有效 Markdown 内容');
+        if (result.images?.length) {
+          const imageDir = path.join(path.dirname(row.markdownPath), 'images');
+          await fs.mkdir(kb.resolve(imageDir), { recursive: true });
+          for (const image of result.images) {
+            const name = path.basename(image.name);
+            if (!name || name === '.' || name === '..' || name !== image.name) continue;
+            await fs.writeFile(kb.resolve(path.join(imageDir, name)), image.data);
+          }
+        }
         await fs.writeFile(markdownPath, `${parsed}\n`, 'utf-8');
         await store.updateMarkdownMetadata(documentId, parsed);
-        return { markdown_chars: parsed.length };
+        return { markdown_chars: parsed.length, image_count: result.images?.length || 0 };
       });
       markdown = await store.readMarkdownByPath(row.markdownPath);
       if (!markdown) throw new Error('文档未解析出有效 Markdown 内容');

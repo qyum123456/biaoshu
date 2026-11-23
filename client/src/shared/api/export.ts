@@ -6,6 +6,7 @@ import { http } from './http';
 
 export interface ExportWordPayload {
   requestId?: string;
+  template_id?: string;
   project_name?: string;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   outline?: any[];
@@ -96,5 +97,111 @@ export async function exportWord(payload: ExportWordPayload): Promise<ExportWord
   } catch (error) {
     const message = await extractErrorMessage((error as { response?: { data?: unknown } })?.response?.data);
     throw new Error(message);
+  }
+}
+
+export interface WordPreviewMeta {
+  filename: string;
+  hasEdits: boolean;
+  compiledAt: string;
+  savedAt: string;
+  filledCount: number;
+  filledFixedCount: number;
+  filledTableCellCount: number;
+  preservedFixedCount: number;
+  unmatchedTitles: string[];
+  unmatchedFixedTitles: string[];
+  unresolvedFixedLabels: string[];
+  warnings: string[];
+  usedOfficialTemplate: boolean;
+}
+
+export interface WordPreviewBlock {
+  id: string;
+  kind: 'paragraph' | 'table-cell';
+  text: string;
+  expectedText: string;
+  sourceFileHash: string;
+  bodyBlockIndex: number;
+  styleId?: string;
+  editable: boolean;
+  blank: boolean;
+  placeholder: boolean;
+  location: string;
+  tableId?: string;
+  rowIndex?: number;
+  cellIndex?: number;
+}
+
+export interface WordPreviewDocument {
+  sourceFileHash: string;
+  blocks: WordPreviewBlock[];
+}
+
+export interface WordPreviewPayload {
+  meta: WordPreviewMeta;
+  document: WordPreviewDocument;
+}
+
+export interface WordPreviewEdit {
+  id: string;
+  kind: 'paragraph' | 'table-cell';
+  sourceFileHash: string;
+  expectedText: string;
+  bodyBlockIndex: number;
+  value: string;
+}
+
+export class WordPreviewConflictError extends Error {
+  code: string;
+  meta?: WordPreviewMeta;
+  constructor(message: string, code: string, meta?: WordPreviewMeta) {
+    super(message);
+    this.name = 'WordPreviewConflictError';
+    this.code = code;
+    this.meta = meta;
+  }
+}
+
+async function readPreviewError(error: unknown): Promise<{ message: string; code?: string; meta?: WordPreviewMeta }> {
+  const data = (error as { response?: { data?: { error?: string; code?: string; meta?: WordPreviewMeta } } })?.response?.data;
+  if (data && typeof data === 'object') {
+    return { message: data.error || '预览请求失败', code: data.code, meta: data.meta };
+  }
+  return { message: error instanceof Error ? error.message : '预览请求失败' };
+}
+
+export async function getWordPreview(): Promise<WordPreviewPayload | null> {
+  try {
+    const response = await http.get('/export/word/preview');
+    return response.data as WordPreviewPayload;
+  } catch (error) {
+    const status = (error as { response?: { status?: number } })?.response?.status;
+    if (status === 404) return null;
+    const parsed = await readPreviewError(error);
+    throw new Error(parsed.message);
+  }
+}
+
+export async function createWordPreview(options: { force?: boolean } = {}): Promise<WordPreviewPayload> {
+  try {
+    const response = await http.post('/export/word/preview', { force: options.force === true }, { timeout: 300000 });
+    return response.data as WordPreviewPayload;
+  } catch (error) {
+    const parsed = await readPreviewError(error);
+    if (parsed.code === 'preview_has_edits') {
+      throw new WordPreviewConflictError(parsed.message, parsed.code, parsed.meta);
+    }
+    throw new Error(parsed.message);
+  }
+}
+
+export async function saveWordPreview(edits: WordPreviewEdit[]): Promise<WordPreviewPayload> {
+  try {
+    const response = await http.put('/export/word/preview', { edits }, { timeout: 120000 });
+    return response.data as WordPreviewPayload;
+  } catch (error) {
+    const parsed = await readPreviewError(error);
+    throw new Error(parsed.message);
   }
 }

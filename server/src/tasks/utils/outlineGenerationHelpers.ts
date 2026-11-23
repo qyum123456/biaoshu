@@ -25,7 +25,7 @@
 import { createHash } from 'node:crypto';
 import { splitUserTextByContextLimit } from '../../document/userTextSplitter';
 import { getBidAnalysisTasks } from './bidAnalysis';
-import type { AgentService, AgentActivityEvent } from '../../agent/types';
+import type { AgentService, AgentActivityEvent, AgentRunTaskResult } from '../../agent/types';
 import { isAgentBusyResult } from '../../agent/types';
 
 // ---- 类型 ----
@@ -39,6 +39,7 @@ export interface OutlineItem {
   source_requirement_id?: string;
   source_requirement_title?: string;
   content?: string;
+  mirrorSourceText?: string;
   knowledge_item_ids?: string[];
   children?: OutlineItem[];
   [key: string]: unknown;
@@ -79,7 +80,7 @@ export interface OutlineWorkspaceStore {
 }
 
 export interface OutlineKnowledgeBaseService {
-  getOutlineReferences?(documentIds: string[]): { items: Array<{ id: string; title: string; resume: string }> };
+  getOutlineReferences?(documentIds: string[]): { items: Array<{ id: string; title: string; resume: string }> } | Promise<{ items: Array<{ id: string; title: string; resume: string }> }>;
 }
 
 interface CollectJsonOptions {
@@ -93,6 +94,7 @@ interface CollectJsonOptions {
   progressCallback?: (message: string) => void | Promise<void>;
   repairMessagesBuilder?: (ctx: Record<string, unknown>) => Array<{ role: string; content: string }>;
   failureMessage?: string;
+  timeout_ms?: number;
 }
 
 // ---- 常量（cjs:69-94） ----
@@ -102,10 +104,6 @@ const KNOWLEDGE_CONTEXT_LIMIT_RATIO = 0.7;
 const ORIGINAL_OUTLINE_SOURCE_LIMIT_RATIO = 0.55;
 const MAX_KNOWLEDGE_ADDITIONS = 60;
 const MAX_KNOWLEDGE_UPDATES = 120;
-const PROMPT_CACHE_WARMUP_DELAY_MS = (() => {
-  const raw = Number(process.env.AI_PROMPT_CACHE_WARMUP_MS);
-  return Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : 1000;
-})();
 const ORIGINAL_OUTLINE_RUNTIME_VERSION = 1;
 const ORIGINAL_OUTLINE_RUNTIME_PHASE = 'original-outline-rolling';
 const RECOVERABLE_REQUIREMENT_GROUP_ERRORS = ['模型返回的技术评分大类格式无效'];
@@ -123,10 +121,6 @@ const ORIGINAL_OUTLINE_AGENT_SCENARIO_KEY = 'existing_plan_expansion_original_ou
 const ORIGINAL_OUTLINE_AGENT_OUTPUT_FILE = 'original-outline.json';
 const FINAL_AGENT_OUTPUT_FILE = 'outline-agent-result.json';
 const FINAL_AGENT_TIMEOUT_MS = 15 * 60 * 1000;
-
-function waitForPromptCacheWarmup(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, PROMPT_CACHE_WARMUP_DELAY_MS));
-}
 
 // ---- 格式化助手（cjs:5-67, 96-102, 1087-1092） ----
 
@@ -287,8 +281,24 @@ function splitOriginalPlanSourceText(text: string, aiService: OutlineAiService |
   }).map((content) => String(content || '').trim()).filter(Boolean);
 }
 
+export function normalizeReferenceItemIds(value: unknown): string[] {
+  const ids = Array.isArray(value) ? value : [];
+  return [...new Set(ids.map((id) => String(id || '').trim()).filter((id) => id.includes('::')))];
+}
+
+export function filterSelectedKnowledgeItems<T extends { id: string }>(items: T[], selectedItemIds: string[]): T[] {
+  if (!selectedItemIds.length) return items;
+  const allow = new Set(selectedItemIds);
+  const partialDocs = new Set(selectedItemIds.map((id) => id.split('::')[0]).filter(Boolean));
+  return items.filter((item) => {
+    const documentId = String(item.id || '').split('::')[0];
+    if (!partialDocs.has(documentId)) return true;
+    return allow.has(item.id);
+  });
+}
+
 export function normalizeReferenceDocumentIds(payload: Record<string, unknown> | undefined | null): string[] {
-  const ids = payload?.reference_knowledge_document_ids;
+  const ids = payload?.reference_knowledge_document_ids ?? payload?.referenceKnowledgeDocumentIds;
   return Array.isArray(ids)
     ? [...new Set(ids.map((id) => String(id || '').trim()).filter(Boolean))]
     : [];
@@ -450,24 +460,25 @@ function formatKnowledgePatchOutlineContext(items: OutlineItem[]): string {
   return lines.join('\n');
 }
 
-export function loadOutlineKnowledgeItems(
+export async function loadOutlineKnowledgeItems(
   knowledgeBaseService: OutlineKnowledgeBaseService | null | undefined,
   documentIds: string[],
   log: LogFn,
-): Array<{ id: string; title: string; resume: string }> {
+  selectedItemIds: string[] = [],
+): Promise<Array<{ id: string; title: string; resume: string }>> {
   if (!documentIds.length) return [];
   if (!knowledgeBaseService?.getOutlineReferences) {
-    log('未找到知识库读取服务，跳过参考知识库。', 6);
+    await log('未找到知识库读取服务，跳过参考知识库。', 6);
     return [];
   }
   try {
-    log(`正在读取 ${documentIds.length} 个参考知识库文档。`, 6);
-    const result = knowledgeBaseService.getOutlineReferences(documentIds);
-    const items = Array.isArray(result?.items) ? result.items : [];
-    log(items.length ? `已读取 ${items.length} 条轻量知识条目。` : '未读取到可用知识库条目，将按普通目录生成。', 7);
+    await log(`正在读取 ${documentIds.length} 个参考知识库文档。`, 6);
+    const result = await knowledgeBaseService.getOutlineReferences(documentIds);
+    const items = filterSelectedKnowledgeItems(Array.isArray(result?.items) ? result.items : [], selectedItemIds);
+    await log(items.length ? `已读取 ${items.length} 条轻量知识条目。` : '未读取到可用知识库条目，将按普通目录生成。', 7);
     return items;
   } catch (error) {
-    log(`读取参考知识库失败，将按普通目录生成：${getErrorMessage(error)}`, 7);
+    await log(`读取参考知识库失败，将按普通目录生成：${getErrorMessage(error)}`, 7);
     return [];
   }
 }
@@ -602,9 +613,10 @@ interface OutlineSharedContextInput {
   oldOutline: unknown;
   wordControlInstruction?: string;
   proposalStructureInstruction?: string;
+  templateStructureInstruction?: string;
 }
 
-function buildOutlineSharedContextMessages({ overview, requirements, oldOutline, wordControlInstruction, proposalStructureInstruction }: OutlineSharedContextInput): Array<{ role: string; content: string }> {
+function buildOutlineSharedContextMessages({ overview, requirements, oldOutline, wordControlInstruction, proposalStructureInstruction, templateStructureInstruction }: OutlineSharedContextInput): Array<{ role: string; content: string }> {
   const messages = [
     { role: 'user', content: `项目概述：\n${overview}` },
     { role: 'user', content: `技术评分要求：\n${requirements}` },
@@ -614,6 +626,9 @@ function buildOutlineSharedContextMessages({ overview, requirements, oldOutline,
   }
   if (String(wordControlInstruction || '').trim()) {
     messages.push({ role: 'user', content: `目录字数规划要求：\n${String(wordControlInstruction || '').trim()}` });
+  }
+  if (String(templateStructureInstruction || '').trim()) {
+    messages.push({ role: 'user', content: String(templateStructureInstruction).trim() });
   }
   const formattedOldOutline = formatOldOutlineForPrompt(oldOutline);
   if (formattedOldOutline) {
@@ -1134,12 +1149,23 @@ function normalizeReviewResponse(payload: unknown): OutlineReview {
   return { passed, suggestions };
 }
 
-function normalizeRequirementGroupsResponse(payload: unknown): { groups: RequirementGroup[] } {
+export function normalizeRequirementGroupsResponse(payload: unknown): { groups: RequirementGroup[] } {
   const raw = requireObject(payload, 'TechnicalRequirementGroupResponse');
-  const groups = requireArray<Record<string, unknown>>(raw.groups, 'groups').map((group, index) => {
-    const item = requireObject(group, `groups[${index}]`);
+  const candidates = requireArray<Record<string, unknown>>(raw.groups, 'groups')
+    .map((group, index) => requireObject(group, `groups[${index}]`));
+  const providedId = (item: Record<string, unknown>) => String(item.requirement_id ?? item.requirementId ?? '').trim();
+  const reservedIds = new Set(candidates.map(providedId).filter(Boolean));
+  const usedIds = new Set<string>();
+  const groups = candidates.map((item, index) => {
+    let id = providedId(item);
+    if (!id || usedIds.has(id)) {
+      let next = index + 1;
+      while (reservedIds.has(`R${next}`) || usedIds.has(`R${next}`)) next += 1;
+      id = `R${next}`;
+    }
+    usedIds.add(id);
     return {
-      requirement_id: requireField(item.requirement_id, `groups[${index}].requirement_id`),
+      requirement_id: id,
       title: requireField(item.title, `groups[${index}].title`),
       description: requireField(item.description, `groups[${index}].description`),
       detail_points: item.detail_points === undefined || item.detail_points === null
@@ -2003,13 +2029,13 @@ export async function collectJson(aiService: OutlineAiService, options: CollectJ
 // ====================================================================
 
 /** Agent 修复上下文：FinalOutlineContext 的宽松超集（original-outline 抽取分支不带 groups 等）。 */
-interface AgentRecoveryContext extends Partial<FinalOutlineContext> {
+interface AgentRecoveryContext extends Omit<Partial<FinalOutlineContext>, 'outline'> {
+  outline?: OutlinePayload | null;
   recoveryKind?: string;
   title?: string;
   outputFile?: string;
   payload?: Record<string, unknown>;
   originalPlanMarkdown?: string;
-  outline?: OutlinePayload | null;
   groups?: RequirementGroup[];
   originalOutline?: OutlinePayload | null;
   workflowKind?: string;
@@ -2394,24 +2420,35 @@ export async function runOutlineAgentRecovery(agentService: AgentService | undef
   const agentContext: AgentRecoveryContext = { ...context, outputFile };
   await log(agentContext.startLogMessage || '已切换到 Agent 自主修复目录。', agentContext.startProgress || 99);
   let validatedResult: { groups?: RequirementGroup[]; outline: OutlinePayload } | null = null;
-  const agentResult = await agentService.runTask({
-    title: agentContext.title || '技术方案目录自主修复',
-    prompt: buildOutlineAgentRecoveryPrompt(agentContext),
-    output_file: outputFile,
-    files: buildOutlineAgentRecoveryFiles(agentContext),
-    timeout_ms: FINAL_AGENT_TIMEOUT_MS,
-    max_retries: 1,
-    validateOutput: (candidate) => {
-      const contentForValidation = String(candidate?.output_content || candidate?.assistant_text || '').trim();
-      if (!contentForValidation) {
-        throw new Error('Agent 未返回目录修复结果');
-      }
-      const parsedForValidation = parseAgentJsonContent(contentForValidation);
-      validatedResult = normalizeAgentOutlineResult(parsedForValidation, agentContext);
-      return validatedResult;
-    },
-    onActivity: createAgentActivityLogHandler(log, agentContext.agentProgress || agentContext.startProgress || 99),
-  });
+  let agentResult: AgentRunTaskResult;
+  try {
+    agentResult = await agentService.runTask({
+      title: agentContext.title || '技术方案目录自主修复',
+      prompt: buildOutlineAgentRecoveryPrompt(agentContext),
+      output_file: outputFile,
+      files: buildOutlineAgentRecoveryFiles(agentContext),
+      timeout_ms: FINAL_AGENT_TIMEOUT_MS,
+      max_retries: 1,
+      max_tool_calls: 40,
+      validateOutput: (candidate) => {
+        const contentForValidation = String(candidate?.output_content || candidate?.assistant_text || '').trim();
+        if (!contentForValidation) {
+          throw new Error('Agent 未返回目录修复结果');
+        }
+        const parsedForValidation = parseAgentJsonContent(contentForValidation);
+        validatedResult = normalizeAgentOutlineResult(parsedForValidation, agentContext);
+        return validatedResult;
+      },
+      onActivity: createAgentActivityLogHandler(log, agentContext.agentProgress || agentContext.startProgress || 99),
+    });
+  } catch (error) {
+    const existingOutline = agentContext.outline?.outline || [];
+    if (existingOutline.length) {
+      await log(`Agent 修复达到保护上限或执行失败，已保留当前已生成目录并继续：${getErrorMessage(error)}`, agentContext.successProgress || 99);
+      return { groups: agentContext.groups, outline: agentContext.outline as OutlinePayload };
+    }
+    throw error;
+  }
   if (isAgentBusyResult(agentResult)) {
     throw createAgentBusyError();
   }
@@ -2478,6 +2515,7 @@ async function completeOriginalOutlineWithAgent(agentService: AgentService | und
     ],
     timeout_ms: FINAL_AGENT_TIMEOUT_MS,
     max_retries: 1,
+    max_tool_calls: 40,
     validateOutput: (candidate) => {
       const contentForValidation = String(candidate?.output_content || candidate?.assistant_text || '').trim();
       if (!contentForValidation) {
@@ -2639,6 +2677,26 @@ async function runParallelAndThrowAfterSettled<T>(tasks: Array<Promise<T>>): Pro
   return results.map((result) => (result as PromiseFulfilledResult<T>).value);
 }
 
+async function runWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  const runWorker = async (): Promise<void> => {
+    while (true) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
+}
+
 async function reviewFinalOutline(aiService: OutlineAiService, context: FinalOutlineContext, log: LogFn): Promise<OutlineReview> {
   await log('开始最终目录审核：正在调用模型检查目录结构。', 96);
   return collectJson(aiService, {
@@ -2765,6 +2823,7 @@ async function generateAlignedChildrenForGroup(aiService: OutlineAiService, payl
     progressCallback: (message) => log(message, progress),
     progressLabel: `章节 ${parentItem.title || '未命名章节'} 子目录`,
     failureMessage: '模型返回的目录数据格式无效',
+    timeout_ms: 5 * 60 * 1000,
   }) as { children: OutlineItem[] };
   return response;
 }
@@ -2859,8 +2918,7 @@ export async function expansionComplementWorkflow(aiService: OutlineAiService, p
   log(`正在先处理第 1/${targets.length} 个一级目录以优化提示词缓存。`, progressRange.start);
   const firstResult = await runTarget(targets[0], 0);
   if (targets.length > 1) {
-    log('提示词缓存预热完成，等待 5 秒后并发处理剩余一级目录。', progressRange.start);
-    await waitForPromptCacheWarmup();
+    log('提示词缓存预热完成，开始并发处理剩余一级目录。', progressRange.start);
   }
   const remainingResults = targets.length > 1
     ? await runParallelAndThrowAfterSettled(targets.slice(1).map((item, offset) => runTarget(item, offset + 1)))
@@ -2887,23 +2945,29 @@ export async function buildAligned(aiService: OutlineAiService, payload: Record<
   const top = buildTopLevelOutlineFromGroups(groups);
   validateAlignedTopLevelMapping(top, groups);
   const childTotal = top.length;
+  const aiConfig = typeof aiService.getConfig === 'function' ? aiService.getConfig() : {};
+  const childConcurrency = normalizePositiveInteger(aiConfig?.concurrency_limit, 1);
   let completedChildren = 0;
   const runChild = async (item: OutlineItem, index: number) => {
-    const childrenResponse = await generateAlignedChildrenForGroup(aiService, payload, item, groups[index], suggestions, log, progressRange.start);
-    const children = childrenResponse.children || [];
+    let children: OutlineItem[] = [];
+    try {
+      const childrenResponse = await generateAlignedChildrenForGroup(aiService, payload, item, groups[index], suggestions, log, progressRange.start);
+      children = childrenResponse.children || [];
+    } catch (error) {
+      await log(`第 ${index + 1}/${childTotal} 个评分大类生成失败，已保留该一级目录并继续后续目录：${item.title || '未命名章节'}；${getErrorMessage(error)}`, progressRange.start);
+    }
     completedChildren += 1;
     const progress = progressRange.start + Math.round((completedChildren / Math.max(childTotal, 1)) * (progressRange.end - progressRange.start));
-    log(`已完成第 ${index + 1}/${childTotal} 个评分大类的二三级目录：${item.title || '未命名章节'}。`, progress);
+    await log(`已完成第 ${index + 1}/${childTotal} 个评分大类的二三级目录：${item.title || '未命名章节'}。`, progress);
     return { index, item, children };
   };
   log(`正在先生成第 1/${childTotal} 个评分大类的二三级目录以优化提示词缓存。`, progressRange.start);
   const firstResult = await runChild(top[0], 0);
   if (childTotal > 1) {
-    log('提示词缓存预热完成，等待 5 秒后并发生成剩余评分大类目录。', progressRange.start);
-    await waitForPromptCacheWarmup();
+    log(`提示词缓存预热完成，按文本模型并行数 ${childConcurrency} 路生成剩余评分大类。`, progressRange.start);
   }
   const remainingResults = childTotal > 1
-    ? await runParallelAndThrowAfterSettled(top.slice(1).map((item, offset) => runChild(item, offset + 1)))
+    ? await runWithConcurrency(top.slice(1), childConcurrency, (item, offset) => runChild(item, offset + 1))
     : [];
   const childResults = [firstResult, ...remainingResults];
   const assembled = childResults
@@ -2932,7 +2996,7 @@ export async function alignedWorkflow(aiService: OutlineAiService, agentService:
       groups: [],
       finalReview,
       workflowKind: 'technical-plan',
-      outlineExpansionMode: (payload?.outlineExpansionMode as string) || 'ai-complement',
+      outlineExpansionMode: ((payload?.outlineExpansionMode as string) || 'ai-complement') as 'original-only' | 'ai-complement',
       recoveryReason: finalReview.suggestions.join('；'),
       startLogMessage: `技术评分大类提取失败，已切换到 Agent 直接生成评分大类和目录：${getErrorMessage(error)}`,
       startProgress: 24,
@@ -2957,7 +3021,7 @@ export async function alignedWorkflow(aiService: OutlineAiService, agentService:
       groups,
       finalReview,
       workflowKind: 'technical-plan',
-      outlineExpansionMode: (payload?.outlineExpansionMode as string) || 'ai-complement',
+      outlineExpansionMode: ((payload?.outlineExpansionMode as string) || 'ai-complement') as 'original-only' | 'ai-complement',
       recoveryReason: finalReview.suggestions.join('；'),
       startLogMessage: `评分项对齐目录生成失败，已切换到 Agent 补齐完整目录：${getErrorMessage(error)}`,
       startProgress: 82,
@@ -3056,8 +3120,7 @@ export async function enhanceOutlineWithKnowledgeAdditions(aiService: OutlineAiS
     };
     const firstResult = await runKnowledgeSegment(knowledgeSegments[0]);
     if (knowledgeSegments.length > 1) {
-      log('知识库补目录预热完成，等待 5 秒后并发处理剩余分段。', 98);
-      await waitForPromptCacheWarmup();
+      log('知识库补目录预热完成，开始并发处理剩余分段。', 98);
     }
     const remainingResults = knowledgeSegments.length > 1
       ? await runParallelAndThrowAfterSettled(knowledgeSegments.slice(1).map((segment) => runKnowledgeSegment(segment)))

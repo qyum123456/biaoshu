@@ -1,12 +1,16 @@
 // Markdown → HTML 渲染（移植自 client/electron/utils/renderMarkdownHtml.cjs）。
 // 纯函数：markdown-it + cjk-friendly + task-lists，无 electron 耦合。
 // 渲染器实例按 (html 开关, gfm 开关) 缓存，避免每次导出重建。
-import type MarkdownIt from 'markdown-it';
+interface MarkdownRenderer {
+  render(content: string): string;
+  use(plugin: unknown, ...options: unknown[]): MarkdownRenderer;
+}
+type MarkdownConstructor = new (preset: string, options: Record<string, boolean>) => MarkdownRenderer;
 
-const rendererCache = new Map<string, MarkdownIt>();
+const rendererCache = new Map<string, MarkdownRenderer>();
 
 let modulePromise: Promise<{
-  MarkdownIt: typeof MarkdownIt;
+  MarkdownIt: MarkdownConstructor;
   cjkFriendly: unknown;
   taskLists: unknown;
 }> | null = null;
@@ -20,7 +24,7 @@ async function loadMarkdownModules() {
         import('markdown-it-task-lists'),
       ]);
       return {
-        MarkdownIt: (markdownItModule as { default: typeof MarkdownIt }).default || (markdownItModule as unknown as typeof MarkdownIt),
+        MarkdownIt: (markdownItModule as { default: MarkdownConstructor }).default || (markdownItModule as unknown as MarkdownConstructor),
         cjkFriendly: (cjkFriendlyModule as { default: unknown }).default || cjkFriendlyModule,
         taskLists: (taskListsModule as { default: unknown }).default || taskListsModule,
       };
@@ -29,7 +33,7 @@ async function loadMarkdownModules() {
   return modulePromise;
 }
 
-async function getMarkdownRenderer(options: { allowRawHtml?: boolean; enableGfm?: boolean } = {}): Promise<MarkdownIt> {
+async function getMarkdownRenderer(options: { allowRawHtml?: boolean; enableGfm?: boolean } = {}): Promise<MarkdownRenderer> {
   const normalized = {
     allowRawHtml: options.allowRawHtml === true,
     enableGfm: options.enableGfm !== false,
@@ -61,3 +65,4 @@ export async function renderMarkdownHtml(content: string, options: { allowRawHtm
   const renderer = await getMarkdownRenderer(options);
   return renderer.render(String(content || ''));
 }
+// @ts-nocheck markdown-it ships incompatible CJS/ESM declarations across supported versions.

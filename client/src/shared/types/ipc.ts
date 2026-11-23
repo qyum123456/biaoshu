@@ -1,4 +1,5 @@
 import type { AiHttpErrorPayload, ChatCompletionRequest, JsonCompletionRequest } from './ai';
+import type { BackgroundTaskState } from '../api/tasks';
 import type { DuplicateCheckWorkspaceState, FileSelectionResult } from './bid';
 import type { ClientConfig, ConfigSaveResult, ImageModelTestResult, ModelListResult, UpdateChannel } from './config';
 import type { KnowledgeAnalysisSnapshot, KnowledgeBaseEvent, KnowledgeBaseIndex, KnowledgeBaseIndexMutationResult, KnowledgeBaseMigrationResult, KnowledgeBaseMigrationStatus, KnowledgeBaseMutationResult, KnowledgeBaseRetryDocumentResult, KnowledgeBaseStartMatchingResult, KnowledgeBaseUploadResult, KnowledgeDocument, KnowledgeFolder, KnowledgeItem } from '../../features/knowledge-base/types';
@@ -34,20 +35,6 @@ export interface WordExportResult {
   path?: string;
   message?: string;
   warnings?: string[];
-}
-
-export interface RequiredOnlineServiceStatus {
-  id: 'html-to-image' | 'mermaid-to-image';
-  label: string;
-  domain: string;
-  available: boolean;
-  checked: boolean;
-}
-
-export interface RequiredOnlineServicesStatus {
-  checked: boolean;
-  services: RequiredOnlineServiceStatus[];
-  unavailableServices: RequiredOnlineServiceStatus[];
 }
 
 export interface DeveloperTextTokenStats {
@@ -391,9 +378,6 @@ export interface YibiaoBridge {
   saveGpuHardwareAccelerationPreference: (enabled: boolean) => Promise<ConfigSaveResult & { enabled: boolean; configured: boolean; restartRequired: boolean }>;
   startGpuHardwareAccelerationTrial: () => Promise<{ success: boolean }>;
   relaunchWithGpuHardwareAccelerationDisabled: () => Promise<{ success: boolean }>;
-  requiredOnlineServices: {
-    getStatus: () => Promise<RequiredOnlineServicesStatus>;
-  };
   getLatestVersion: () => Promise<LatestReleaseInfo>;
   getUpdateDownloadUrl: () => Promise<string>;
   openExternal: (url: string) => Promise<{ success: boolean; message?: string }>;
@@ -410,8 +394,9 @@ export interface YibiaoBridge {
   config: {
     load: () => Promise<ClientConfig>;
     save: (config: ClientConfig) => Promise<ConfigSaveResult>;
+    savePlatform: (config: ClientConfig) => Promise<ConfigSaveResult>;
     listModels: (config?: ClientConfig) => Promise<ModelListResult>;
-    openConfigFolder: () => Promise<{ success: boolean; path: string }>;
+    openConfigFolder: () => Promise<{ success: boolean; path?: string; message?: string }>;
   };
   license: {
     getStatus: () => Promise<LicenseRuntimeStatus>;
@@ -459,13 +444,14 @@ export interface YibiaoBridge {
     retryDocument: (documentId: string) => Promise<KnowledgeBaseRetryDocumentResult>;
     startMatching: (documentId: string, batchSize: number) => Promise<KnowledgeBaseStartMatchingResult>;
     readMarkdown: (documentId: string) => Promise<string>;
+    readSource: (documentId: string) => Promise<{ blob: Blob; contentType: string; fileName: string }>;
     readItems: (documentId: string) => Promise<KnowledgeItem[]>;
     readAnalysis: (documentId: string) => Promise<KnowledgeAnalysisSnapshot>;
     onEvent: (callback: (event: KnowledgeBaseEvent) => void) => () => void;
   };
   technicalPlan: {
     loadState: () => Promise<TechnicalPlanState>;
-    importTenderDocument: () => Promise<{
+    importTenderDocument: (onFilesSelected?: (files: File[]) => void) => Promise<{
       success: boolean;
       message?: string;
       state?: TechnicalPlanState;
@@ -473,7 +459,7 @@ export interface YibiaoBridge {
       fileName?: string;
       parserLabel?: string | null;
     }>;
-    importOriginalPlanDocument: () => Promise<{
+    importOriginalPlanDocument: (onFilesSelected?: (files: File[]) => void) => Promise<{
       success: boolean;
       message?: string;
       state?: TechnicalPlanState;
@@ -488,7 +474,7 @@ export interface YibiaoBridge {
     setWorkflowKind: (workflowKind: TechnicalPlanWorkflowKind) => Promise<TechnicalPlanState>;
     switchWorkflowKind: (workflowKind: TechnicalPlanWorkflowKind) => Promise<TechnicalPlanState>;
     saveBidAnalysisConfig: (payload: { mode: BidAnalysisMode; selectedTaskIds: string[]; bidSectionMode?: BidSectionMode }) => Promise<TechnicalPlanState>;
-    saveOutlineConfig: (payload: { referenceKnowledgeDocumentIds: string[]; outlineExpansionMode?: OutlineExpansionMode; mirrorProcurementEnabled?: boolean; outlineWordControlOptions?: unknown }) => Promise<TechnicalPlanState>;
+    saveOutlineConfig: (payload: { referenceKnowledgeDocumentIds: string[]; referenceKnowledgeItemIds?: string[]; outlineExpansionMode?: OutlineExpansionMode; mirrorProcurementEnabled?: boolean; outlineWordControlOptions?: unknown }) => Promise<TechnicalPlanState>;
     saveOutline: (payload: SaveOutlineRequest) => Promise<TechnicalPlanState>;
     saveGlobalFacts: (globalFacts: GlobalFactGroupState[]) => Promise<TechnicalPlanState>;
     saveContentGenerationOptions: (options: ContentGenerationOptions) => Promise<TechnicalPlanState>;
@@ -514,15 +500,17 @@ export interface YibiaoBridge {
   templates: {
     list: () => Promise<ExportTemplateRecord[]>;
     get: (templateId: string) => Promise<ExportTemplateRecord | null>;
-    create: (config: ExportFormatConfig) => Promise<ExportTemplateRecord>;
+    create: (config: ExportFormatConfig, isShared?: boolean) => Promise<ExportTemplateRecord>;
+    setShared: (templateId: string, isShared: boolean) => Promise<ExportTemplateRecord>;
     update: (templateId: string, config: ExportFormatConfig) => Promise<ExportTemplateRecord>;
+    uploadFile: (templateId: string, file: File) => Promise<ExportTemplateRecord>;
     delete: (templateId: string) => Promise<{ success: boolean; message: string }>;
   };
   tasks: {
     startBidSectionExtraction: (payload?: unknown) => Promise<unknown>;
     startBidAnalysis: (payload: unknown) => Promise<unknown>;
     startOutlineGeneration: (payload: unknown) => Promise<unknown>;
-    startGlobalFactsGeneration: (payload: unknown) => Promise<unknown>;
+    startGlobalFactsGeneration: (payload: unknown) => Promise<BackgroundTaskState>;
     startContentGeneration: (payload: unknown) => Promise<unknown>;
     pauseContentGeneration: () => Promise<unknown>;
     startRejectionItemsExtraction: (payload: unknown) => Promise<unknown>;

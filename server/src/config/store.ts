@@ -53,6 +53,28 @@ export async function primeAppConfigCache(prisma: PrismaClient): Promise<void> {
   await readAppConfigRaw(prisma);
 }
 
+export async function getFileParserSettings(prisma: PrismaClient): Promise<{
+  provider: string;
+  mineruToken: string;
+  model: 'vlm' | 'pipeline';
+  ocr: boolean;
+  formula: boolean;
+  table: boolean;
+  language: string;
+}> {
+  const config = normalizeConfig(await readAppConfigRaw(prisma));
+  const parser = config.file_parser || {};
+  return {
+    provider: String(parser.provider || 'local'),
+    mineruToken: String(parser.mineru_token || ''),
+    model: parser.mineru_model === 'pipeline' ? 'pipeline' : 'vlm',
+    ocr: parser.mineru_ocr !== false,
+    formula: parser.mineru_formula !== false,
+    table: parser.mineru_table !== false,
+    language: String(parser.mineru_language || 'ch'),
+  };
+}
+
 async function readUserConfigRaw(prisma: PrismaClient, userId: number): Promise<any> {
   const row = await (prisma as any).userConfig.upsert({
     where: { userId },
@@ -107,9 +129,13 @@ export async function saveAppConfig(prisma: PrismaClient, incoming: any): Promis
   const activeImageProvider = src.image_model?.provider || currentNorm.image_model?.provider;
   const activeImageProfile = mergedImageProfiles[activeImageProvider] || currentNorm.image_model_profiles?.[activeImageProvider] || {};
 
+  const currentParser = currentNorm.file_parser || {};
+  const incomingParser = src.file_parser || {};
   const file_parser = {
-    provider: src.file_parser?.provider ?? currentNorm.file_parser?.provider,
-    mineru_token: src.file_parser?.mineru_token ? src.file_parser.mineru_token : currentNorm.file_parser?.mineru_token,
+    ...currentParser,
+    ...incomingParser,
+    provider: incomingParser.provider ?? currentParser.provider,
+    mineru_token: incomingParser.mineru_token ? incomingParser.mineru_token : currentParser.mineru_token,
   };
 
   const merged = {
@@ -146,6 +172,7 @@ const USER_FIELD_WHITELIST = [
   'text_model_provider',
   'image_model',
   'export_format',
+  'default_export_template_id',
   'agent_mode_scenarios',
   'developer_mode',
   'developer_token_stats_auto_open',

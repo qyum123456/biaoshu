@@ -74,3 +74,23 @@ test('HTML 表格显式 th 仍使用表头样式', async () => {
   assert.match(firstRow, /系统名称/);
   assert.match(firstRow, /<w:shd[^>]*w:fill="EEF5FF"/);
 });
+
+test('未设置导出样式时仍按目录节点编号输出标题层级', async () => {
+  const result = await buildDocxResult({
+    project_name: '目录编号测试',
+    outline: [{
+      id: '6',
+      title: '服务方案',
+      children: [{
+        id: '6.1',
+        title: '项目概况',
+        children: [{ id: '6.1.2', title: '服务范围', content: '按招标文件要求执行。' }],
+      }],
+    }],
+  });
+
+  const documentXml = readZipEntry(result.buffer, 'word/document.xml');
+  assert.match(documentXml, /6\s*服务方案/);
+  assert.match(documentXml, /6\.1\s*项目概况/);
+  assert.match(documentXml, /6\.1\.2\s*服务范围/);
+});

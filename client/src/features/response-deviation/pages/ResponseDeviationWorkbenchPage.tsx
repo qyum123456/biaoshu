@@ -291,7 +291,7 @@ export default function ResponseDeviationWorkbenchPage() {
         <div className="rd-inline-notice is-warning"><strong>暂不能生成</strong><span>{reasonText[availability.reason] || '当前招标文件暂不满足生成条件。'}</span></div>
       ) : null}
       {generating && task ? (
-        <div className="rd-task-strip"><strong>{task.logs?.at(-1) || '正在识别'}</strong><span>{task.progress || 0}%</span><i><b style={{ width: `${task.progress || 0}%` }} /></i></div>
+        <div className="rd-task-strip"><strong>{task.logs?.[task.logs.length - 1] || '正在识别'}</strong><span>{task.progress || 0}%</span><i><b style={{ width: `${task.progress || 0}%` }} /></i></div>
       ) : null}
 
       <div className="rd-grid">

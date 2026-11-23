@@ -14,14 +14,16 @@ import type { PreparedPiEnvironment } from './piEnvironment';
 import type { AgentPiLayout } from '../../document/paths';
 
 export const EXPECTED_PI_TOOLS = ['read', 'bash', 'edit', 'write', 'find', 'ls', 'json-validation', 'ask-user'];
-// web 用系统安装的工具；关键命令缺失即判失败（agent 将降级）。
-const CRITICAL_COMMANDS = new Set(['node', 'rg', 'fd', 'jq']);
+// web 用系统安装的工具。rg/fd/jq 只是增强型检索工具，缺失时 Agent 会降级，
+// 不应把“可降级”误报成整个 Agent 链路失败；Node 才是当前自检任务的必需运行时。
+const CRITICAL_COMMANDS = new Set(['node']);
 const TOOL_CHECK_COMMANDS = [
   'node', 'rg', 'fd', 'jq', 'ls', 'cat', 'pwd', 'head', 'tail', 'wc',
   'sort', 'uniq', 'mkdir', 'cp', 'mv', 'rm', 'touch', 'basename', 'dirname',
   'realpath', 'cut', 'tr', 'du', 'stat', 'grep', 'find', 'sed',
 ];
-const MODEL_CHECK_TIMEOUT_MS = 30000;
+// Local models can spend tens of seconds before the first token, especially for tool-call probes.
+const MODEL_CHECK_TIMEOUT_MS = 120000;
 const LOOPBACK_CHECK_TIMEOUT_MS = 5000;
 export const PI_REPORT_VERSION = 3;
 
@@ -532,11 +534,12 @@ export async function runPiTextModelSelfCheck(
   reportProbe({ id: 'stream' }, 'running');
   const stream = await runTextModelProbe(config, { id: 'stream', label: '流式文本请求', stream: true });
   reportProbe(stream, stream.success ? 'success' : 'error');
+  const toolProbeStream = config?.request_mode !== 'normal';
   reportProbe({ id: 'tools' }, 'running');
   const tools = await runTextModelProbe(config, {
     id: 'tools',
-    label: '流式工具调用',
-    stream: true,
+    label: toolProbeStream ? '流式工具调用' : '普通工具调用',
+    stream: toolProbeStream,
     requireToolCall: true,
     prompt: '必须调用 diagnostic_echo 工具，参数 value 必须为 YIBIAO_PI_TOOL_OK，不要直接回答。',
   });
@@ -544,7 +547,7 @@ export async function runPiTextModelSelfCheck(
   const configuredMode = config?.request_mode === 'normal' ? normal : stream;
   return {
     success: configuredMode.success,
-    agent_compatible: stream.success && tools.success,
+    agent_compatible: (config?.request_mode === 'normal' ? normal.success : stream.success) && tools.success,
     configured_mode: config?.request_mode === 'normal' ? 'normal' : 'stream',
     config: summarizeTextModelConfig(config),
     probes: { normal, stream, tools },

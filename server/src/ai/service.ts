@@ -6,7 +6,7 @@
 //  - emitAiHttpErrorToWindows → 进程内订阅者（M1-P6 SSE 总线 fan-out）。
 //  - 生图（generateImage/saveGeneratedImage/downloadImage）延后到 M1-P5，此处不移植。
 //  - chat/requestJson 内部仍按 config.request_mode 走上游流式，但对外返回聚合后的完整字符串/JSON（与桌面 IPC 一致）。
-import { runWithAiRetry, markAiRequestError, copyAiRequestErrorMeta } from './retry';
+import { runWithAiRetry, markAiRequestError, copyAiRequestErrorMeta, isRetryableAiRequestError } from './retry';
 import {
   copyAiHttpError,
   createAiHttpErrorFromResponse,
@@ -14,6 +14,7 @@ import {
 } from './httpError';
 import { createAiRequestQueue } from './requestQueue';
 import { getLiveTextRequestQueueLimit } from '../config/store';
+import { recordTextTokenUsage } from '../developer/tokenStats';
 import { createHash } from 'node:crypto';
 import { classifyDiagnosticError } from '../ai-diagnostics/classify';
 import { summarizeResponseShape } from '../ai-diagnostics/sanitize';
@@ -33,10 +34,8 @@ const ANALYTICS_PROJECT_NAME = 'yibiao-client';
 const STUB_APP = { getVersion: () => 'web' };
 
 const OPENAI_IMAGE_PROVIDER_META: Record<string, { label: string; defaultBaseUrl: string; logProvider: string; modelLabel: string }> = {
-  jinlong: { label: '金龙中转站', defaultBaseUrl: 'https://img-api.jlaudeapi.com/v1', logProvider: 'jinlong', modelLabel: '生图模型名称' },
-  volcengine: { label: '火山方舟', defaultBaseUrl: 'https://ark.cn-beijing.volces.com/api/v3', logProvider: 'volcengine', modelLabel: '模型名称或推理接入点 ID' },
-  agnes: { label: 'Agnes AI', defaultBaseUrl: 'https://apihub.agnes-ai.com/v1', logProvider: 'agnes', modelLabel: '生图模型名称' },
-  custom: { label: '自定义生图服务', defaultBaseUrl: '', logProvider: 'custom', modelLabel: '生图模型名称' },
+  aliyun: { label: '阿里', defaultBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', logProvider: 'aliyun', modelLabel: '生图模型名称' },
+  custom: { label: '自定义', defaultBaseUrl: '', logProvider: 'custom', modelLabel: '生图模型名称' },
 };
 
 function trimBaseUrl(baseUrl: any): string {
@@ -127,7 +126,7 @@ function createAbortError(): Error {
   return markAiRequestError(error, { retryable: true });
 }
 
-function createOperationTimeout(timeoutMs: number) {
+function createOperationTimeout(timeoutMs: number, externalSignal?: AbortSignal) {
   const controller = new AbortController();
   const timeoutPromise = new Promise<never>((_resolve, reject) => {
     const timer = setTimeout(() => {
@@ -136,19 +135,23 @@ function createOperationTimeout(timeoutMs: number) {
     }, timeoutMs);
     controller.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
   });
+  const abortFromCaller = () => controller.abort(externalSignal?.reason);
+  if (externalSignal?.aborted) abortFromCaller();
+  else externalSignal?.addEventListener('abort', abortFromCaller, { once: true });
   return {
     signal: controller.signal,
     run<T>(promise: Promise<T>): Promise<T> {
       return Promise.race([promise, timeoutPromise]) as Promise<T>;
     },
     clear() {
+      externalSignal?.removeEventListener('abort', abortFromCaller);
       controller.abort();
     },
   };
 }
 
-async function runWithOperationTimeout<T>(runner: (signal: AbortSignal) => Promise<T>, timeoutMs = AI_REQUEST_TIMEOUT_MS): Promise<T> {
-  const timeout = createOperationTimeout(timeoutMs);
+async function runWithOperationTimeout<T>(runner: (signal: AbortSignal) => Promise<T>, timeoutMs = AI_REQUEST_TIMEOUT_MS, externalSignal?: AbortSignal): Promise<T> {
+  const timeout = createOperationTimeout(timeoutMs, externalSignal);
   try {
     return await timeout.run(runner(timeout.signal));
   } finally {
@@ -184,6 +187,9 @@ function trackAiRequest(app: any, config: any, payload: any): void {
       const imageConfig = config.image_model || {};
       const requestType = payload.ai_request_type || '';
       const tokenUsage = normalizeTokenUsage(payload.usage);
+      if (requestType !== 'image') {
+        recordTextTokenUsage(tokenUsage);
+      }
       const modelProvider = requestType === 'image' ? imageConfig.provider || '' : config.text_model_provider || '';
       const modelBaseUrl = requestType === 'image' ? imageConfig.base_url || '' : config.base_url || '';
       const modelEndpointHost = normalizeAnalyticsEndpointHost(modelBaseUrl);
@@ -375,7 +381,7 @@ function formatJsonIssues(error: any): string[] {
   return [error?.message || String(error || '字段校验失败')];
 }
 
-function buildJsonRepairMessages(invalidContent: any, issues: string[], targetDescription: any): any[] {
+function buildJsonRepairMessages(invalidContent: any, issues: string[], targetDescription: any, originalMessages: any[] = []): any[] {
   const issueLines = (issues || []).map((item, index) => `${index + 1}. ${item}`).join('\n');
   return [
     { role: 'system', content: `你是一个严格的 JSON 修复助手。请根据给出的原始内容和校验问题，修复现有结果。
@@ -386,7 +392,9 @@ function buildJsonRepairMessages(invalidContent: any, issues: string[], targetDe
 3. 若缺少必填字段，应结合现有上下文补齐合理内容，不要用空字符串敷衍
 4. 若存在多余说明、代码块包裹、字段名错误、children 结构不规范或顶层包裹错误，应修正为合法 JSON
 5. 必须修复 JSON 字符串中的非法反斜杠转义，例如将 1\\. 改为 1.，或将必须保留的反斜杠写成 \\\\
-6. 只返回修复后的完整 JSON，不要输出任何解释` },
+6. 只返回修复后的完整 JSON，不要输出任何解释
+7. 原结果为空或缺少实质内容时，必须重新依据下方原始资料和结构要求提取，不得编造资料中不存在的内容` },
+    ...originalMessages,
     { role: 'user', content: `目标结果类型：${targetDescription}` },
     { role: 'user', content: `当前校验问题：\n${issueLines}` },
     { role: 'user', content: `待修复内容：\n\`\`\`json\n${String(invalidContent || '').slice(0, 60000)}\n\`\`\`` },
@@ -634,7 +642,7 @@ async function chatWithConfig(app: any, config: any, request: any): Promise<stri
         requestBody = createChatRequestBody(config, request, { omitResponseFormat: true, stream: requestMode === 'stream' });
         return requestTextAi(app, config, requestBody, { signal, requestMode });
       }
-    }, timeoutMs));
+    }, timeoutMs, request.signal));
 
     responseData = result.responseData;
     recordTextTokenStats(config, result.usage);
@@ -673,14 +681,20 @@ async function chatWithConfig(app: any, config: any, request: any): Promise<stri
 
 // ---------- requestJson（带重试 + 修复） ----------
 
-async function repairJsonResponse(app: any, config: any, invalidContent: any, issues: string[], temperature: number, responseFormat: any, progressCallback: any, progressLabel: string, repairMessagesBuilder: any, logTitle: string, chat = chatWithConfig): Promise<string> {
+async function repairJsonResponse(app: any, config: any, invalidContent: any, issues: string[], temperature: number, responseFormat: any, progressCallback: any, progressLabel: string, repairMessagesBuilder: any, logTitle: string, chat = chatWithConfig, signal?: AbortSignal): Promise<string> {
   await emitProgress(progressCallback, `${progressLabel}格式校验失败，正在基于当前结果进行修复。`);
   return chat(app, config, {
     messages: repairMessagesBuilder ? repairMessagesBuilder({ invalidContent, issues, progressLabel }) : buildJsonRepairMessages(invalidContent, issues, progressLabel),
     temperature,
     response_format: responseFormat,
     logTitle: logTitle ? `${logTitle}修复` : `${progressLabel}修复`,
+    signal,
   });
+}
+
+function isUpstreamRequestFailure(error: any): boolean {
+  return Boolean(error?.isAiRequestError || Number(error?.status || error?.statusCode) >= 400
+    || error?.code === 'AI_QUEUE_SCOPE_PAUSED' || isRetryableAiRequestError(error));
 }
 
 async function parseOrRepairJsonResponseWithConfig(app: any, config: any, request: any, content: any, chat = chatWithConfig): Promise<any> {
@@ -704,19 +718,21 @@ async function parseOrRepairJsonResponseWithConfig(app: any, config: any, reques
     const issues = formatJsonIssues(error);
     const repairMessages = request.repairMessagesBuilder
       ? request.repairMessagesBuilder({ invalidContent: content, issues, progressLabel })
-      : buildJsonRepairMessages(content, issues, progressLabel);
+      : buildJsonRepairMessages(content, issues, progressLabel, request.messages);
     const repairId = reporter && traceId
       ? await reporter.startAttempt(traceId, diagnosticRequestMeta({ messages: repairMessages }, 'repair', 1))
       : undefined;
     let repairedContent: any;
     try {
-      repairedContent = await repairJsonResponse(app, config, content, issues, temperature, responseFormat, request.progressCallback, progressLabel, () => repairMessages, logTitle, chat);
+      repairedContent = await repairJsonResponse(app, config, content, issues, temperature, responseFormat, request.progressCallback, progressLabel, () => repairMessages, logTitle, chat, request.signal);
       const value = await processDiagnosticJson(request, repairedContent, repairId);
       if (reporter && repairId) await reporter.completeAttempt(repairId, { responseChars: String(repairedContent ?? '').length, responseShape: summarizeResponseShape(value) });
       return value;
     } catch (repairError: any) {
-      const repairIssue = repairError.diagnosticIssue || classifyDiagnosticError(repairError, 'repair');
+      const requestFailed = isUpstreamRequestFailure(repairError);
+      const repairIssue = repairError.diagnosticIssue || classifyDiagnosticError(repairError, requestFailed ? 'request' : 'repair');
       if (reporter && repairId && traceId) await reporter.failAttempt(traceId, repairId, repairIssue, repairedContent ?? repairError?.raw_response_body);
+      if (requestFailed) throw attachDiagnosticError(repairError, request, repairIssue);
       throw attachDiagnosticError(new Error(failureMessage), request, repairIssue);
     }
   }
@@ -745,7 +761,7 @@ async function collectJsonResponseWithConfig(app: any, config: any, request: any
     try {
       content = await chat(app, config, {
         messages: request.messages, temperature, response_format: responseFormat,
-        timeout_ms: request.timeout_ms, timeout_message: request.timeout_message, logTitle,
+        timeout_ms: request.timeout_ms, timeout_message: request.timeout_message, logTitle, signal: request.signal,
       });
     } catch (requestError: any) {
       const requestIssue = classifyDiagnosticError(requestError, 'request');
@@ -764,21 +780,23 @@ async function collectJsonResponseWithConfig(app: any, config: any, request: any
       const issues = formatJsonIssues(error);
       const repairMessages = request.repairMessagesBuilder
         ? request.repairMessagesBuilder({ invalidContent: content, issues, progressLabel })
-        : buildJsonRepairMessages(content, issues, progressLabel);
+        : buildJsonRepairMessages(content, issues, progressLabel, request.messages);
       const repairId = reporter && traceId
         ? await reporter.startAttempt(traceId, diagnosticRequestMeta({ messages: repairMessages }, 'repair', attempt + 1))
         : undefined;
       let repairedContent: any;
       try {
-        repairedContent = await repairJsonResponse(app, config, content, issues, temperature, responseFormat, request.progressCallback, progressLabel, () => repairMessages, logTitle, chat);
+        repairedContent = await repairJsonResponse(app, config, content, issues, temperature, responseFormat, request.progressCallback, progressLabel, () => repairMessages, logTitle, chat, request.signal);
         if (reporter && repairId) await reporter.recordAttemptStage(repairId, 'response', { responseChars: String(repairedContent ?? '').length });
         const value = await processDiagnosticJson(request, repairedContent, repairId);
         if (reporter && repairId) await reporter.completeAttempt(repairId, { responseChars: String(repairedContent ?? '').length, responseShape: summarizeResponseShape(value) });
         return value;
       } catch (repairError: any) {
         lastError = repairError;
-        const repairIssue = repairError.diagnosticIssue || classifyDiagnosticError(repairError, 'repair');
+        const requestFailed = isUpstreamRequestFailure(repairError);
+        const repairIssue = repairError.diagnosticIssue || classifyDiagnosticError(repairError, requestFailed ? 'request' : 'repair');
         if (reporter && repairId && traceId) await reporter.failAttempt(traceId, repairId, repairIssue, repairedContent ?? repairError?.raw_response_body);
+        if (requestFailed) throw attachDiagnosticError(repairError, request, repairIssue);
         if (attempt === maxRetries) {
           await emitProgress(request.progressCallback, `${progressLabel}连续 ${totalAttempts} 次校验失败。`);
           throw attachDiagnosticError(new Error(failureMessage), request, repairIssue);
@@ -909,7 +927,7 @@ function getOpenAICompatibleImageFailureMessage(responseData: any, fallbackMessa
 
 async function testOpenAICompatibleImageModel(app: any, config: any, provider: string): Promise<any> {
   const imageConfig = config.image_model || {};
-  const meta = OPENAI_IMAGE_PROVIDER_META[provider] || OPENAI_IMAGE_PROVIDER_META.volcengine;
+  const meta = OPENAI_IMAGE_PROVIDER_META[provider] || OPENAI_IMAGE_PROVIDER_META.aliyun;
   let responseData: any = null;
   let analyticsTracked = false;
   if (!imageConfig.api_key) throw new Error(`请先填写${meta.label} API Key`);
@@ -1053,11 +1071,8 @@ async function testGoogleImageModel(app: any, config: any): Promise<any> {
 
 async function testImageModelWithConfig(app: any, config: any): Promise<any> {
   const provider = config.image_model?.provider;
-  if (provider === 'jinlong' || provider === 'volcengine' || provider === 'agnes' || provider === 'custom') {
+  if (provider === 'aliyun' || provider === 'custom') {
     return testOpenAICompatibleImageModel(app, config, provider);
-  }
-  if (provider === 'google-ai-studio') {
-    return testGoogleImageModel(app, config);
   }
   throw new Error('当前服务商暂不支持测试');
 }
@@ -1094,22 +1109,22 @@ export function getAiService(): AiService {
     return String(request?.queueScopeId || request?.queue_scope_id || '').trim();
   }
 
-  function enqueueTextRequest(request: any, runner: (ctx: { attempt: number; maxAttempts: number }) => Promise<any>): Promise<any> {
+  function enqueueTextRequest(request: any, runner: (ctx: { attempt: number; maxAttempts: number; signal: AbortSignal }) => Promise<any>): Promise<any> {
     return textRequestQueue.enqueue(runner, { scopeId: getQueueScopeId(request) });
   }
 
   singleton = {
     async chat(config: any, request: any): Promise<string> {
-      return enqueueTextRequest(request, async () => chatWithConfig(STUB_APP, config, request));
+      return enqueueTextRequest(request, async ({ signal }) => chatWithConfig(STUB_APP, config, { ...request, signal }));
     },
     async requestJson(config: any, request: any): Promise<any> {
-      return enqueueTextRequest(request, async () => collectJsonResponseWithConfig(STUB_APP, config, request));
+      return enqueueTextRequest(request, async ({ signal }) => collectJsonResponseWithConfig(STUB_APP, config, { ...request, signal }));
     },
     async collectJsonResponse(config: any, request: any): Promise<any> {
-      return enqueueTextRequest(request, async () => collectJsonResponseWithConfig(STUB_APP, config, request));
+      return enqueueTextRequest(request, async ({ signal }) => collectJsonResponseWithConfig(STUB_APP, config, { ...request, signal }));
     },
     async parseJsonResponseContent(config: any, request: any, content: any): Promise<any> {
-      return enqueueTextRequest(request, async () => parseOrRepairJsonResponseWithConfig(STUB_APP, config, request, content));
+      return enqueueTextRequest(request, async ({ signal }) => parseOrRepairJsonResponseWithConfig(STUB_APP, config, { ...request, signal }, content));
     },
     async listModels(config: any): Promise<{ success: boolean; message: string; models: string[] }> {
       return listModelsWithConfig(config);

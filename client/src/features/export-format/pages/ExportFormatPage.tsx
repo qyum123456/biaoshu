@@ -1,6 +1,7 @@
-﻿import * as Dialog from '@radix-ui/react-dialog';
+import * as Dialog from '@radix-ui/react-dialog';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { FloatingToolbar, useToast } from '../../../shared/ui';
+import MarkdownRenderer from '../../../shared/ui/MarkdownRenderer';
 import { useAuth } from '../../../shared/api/auth';
 import type { FloatingToolbarGroup } from '../../../shared/ui';
 import type {
@@ -299,6 +300,10 @@ function ExportFormatPage({ mode = 'create', templateId = null, onBack }: Export
   const [config, setConfig] = useState<ExportFormatConfig>(() => createDefaultExportFormat());
   const [savedConfig, setSavedConfig] = useState<ExportFormatConfig | null>(null);
   const [currentTemplateId, setCurrentTemplateId] = useState<string | null>(templateId);
+  const [templateFile, setTemplateFile] = useState<File | null>(null);
+  const [templateFileName, setTemplateFileName] = useState<string | null>(null);
+  const [savePhase, setSavePhase] = useState('');
+  const [saving, setSaving] = useState(false);
   const [selectedLayoutPresetId, setSelectedLayoutPresetId] = useState('');
   const [selectedThemePresetId, setSelectedThemePresetId] = useState('');
   const [expandedHeadings, setExpandedHeadings] = useState<Set<number>>(new Set([0, 1]));
@@ -340,6 +345,8 @@ function ExportFormatPage({ mode = 'create', templateId = null, onBack }: Export
           if (cancelled) return;
           const nextConfig = withExportFormatDefaults(template.config);
           setCurrentTemplateId(template.template_id);
+          setTemplateFileName(template.template_file_name || null);
+          setTemplateFile(null);
           setConfig(nextConfig);
           setSavedConfig(nextConfig);
           setSelectedLayoutPresetId('');
@@ -350,6 +357,8 @@ function ExportFormatPage({ mode = 'create', templateId = null, onBack }: Export
         const defaultConfig = createDefaultExportFormat();
         if (cancelled) return;
         setCurrentTemplateId(null);
+        setTemplateFileName(null);
+        setTemplateFile(null);
         setConfig(defaultConfig);
         setSavedConfig(null);
         setSelectedLayoutPresetId('');
@@ -366,7 +375,7 @@ function ExportFormatPage({ mode = 'create', templateId = null, onBack }: Export
     return () => { cancelled = true; };
   }, [mode, showToast, templateId]);
 
-  const isDirty = useMemo(() => !savedConfig || JSON.stringify(config) !== JSON.stringify(savedConfig), [config, savedConfig]);
+  const isDirty = useMemo(() => Boolean(templateFile) || !savedConfig || JSON.stringify(config) !== JSON.stringify(savedConfig), [config, savedConfig, templateFile]);
   const previewStyle = useMemo<CSSProperties>(() => buildExportFormatCssVars(config), [config]);
   const fontOptions = useMemo(() => mergeFontOptions(FONT_OPTIONS, collectConfigFonts(config), systemFonts), [config, systemFonts]);
 
@@ -434,12 +443,15 @@ function ExportFormatPage({ mode = 'create', templateId = null, onBack }: Export
   }, []);
 
   const handleSave = useCallback(async () => {
+    if (saving) return;
     const templateName = config.template_name.trim();
     if (!templateName) {
       showToast('请先填写模板名称', 'info');
       return;
     }
 
+    setSaving(true);
+    setSavePhase(templateFile ? '正在上传并解析模板…' : '正在保存配置…');
     try {
       const nextConfig = templateName === config.template_name ? config : { ...config, template_name: templateName };
       const template = currentTemplateId
@@ -451,11 +463,25 @@ function ExportFormatPage({ mode = 'create', templateId = null, onBack }: Export
       setCurrentTemplateId(template.template_id);
       setConfig(template.config);
       setSavedConfig(template.config);
-      showToast(currentTemplateId ? '模板已保存' : '模板已创建', 'success');
+      if (templateFile) {
+        setSavePhase('正在按文件解析设置处理模板…');
+        const uploaded = await window.yibiao?.templates.uploadFile(template.template_id, templateFile);
+        if (!uploaded) throw new Error('模板配置已保存，但 Word 模板文件上传失败');
+        setConfig(uploaded.config);
+        setSavedConfig(uploaded.config);
+        setTemplateFileName(uploaded.template_file_name || templateFile.name);
+        setTemplateFile(null);
+        showToast('模板配置和 Word 模板文件已保存', 'success');
+      } else {
+        showToast(currentTemplateId ? '模板已保存' : '模板已创建', 'success');
+      }
     } catch (error) {
       showToast(`保存失败：${error instanceof Error ? error.message : '未知错误'}`, 'error');
+    } finally {
+      setSaving(false);
+      setSavePhase('');
     }
-  }, [config, currentTemplateId, showToast, isAdmin, isShared]);
+  }, [config, currentTemplateId, saving, showToast, isAdmin, isShared, templateFile]);
 
   const handleResetDefault = useCallback(() => {
     if (selectedLayoutPresetId || selectedThemePresetId) {
@@ -612,13 +638,13 @@ function ExportFormatPage({ mode = 'create', templateId = null, onBack }: Export
         {
           id: 'template-save-state',
           actions: [
-            { id: 'save-indicator', label: '未保存', variant: 'ghost', disabled: true, onClick: () => {} },
+            { id: 'save-indicator', label: saving ? savePhase : '未保存', variant: 'ghost', disabled: true, onClick: () => {} },
           ],
         },
         {
           id: 'template-save',
           actions: [
-            { id: 'save', label: '保存配置', variant: 'primary', onClick: handleSave },
+            { id: 'save', label: saving ? '处理中…' : '保存配置', variant: 'primary', disabled: saving, onClick: handleSave },
           ],
         },
       ]
@@ -704,6 +730,14 @@ function ExportFormatPage({ mode = 'create', templateId = null, onBack }: Export
         <label className="settings-row">
           <div className="settings-row-copy"><strong>模板名称</strong></div>
           <input type="text" value={config.template_name} onChange={(event) => updateTemplate({ template_name: event.target.value })} />
+        </label>
+        <label className="settings-row">
+          <div className="settings-row-copy"><strong>上传 Word 模板</strong><span>保存模板后可在导出 Word 时选择；仅支持 .docx，最大 50MB。</span></div>
+          <div>
+            <input type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" onChange={(event) => setTemplateFile(event.target.files?.[0] || null)} />
+            <small>{templateFile?.name || templateFileName || '尚未上传'}</small>
+            {savePhase ? <small role="status">{savePhase}</small> : null}
+          </div>
         </label>
         {isAdmin && mode !== 'edit' ? (
           <label className="settings-row">
@@ -1348,6 +1382,8 @@ export function TemplatePreview({ config, previewStyle }: { config: ExportFormat
   const [viewportSize, setViewportSize] = useState<PreviewViewportSize>({ width: 0, height: 0 });
   const [paginationMetrics, setPaginationMetrics] = useState<PreviewPaginationMetrics>({ bodyHeight: 0, blockHeights: {} });
   const paperSize = useMemo(() => getPreviewPaperSize(config), [config.page.orientation, config.page.paper_size]);
+  const parsedMarkdown = String(config.template_preview?.markdown || '').trim();
+  const hasParsedMarkdown = Boolean(parsedMarkdown);
   const footerText = config.page.footer_enabled ? config.page.footer_text.trim() : '';
   const showFooterArea = Boolean(footerText) || config.page.page_number_enabled;
   const previewScale = useMemo(() => {
@@ -1363,12 +1399,13 @@ export function TemplatePreview({ config, previewStyle }: { config: ExportFormat
   }), [paperSize.widthPx, previewScale]);
   const pageShellStyle = useMemo<CSSProperties>(() => ({
     width: `${paperSize.widthPx * previewScale}px`,
-    height: `${paperSize.heightPx * previewScale}px`,
-  }), [paperSize.heightPx, paperSize.widthPx, previewScale]);
+    height: hasParsedMarkdown ? 'auto' : `${paperSize.heightPx * previewScale}px`,
+  }), [hasParsedMarkdown, paperSize.heightPx, paperSize.widthPx, previewScale]);
   const paperStyle = useMemo<CSSProperties>(() => ({
     ...previewStyle,
     transform: `scale(${previewScale})`,
-  }), [previewScale, previewStyle]);
+    ...(hasParsedMarkdown ? { height: 'auto', minHeight: `${paperSize.heightPx}px`, aspectRatio: 'auto', overflow: 'visible' } : {}),
+  }), [hasParsedMarkdown, paperSize.heightPx, previewScale, previewStyle]);
 
   const renderPageHeader = () => (
     config.page.header_enabled && config.page.header_text.trim() ? (
@@ -1450,6 +1487,71 @@ export function TemplatePreview({ config, previewStyle }: { config: ExportFormat
   };
 
   const previewBlocks = useMemo<PreviewBlock[]>(() => {
+    if (hasParsedMarkdown) {
+      return [{
+        id: 'template-preview-markdown',
+        fallbackHeight: Math.max(240, paperSize.heightPx),
+        content: (
+          <div className="export-template-imported-markdown">
+            <MarkdownRenderer allowRawHtml>{parsedMarkdown}</MarkdownRenderer>
+          </div>
+        ),
+      }];
+    }
+
+    const importedBlocks = config.template_preview?.blocks || [];
+    if (config.template_preview) {
+      if (importedBlocks.length === 0) {
+        return [{
+          id: 'template-preview-empty',
+          fallbackHeight: 90,
+          content: renderPreviewContentRow(<p>已上传 Word 模板，但没有检测到可预览的正文文字。当前页面仍会展示排版样式。</p>),
+        }];
+      }
+
+      return importedBlocks.map((block, index) => {
+        const text = String(block.text || '').trim();
+        const level = Math.min(6, Math.max(1, Number(block.level) || 1)) as 1 | 2 | 3 | 4 | 5 | 6;
+        if (block.kind === 'table') {
+          const rows = Array.isArray(block.rows) ? block.rows : [];
+          return {
+            id: `template-preview-table-${index}`,
+            fallbackHeight: Math.max(80, rows.length * 42),
+            content: renderPreviewContentRow(
+              <table>
+                <tbody>
+                  {rows.map((row, rowIndex) => (
+                    <tr key={rowIndex}>
+                      {row.map((cell, cellIndex) => rowIndex === 0
+                        ? <th key={cellIndex}>{cell}</th>
+                        : <td key={cellIndex}>{cell}</td>)}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>,
+            ),
+          };
+        }
+        if (block.kind === 'heading') {
+          const HeadingTag = `h${level}` as 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6';
+          return {
+            id: `template-preview-heading-${index}`,
+            fallbackHeight: Math.max(32, 62 - level * 4),
+            content: (
+              <div className={`export-template-chapter-heading-row is-level-${level}`}>
+                <HeadingTag>{text}</HeadingTag>
+              </div>
+            ),
+          };
+        }
+        return {
+          id: `template-preview-paragraph-${index}`,
+          fallbackHeight: 72,
+          content: renderPreviewContentRow(<p>{text}</p>),
+        };
+      });
+    }
+
     const serviceTable = (
       <table>
         <thead>
@@ -1554,7 +1656,7 @@ export function TemplatePreview({ config, previewStyle }: { config: ExportFormat
       { id: 'p-10', fallbackHeight: 72, content: <p>通过交付检查、过程复盘和服务评价，持续优化运维质量和响应效率。</p> },
       { id: 'table-2', fallbackHeight: 130, content: serviceTable },
     ];
-  }, [config]);
+  }, [config, hasParsedMarkdown, paperSize.heightPx, parsedMarkdown]);
 
   useEffect(() => {
     const node = measureRef.current;
@@ -1595,6 +1697,8 @@ export function TemplatePreview({ config, previewStyle }: { config: ExportFormat
   }, [previewBlocks, previewStyle, showFooterArea]);
 
   const previewPages = useMemo(() => {
+    if (hasParsedMarkdown) return [previewBlocks];
+
     const bodyHeight = paginationMetrics.bodyHeight || Math.max(240, Math.round(paperSize.heightPx * 0.68));
     const pages: PreviewBlock[][] = [[]];
     let usedHeight = 0;
@@ -1616,7 +1720,7 @@ export function TemplatePreview({ config, previewStyle }: { config: ExportFormat
     });
 
     return pages.filter((page) => page.length > 0);
-  }, [paginationMetrics.blockHeights, paginationMetrics.bodyHeight, paperSize.heightPx, previewBlocks]);
+  }, [hasParsedMarkdown, paginationMetrics.blockHeights, paginationMetrics.bodyHeight, paperSize.heightPx, previewBlocks]);
 
   const renderPreviewBlock = (block: PreviewBlock, measure = false) => (
     <div key={block.id} className="export-template-preview-block" data-preview-block-id={measure ? block.id : undefined}>
@@ -1633,7 +1737,10 @@ export function TemplatePreview({ config, previewStyle }: { config: ExportFormat
               <div key={pageIndex} className="export-template-preview-page-shell" style={pageShellStyle}>
                 <div className="export-format-paper export-format-preview-content export-template-preview-paper" style={paperStyle}>
                   {renderPageHeader()}
-                  <div className="export-template-page-body">
+                  <div
+                    className={`export-template-page-body${hasParsedMarkdown ? ' is-imported-template' : ''}`}
+                    style={hasParsedMarkdown ? { display: 'block', minHeight: 'auto', overflow: 'visible' } : undefined}
+                  >
                     {page.map((block) => renderPreviewBlock(block))}
                   </div>
                   {renderPageFooter(pageIndex)}

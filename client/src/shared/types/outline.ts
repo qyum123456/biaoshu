@@ -8,6 +8,7 @@ export interface OutlineItem {
   outlineAttribute?: OutlineRootAttribute;
   contentMode?: OutlineContentMode;
   contentModeNote?: string;
+  hiddenFromOutline?: boolean;
   isMirror?: boolean;
   mirrorSourceText?: string;
   children?: OutlineItem[];

@@ -1,21 +1,20 @@
 // 移植自 client/electron/services/globalFactsTask.cjs（行 1-776，剥离 orchestration）。
-// 全局事实变量生成的共享基础设施：system prompt、分段切分、4 类 prompt（招标分段抽取/合并、
-// 知识库分段补充/合并、原方案分段补充/合并、最终整理）、normalize/validate、批次归并。
+// 全局事实变量生成的共享基础设施：system prompt、分段切分、招标分段抽取/合并、
+// 原方案分段补充/合并、最终整理、normalize/validate 和批次归并。
 // 被 runner #60（global-facts-generation）独占使用。
 //
-// 4 步流水线（桌面 runGlobalFactsTask）：
+// 3 步流水线（桌面 runGlobalFactsTask）：
 //   1) 招标文件分段抽取 → 多段 groups → 批次合并成一份 groups（22→48%）
-//   2) 知识库分段补充 → 多段 patches → 批次合并 patches → 应用到 groups（48→66%）
-//   3) 原方案分段补充（仅 existing-plan-expansion 工作流，66→86%）
-//   4) 最终整理 → review 一次产出最终 groups（86→100%）
+//   2) 原方案分段补充（仅 existing-plan-expansion 工作流，48→86%）
+//   3) 最终整理 → review 一次产出最终 groups（86→100%）
 //
 // 适配点（桌面→web）：
 //  - collectJson 走 aiService.collectJsonResponse，web 已完整支持 normalizer/validator/
 //    progressCallback/repairMessagesBuilder（ai/service.ts:648 collectJsonResponseWithConfig）。
 //  - log 改 async（web 每条进度都持久+广播）；helpers 内所有 log 调用都 await。
-//  - loadKnowledgeItems 改 async：web knowledgeBaseService.readItems 是 Promise（桌面同步）。
 import { splitUserTextByContextLimit } from '../../document/userTextSplitter';
 import type { DesktopAiService } from '../types';
+import * as cheerio from 'cheerio';
 
 const DEFAULT_CONTEXT_LENGTH_LIMIT = 400000;
 const GLOBAL_FACTS_CONTEXT_LIMIT_RATIO = 0.8;
@@ -52,18 +51,6 @@ export interface TextSegment {
   total: number;
   content: string;
 }
-export interface KnowledgeItem {
-  id: string;
-  title: string;
-  resume: string;
-  content: string;
-}
-export interface KnowledgeSegment {
-  index: number;
-  total: number;
-  content: string;
-  itemCount: number;
-}
 export interface GroupSegmentResult {
   index: number;
   total: number;
@@ -78,7 +65,6 @@ export interface BaseContext {
   projectOverview: string;
   outlineData: { outline?: unknown[] } | null;
   bidAnalysisFactsText: string;
-  knowledgeItems: KnowledgeItem[];
   sectionHint: string;
   isExpansionWorkflow: boolean;
 }
@@ -89,6 +75,64 @@ export type LogFn = (message: string, progress?: number) => Promise<void>;
 
 function singleLine(value: unknown): string {
   return String(value || '').replace(/\s+/g, ' ').trim();
+}
+
+const SCORING_FACT_PATTERN = /(?:评分|评标|评审|评分标准|评标标准|评审标准|分值|满分|得分|加分|扣分|每提前|每延迟)/;
+const DURATION_VALUE_PATTERN = /(?:\d|合同|签订|中标|完成|交付|提供|持续|按期|日历天|工作日|个月|季度|年|天)/;
+
+function htmlToFactText(value: string): string {
+  if (!/<[a-z/][^>]*>/i.test(value)) return value;
+  const $ = cheerio.load(value, {}, false);
+  $('script,style').remove();
+  $('br').replaceWith(() => '\n');
+  $('td,th').each((_, element) => { $(element).append('\n'); });
+  $('tr').each((_, element) => { $(element).append('\n'); });
+  return $.root().text().replace(/\u00a0/g, ' ');
+}
+
+function splitFactLines(value: unknown): string[] {
+  return htmlToFactText(String(value || ''))
+    .split(/\r?\n|(?<=[。！？；;])/u)
+    .map((line) => singleLine(line))
+    .filter(Boolean);
+}
+
+function isScoringFactLine(value: unknown): boolean {
+  return SCORING_FACT_PATTERN.test(singleLine(value));
+}
+
+function sanitizeFactContent(value: unknown): string {
+  const lines = splitFactLines(value)
+    .filter((line) => !isScoringFactLine(line))
+    .map((line) => line.replace(/^[-*]\s*/, '').trim())
+    .filter(Boolean);
+  return [...new Set(lines)].join('\n');
+}
+
+function extractDurationEvidence(source: unknown): string[] {
+  const lines = splitFactLines(source);
+  const evidence: string[] = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!DURATION_FACT_PATTERN.test(line)) continue;
+    let candidate = line;
+    if (!DURATION_VALUE_PATTERN.test(line) && lines[index + 1] && !isScoringFactLine(lines[index + 1])) {
+      candidate = `${line}：${lines[index + 1]}`;
+    }
+    // 只有字段名、且后面紧跟评分规则时，不算可用期限证据。
+    if (!DURATION_VALUE_PATTERN.test(candidate)) continue;
+    if (isScoringFactLine(candidate)) continue;
+    evidence.push(candidate.slice(0, 800));
+  }
+  return [...new Set(evidence)].slice(0, 3);
+}
+
+function hasUsableDurationFact(value: unknown): boolean {
+  return splitFactLines(value).some((line) => (
+    DURATION_FACT_PATTERN.test(line)
+    && DURATION_VALUE_PATTERN.test(line)
+    && !isScoringFactLine(line)
+  ));
 }
 function normalizePositiveInteger(value: unknown, fallback: number): number {
   const number = Number(value);
@@ -151,7 +195,7 @@ export function normalizeGlobalFactsResponse(value: unknown): { groups: GlobalFa
   const groups = (rawGroups as Array<Record<string, unknown>>).map((group, index) => {
     const title = singleLine(group?.title || group?.name || group?.category || group?.label);
     const rawContent = group?.content ?? group?.markdown ?? group?.facts ?? group?.items ?? group?.details ?? group?.description;
-    const content = valueToMarkdown(rawContent);
+    const content = sanitizeFactContent(valueToMarkdown(rawContent));
     if (!title || !content) return null;
     const id = ensureUniqueId(normalizeFactId(group?.id || group?.group_id || group?.key || title, index), used);
     return { id, title, content } as GlobalFactGroup;
@@ -170,7 +214,27 @@ export function validateGlobalFactsResponse(value: { groups?: GlobalFactGroup[] 
 }
 
 export function sourceRequiresDurationFact(sourceText: unknown): boolean {
-  return /(?:工期|服务期限?|履约期限|合同期限|项目周期|建设周期|实施周期|运维期|交货时间|交付时间|完成期限)/.test(String(sourceText || ''));
+  return extractDurationEvidence(sourceText).length > 0;
+}
+
+const DURATION_FACT_PATTERN = /(?:\u5de5\u671f|\u670d\u52a1\u671f\u9650?|\u5c65\u7ea6\u671f\u9650|\u5408\u540c\u671f\u9650|\u9879\u76ee\u5468\u671f|\u5efa\u8bbe\u5468\u671f|\u5b9e\u65bd\u5468\u671f|\u8fd0\u7ef4\u671f\u9650|\u4ea4\u8d27\u65f6\u95f4|\u4ea4\u4ed8\u65f6\u95f4|\u5b8c\u6210\u671f\u9650)/;
+
+export function ensureGlobalFactsDuration(
+  groups: GlobalFactGroup[],
+  sourceText: unknown,
+): { groups: GlobalFactGroup[]; added: boolean } {
+  const source = String(sourceText || '');
+  if (!sourceRequiresDurationFact(source)) return { groups, added: false };
+  const joined = groups.map((group) => `${group.title}\n${group.content}`).join('\n');
+  if (hasUsableDurationFact(joined)) return { groups, added: false };
+
+  const sourceLines = extractDurationEvidence(source);
+  const content = sourceLines.length
+    ? sourceLines.map((line) => `- ${line.slice(0, 800)}`).join('\n')
+    : '- 招标文件提出了期限相关要求，但未能提取出明确期限值。具体以招标文件原文为准，禁止擅自编造。';
+  const usedIds = new Set(groups.map((group) => group.id));
+  const id = ensureUniqueId('duration_requirement', usedIds);
+  return { groups: [...groups, { id, title: '期限与服务安排', content }], added: true };
 }
 
 export function validateGlobalFactsMinimumQuality(
@@ -181,7 +245,7 @@ export function validateGlobalFactsMinimumQuality(
   const requireDuration = options.requireDuration ?? true;
   if (!requireDuration) return;
   const joined = groups.map((group) => `${group.title}\n${group.content}`).join('\n');
-  if (!/(?:工期|服务期限?|服务期|运维期|交货时间|交付时间)/.test(joined)) {
+  if (!hasUsableDurationFact(joined)) {
     throw new Error('全局事实结果缺少工期、服务期或交付时间相关变量');
   }
 }
@@ -215,7 +279,7 @@ export function mergeGlobalFactGroupsDeterministically(segmentResults: GroupSegm
         byKey.set(key, target);
       }
       const existing = new Set(target.content.split('\n').map((line) => line.trim()).filter(Boolean));
-      const additions = String(source.content || '').split('\n').map((line) => line.trim()).filter((line) => line && !existing.has(line));
+      const additions = sanitizeFactContent(source.content).split('\n').map((line) => line.trim()).filter((line) => line && !existing.has(line));
       target.content = [...existing, ...additions].join('\n');
     }
   }
@@ -250,7 +314,7 @@ export function normalizeGlobalFactsPatchResponse(value: unknown): { patches: Gl
             : [];
   const patches = (rawPatches as Array<Record<string, unknown>>).map((patch, index) => {
     const title = singleLine(patch?.title || patch?.group_title || patch?.target_group_title || patch?.name);
-    const content = valueToMarkdown(patch?.content ?? patch?.markdown ?? patch?.facts ?? patch?.items ?? patch?.details ?? patch?.description);
+    const content = sanitizeFactContent(valueToMarkdown(patch?.content ?? patch?.markdown ?? patch?.facts ?? patch?.items ?? patch?.details ?? patch?.description));
     if (!content) return null;
     const rawMode = singleLine(patch?.mode || patch?.operation || 'append').toLowerCase();
     const mode: GlobalFactPatch['mode'] = ['replace', 'prepend'].includes(rawMode) ? (rawMode as 'replace' | 'prepend') : 'append';
@@ -287,7 +351,7 @@ export function mergeGlobalFactPatches(groups: GlobalFactGroup[], patches: Globa
 
     if (targetIndex >= 0) {
       const current = nextGroups[targetIndex];
-      const patchContent = String(patch.content || '').trim();
+       const patchContent = sanitizeFactContent(patch.content);
       const currentContent = String(current.content || '').trim();
       nextGroups[targetIndex] = {
         ...current,
@@ -318,59 +382,6 @@ function formatOutlineForPrompt(items: unknown[], level = 1, lines: string[] = [
     if (Array.isArray(item?.children) && item.children.length) formatOutlineForPrompt(item.children as unknown[], level + 1, lines);
   }
   return lines.join('\n');
-}
-
-export function normalizeReferenceDocumentIds(storedPlan: Record<string, unknown> | null | undefined): string[] {
-  const raw = storedPlan?.referenceKnowledgeDocumentIds || [];
-  return Array.isArray(raw) ? [...new Set((raw as unknown[]).map((id) => String(id || '').trim()).filter(Boolean))] : [];
-}
-
-// 知识库 readItems 在 web 是 async（桌面同步），故本函数改 async；逐文档 await readItems。
-export async function loadKnowledgeItems(
-  knowledgeBaseService: { readItems?: (documentId: string) => Promise<Array<Record<string, unknown>> > } | null,
-  documentIds: string[],
-  log: LogFn,
-): Promise<KnowledgeItem[]> {
-  if (!documentIds.length) {
-    await log('未选择参考知识库，本次只基于招标文件、Step02 解析结果和目录预设关键信息。', 12);
-    return [];
-  }
-  if (!knowledgeBaseService?.readItems) {
-    await log('未找到知识库读取服务，本次不使用知识库条目。', 12);
-    return [];
-  }
-
-  const items: KnowledgeItem[] = [];
-  for (const documentId of documentIds) {
-    try {
-      const documentItems = await knowledgeBaseService.readItems(documentId);
-      for (const item of Array.isArray(documentItems) ? documentItems : []) {
-        const title = singleLine(item?.title);
-        const content = String(item?.content || '').trim();
-        if (!title || !content) continue;
-        items.push({
-          id: `${documentId}::${singleLine(item?.id)}`,
-          title,
-          resume: singleLine(item?.resume),
-          content,
-        });
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      await log(`读取知识库条目失败，已跳过文档 ${documentId}：${message}`, 12);
-    }
-  }
-  await log(items.length ? `已读取 ${items.length} 条知识库完整条目。` : '未读取到可用知识库完整条目。', 14);
-  return items;
-}
-
-function formatKnowledgeItemForPrompt(item: KnowledgeItem, index: number): string {
-  return `<knowledge_item index="${index + 1}" id="${singleLine(item?.id)}">
-标题：${singleLine(item?.title)}
-简介：${singleLine(item?.resume)}
-正文：
-${String(item?.content || '').trim()}
-</knowledge_item>`;
 }
 
 function formatBidAnalysisFactForPrompt(storedPlan: Record<string, unknown> | null | undefined, itemId: string, label: string): string {
@@ -409,34 +420,6 @@ function createTextSegments(text: string, aiService: DesktopAiService, fixedMess
   const parts = splitGlobalFactsSourceText(text, aiService, fixedMessages);
   return parts.map((content, index) => ({ index: index + 1, total: parts.length, content }));
 }
-function createKnowledgeItemSegments(knowledgeItems: KnowledgeItem[], aiService: DesktopAiService, fixedMessages: Array<{ role?: string; content?: string }>): KnowledgeSegment[] {
-  const segmentLimit = getGlobalFactsSegmentLimit(aiService, fixedMessages);
-  const blocks = (knowledgeItems || [])
-    .map((item, index) => formatKnowledgeItemForPrompt(item, index))
-    .filter((block) => block.trim());
-  const segments: KnowledgeSegment[] = [];
-  let current: string[] = [];
-  let currentLength = 0;
-
-  const flush = () => {
-    if (!current.length) return;
-    segments.push({ content: current.join('\n\n'), itemCount: current.length, index: 0, total: 0 });
-    current = [];
-    currentLength = 0;
-  };
-
-  for (const block of blocks) {
-    const nextLength = currentLength + block.length + (current.length ? 2 : 0);
-    if (current.length && nextLength > segmentLimit) {
-      flush();
-    }
-    current.push(block);
-    currentLength += block.length + (current.length > 1 ? 2 : 0);
-  }
-  flush();
-  return segments.map((segment, index) => ({ ...segment, index: index + 1, total: segments.length }));
-}
-
 function buildGlobalFactsLightContextMessages(context: BaseContext): Array<{ role: string; content: string }> {
   const messages: Array<{ role: string; content: string }> = [{ role: 'system', content: GLOBAL_FACTS_SYSTEM_PROMPT }];
   if (context.sectionHint) {
@@ -446,7 +429,6 @@ function buildGlobalFactsLightContextMessages(context: BaseContext): Array<{ rol
     { role: 'user', content: `项目概述：\n${String(context.projectOverview || '').trim() || '未提供'}` },
     { role: 'user', content: `Step02 关键解析结果：\n${context.bidAnalysisFactsText}` },
     { role: 'user', content: `已生成技术方案目录：\n${formatOutlineForPrompt(((context.outlineData as { outline?: unknown[] } | null)?.outline || []) as unknown[])}` },
-    { role: 'user', content: (context.knowledgeItems || []).length ? `用户已选择 ${(context.knowledgeItems || []).length} 条知识库条目；知识库正文将在独立分段步骤中处理。` : '用户未选择参考知识库。' },
   );
   return messages;
 }
@@ -520,29 +502,6 @@ function buildTenderSegmentMergeMessages(context: BaseContext & { segmentResults
 7. 仅编写技术方案部分，不要涉及商务报价或资格材料。
 8. 只返回 JSON。` },
     { role: 'user', content: buildGroupsJsonExample() },
-  ];
-}
-function buildKnowledgeSegmentPatchMessages(context: GroupContext & { knowledgeSegment: KnowledgeSegment }): Array<{ role: string; content: string }> {
-  const { knowledgeSegment, groups } = context;
-  return [
-    ...buildGlobalFactsLightContextMessages(context),
-    { role: 'user', content: `当前全局事实变量：\n${JSON.stringify(groups || [], null, 2)}` },
-    { role: 'user', content: `知识库完整条目分段 ${knowledgeSegment.index}/${knowledgeSegment.total}：\n${knowledgeSegment.content}` },
-    { role: 'user', content: `知识库全局事实补充任务：
-
-请基于当前知识库分段，判断是否需要补充或修正全局事实变量。
-
-要求：
-1. 只返回需要补充或替换的 patches，不要重新生成全部 groups。
-2. 只处理与项目概述、技术评分信息、目录和技术方案正文强相关，且能够沉淀为稳定方案事实的内容。
-3. 知识库内容如果只是通用要求、规范说明、写作建议或参考素材，不要原样补充为事实变量；只有能够转为本项目统一采用的事实、安排、承诺口径或技术设定时才返回 patch。
-4. 不要用知识库内容覆盖招标文件中的明确硬性要求；只有知识库提供更具体且不冲突的事实值时才补充。
-5. 如果补充内容属于已有大项，target_group_id 必须使用已有 id。
-6. 如果确实需要新增大项，提供 title 和 content。
-7. mode 只能是 append、prepend 或 replace；默认使用 append。
-8. 没有可补充内容时返回 {"patches":[]}。
-9. 只返回 JSON。` },
-    { role: 'user', content: buildPatchesJsonExample() },
   ];
 }
 function buildOriginalPlanSegmentPatchMessages(context: GroupContext & { originalPlanSegment: TextSegment }): Array<{ role: string; content: string }> {
@@ -630,6 +589,27 @@ async function waitAllOrThrow<T>(tasks: Array<Promise<T>>): Promise<T[]> {
   }
   return (results as PromiseFulfilledResult<T>[]).map((result) => result.value);
 }
+
+function getTaskConcurrency(aiService: DesktopAiService): number {
+  const config = typeof aiService?.getConfig === 'function' ? aiService.getConfig() : {};
+  return normalizePositiveInteger(config?.concurrency_limit, 1);
+}
+
+async function runWithConcurrency<T, R>(items: T[], concurrency: number, worker: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  const runWorker = async (): Promise<void> => {
+    while (true) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
+}
 function batchRenderedItems<T>(items: T[], renderItem: (item: T) => string, limit: number): T[][] {
   const batches: T[][] = [];
   let current: T[] = [];
@@ -693,10 +673,11 @@ async function mergeGroupResultsInBatches(params: {
 
     await log(`${sourceLabel}分段候选较多，正在分 ${batches.length} 批合并。`, progress);
     const first = await collectGroupMerge(aiService, context, batches[0], mergeMessagesBuilder, sourceLabel, log, progress, `-第${round}轮-第1批`);
-    const rest = await waitAllOrThrow(batches.slice(1).map((batch, index) => (
-      collectGroupMerge(aiService, context, batch, mergeMessagesBuilder, sourceLabel, log, progress, `-第${round}轮-第${index + 2}批`)
-    )));
-    const merged = [first, ...rest];
+        const rest = await runWithConcurrency(
+      batches.slice(1),
+      getTaskConcurrency(aiService),
+      (batch, index) => collectGroupMerge(aiService, context, batch, mergeMessagesBuilder, sourceLabel, log, progress, `-merge-batch-${round}-${index + 2}`),
+    );    const merged = [first, ...rest];
     const nextPending: GroupSegmentResult[] = merged.map((result, index) => ({ index: index + 1, total: merged.length, groups: result.groups || [] }));
     if (nextPending.length >= pending.length) {
       return collectGroupMerge(aiService, context, nextPending, mergeMessagesBuilder, sourceLabel, log, progress, `-第${round + 1}轮`);
@@ -743,10 +724,11 @@ async function mergePatchResultsInBatches(params: {
 
     await log(`${sourceLabel}分段补充项较多，正在分 ${batches.length} 批合并。`, progress);
     const first = await collectPatchMerge(aiService, context, batches[0], sourceLabel, log, progress, `-第${round}轮-第1批`);
-    const rest = await waitAllOrThrow(batches.slice(1).map((batch, index) => (
-      collectPatchMerge(aiService, context, batch, sourceLabel, log, progress, `-第${round}轮-第${index + 2}批`)
-    )));
-    const merged = [first, ...rest];
+        const rest = await runWithConcurrency(
+      batches.slice(1),
+      getTaskConcurrency(aiService),
+      (batch, index) => collectPatchMerge(aiService, context, batch, sourceLabel, log, progress, `-merge-batch-${round}-${index + 2}`),
+    );    const merged = [first, ...rest];
     const nextPending: PatchSegmentResult[] = merged.map((result, index) => ({ index: index + 1, total: merged.length, patches: result.patches || [] }));
     if (nextPending.length >= pending.length) {
       return collectPatchMerge(aiService, context, nextPending, sourceLabel, log, progress, `-第${round + 1}轮`);
@@ -797,7 +779,7 @@ async function runSegmentedGroupExtraction(params: {
 
   const firstResult = await runSegment(segments[0]);
   const remainingResults = segments.length > 1
-    ? await waitAllOrThrow(segments.slice(1).map((segment) => runSegment(segment)))
+    ? await runWithConcurrency(segments.slice(1), getTaskConcurrency(aiService), (segment) => runSegment(segment))
     : [];
   const segmentResults = [firstResult, ...remainingResults].sort((left, right) => left.index - right.index);
   const requireDuration = sourceRequiresDurationFact(sourceText);
@@ -839,7 +821,7 @@ export async function runTenderGlobalFactsExtraction(aiService: DesktopAiService
 async function runSegmentedPatchExtraction(params: {
   aiService: DesktopAiService;
   context: GroupContext;
-  segments: TextSegment[] | KnowledgeSegment[];
+  segments: TextSegment[];
   buildMessages: PatchMessagesBuilder;
   mergeSourceLabel: string;
   log: LogFn;
@@ -872,7 +854,7 @@ async function runSegmentedPatchExtraction(params: {
 
   const firstResult = await runSegment(segments[0] as TextSegment);
   const remainingResults = segments.length > 1
-    ? await waitAllOrThrow(segments.slice(1).map((segment) => runSegment(segment as TextSegment)))
+    ? await runWithConcurrency(segments.slice(1), getTaskConcurrency(aiService), (segment) => runSegment(segment as TextSegment))
     : [];
   const patchResults = [firstResult, ...remainingResults].sort((left, right) => left.index - right.index);
   const patchCount = patchResults.reduce((sum, result) => sum + (result.patches || []).length, 0);
@@ -880,23 +862,6 @@ async function runSegmentedPatchExtraction(params: {
 
   await log(`${mergeSourceLabel}分段补充完成，正在合并补充项。`, mergeProgress);
   return mergePatchResultsInBatches({ aiService, context, patchResults, sourceLabel: mergeSourceLabel, log, progress: mergeProgress });
-}
-
-export async function runKnowledgeGlobalFactPatches(aiService: DesktopAiService, context: GroupContext, knowledgeItems: KnowledgeItem[], log: LogFn): Promise<{ patches: GlobalFactPatch[] }> {
-  if (!knowledgeItems.length) return { patches: [] };
-  const fixedMessages = buildKnowledgeSegmentPatchMessages({ ...context, knowledgeSegment: { index: 999, total: 999, content: '', itemCount: 0 } });
-  const segments = createKnowledgeItemSegments(knowledgeItems, aiService, fixedMessages);
-  return runSegmentedPatchExtraction({
-    aiService,
-    context,
-    segments,
-    mergeSourceLabel: '知识库',
-    startProgress: 52,
-    segmentProgress: 58,
-    mergeProgress: 64,
-    buildMessages: ({ segment, ...rest }) => buildKnowledgeSegmentPatchMessages({ ...rest, knowledgeSegment: segment as KnowledgeSegment }),
-    log,
-  });
 }
 
 export async function runOriginalPlanGlobalFactPatches(aiService: DesktopAiService, context: GroupContext, originalPlanMarkdown: string, log: LogFn): Promise<{ patches: GlobalFactPatch[] }> {
@@ -930,5 +895,5 @@ export async function finalizeGlobalFacts(aiService: DesktopAiService, context: 
   return result;
 }
 
-// 供 runner orchestration 复用的格式化助手（normalizeReferenceDocumentIds/BaseContext/GroupContext 已在声明处 export）。
+// 供 runner orchestration 复用的格式化助手。
 export { formatBidAnalysisFactsForPrompt };

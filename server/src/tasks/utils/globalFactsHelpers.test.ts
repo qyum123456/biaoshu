@@ -5,6 +5,9 @@ import {
   validateGlobalFactsMinimumQuality,
   validateGlobalFactsSegmentResponse,
   buildGlobalFactsFromAnalysisContext,
+  ensureGlobalFactsDuration,
+  normalizeGlobalFactsResponse,
+  sourceRequiresDurationFact,
 } from './globalFactsHelpers';
 import * as globalFactsHelpers from './globalFactsHelpers';
 
@@ -63,4 +66,42 @@ test('detects only explicit overall duration labels', () => {
   assert.equal(detect('项目工期：合同签订后 30 日历天'), true);
   assert.equal(detect('资产及业务梳理一年内按需提供'), false);
   assert.equal(detect('中标之后三个工作日内到现场验证'), false);
+});
+
+test('adds a non-inventive duration fact when the tender requires one but the model omits it', () => {
+  const result = ensureGlobalFactsDuration(
+    [{ id: 'place', title: '项目地点', content: '- 地点：武汉。' }],
+    '项目名称：测试项目\n工期要求：合同签订后 30 日历天完成。',
+  );
+  assert.equal(result.added, true);
+  assert.equal(result.groups.length, 2);
+  assert.match(result.groups[1].content, /工期要求/);
+  assert.match(result.groups[1].content, /30 日历天/);
+});
+
+test('评分表中的交货时间不会被识别为期限事实', () => {
+  const source = '<table><tr><td>交货时间</td><td>满足招标文件要求的基础上每提前5天加1分，最多加2分。</td></tr></table>';
+  assert.equal(sourceRequiresDurationFact(source), false);
+  assert.equal(ensureGlobalFactsDuration([], source).added, false);
+});
+
+test('HTML交付时间表格只提取事实证据，不保留表格和评分规则', () => {
+  const source = '<table><tr><td>交货时间</td><td>合同签订后30个工作日交付。</td></tr></table>';
+  const result = ensureGlobalFactsDuration([], source);
+  assert.equal(result.added, true);
+  assert.match(result.groups[0].content, /合同签订后30个工作日交付/);
+  assert.doesNotMatch(result.groups[0].content, /<table|评分|加分/);
+});
+
+test('事实响应中的评分HTML会被清洗', () => {
+  const result = normalizeGlobalFactsResponse({
+    groups: [{
+      id: 'delivery',
+      title: '期限与服务安排',
+      content: '<table><tr><td>交货时间</td><td>合同签订后30个工作日交付。</td></tr><tr><td>评分标准</td><td>每提前5天加1分。</td></tr></table>',
+    }],
+  });
+  assert.equal(result.groups.length, 1);
+  assert.match(result.groups[0].content, /合同签订后30个工作日交付/);
+  assert.doesNotMatch(result.groups[0].content, /<table|评分标准|每提前/);
 });

@@ -8,7 +8,8 @@
 // 显式 no-op stub（见 installWebBridge 内「桌面专属降级 stub」段），而非留 undefined。
 // 仅 database 故意不装：WorkspaceDatabaseGate 在 !database 时短路 ready。
 // platform/appName 给 Web 静态值。
-import { fetchConfig, saveConfig, saveUserConfig } from './config';
+import { fetchConfig, fetchTokenStats, resetTokenStats, saveConfig, saveUserConfig } from './config';
+import { requestOpenTokenStatsWindow } from '../developer/tokenStatsWindow';
 import { aiApi } from './ai';
 import { templatesApi } from './templates';
 import { technicalPlanApi } from './technical-plan';
@@ -26,6 +27,7 @@ import type {
   KnowledgeBaseIndexMutationResult,
   KnowledgeBaseMutationResult,
   KnowledgeBaseRetryDocumentResult,
+  KnowledgeBaseStartMatchingResult,
   KnowledgeBaseUploadResult,
   KnowledgeDocumentDto,
   KnowledgeFolderDto,
@@ -56,6 +58,9 @@ interface TemplateDto {
   owner_id?: number;
   owner_name?: string | null;
   can_edit?: boolean;
+  template_file_name?: string | null;
+  template_file_mime_type?: string | null;
+  template_file_size?: number | null;
 }
 
 interface WebBridge {
@@ -82,13 +87,14 @@ interface WebBridge {
     get: (templateId: string) => Promise<TemplateDto | null>;
     create: (config: unknown, isShared?: boolean) => Promise<TemplateDto>;
     update: (templateId: string, config: unknown) => Promise<TemplateDto>;
+    uploadFile: (templateId: string, file: File) => Promise<TemplateDto>;
     delete: (templateId: string) => Promise<{ success: boolean; message: string }>;
     setShared: (templateId: string, isShared: boolean) => Promise<TemplateDto>;
   };
   technicalPlan: {
     loadState: () => Promise<TechnicalPlanState>;
-    importTenderDocument: () => Promise<ImportResult>;
-    importOriginalPlanDocument: () => Promise<ImportResult>;
+    importTenderDocument: (onFilesSelected?: (files: File[]) => void) => Promise<ImportResult>;
+    importOriginalPlanDocument: (onFilesSelected?: (files: File[]) => void) => Promise<ImportResult>;
     checkBidSections: () => Promise<unknown>;
     selectBidSection: (selectedSection: unknown) => Promise<{ success: boolean; message?: string; state: TechnicalPlanState; markdown: string }>;
     readTenderMarkdown: () => Promise<string>;
@@ -98,7 +104,7 @@ interface WebBridge {
     setWorkflowKind: (workflowKind: string) => Promise<TechnicalPlanState>;
     switchWorkflowKind: (workflowKind: string) => Promise<TechnicalPlanState>;
     saveBidAnalysisConfig: (payload: { mode: string; selectedTaskIds: string[]; bidSectionMode?: string }) => Promise<TechnicalPlanState>;
-    saveOutlineConfig: (payload: { referenceKnowledgeDocumentIds: string[]; outlineExpansionMode?: string; mirrorProcurementEnabled?: boolean; outlineWordControlOptions?: unknown }) => Promise<TechnicalPlanState>;
+    saveOutlineConfig: (payload: { referenceKnowledgeDocumentIds: string[]; referenceKnowledgeItemIds?: string[]; outlineExpansionMode?: string; mirrorProcurementEnabled?: boolean; outlineWordControlOptions?: unknown }) => Promise<TechnicalPlanState>;
     saveOutline: (payload: unknown) => Promise<TechnicalPlanState>;
     saveGlobalFacts: (globalFacts: unknown) => Promise<TechnicalPlanState>;
     saveContentGenerationOptions: (options: unknown) => Promise<TechnicalPlanState>;
@@ -117,8 +123,9 @@ interface WebBridge {
     moveDocument: (documentId: string, targetFolderId: string, targetDocumentId?: string | null, position?: 'before' | 'after') => Promise<KnowledgeBaseIndexMutationResult>;
     uploadDocuments: (folderId: string) => Promise<KnowledgeBaseUploadResult>;
     retryDocument: (documentId: string) => Promise<KnowledgeBaseRetryDocumentResult>;
-    startMatching: (documentId: string, batchSize: number) => Promise<never>;
+    startMatching: (documentId: string, batchSize: number) => Promise<KnowledgeBaseStartMatchingResult>;
     readMarkdown: (documentId: string) => Promise<string>;
+    readSource: (documentId: string) => Promise<{ blob: Blob; contentType: string; fileName: string }>;
     readItems: (documentId: string) => Promise<unknown[]>;
     readAnalysis: (documentId: string) => Promise<Record<string, unknown>>;
     onEvent: (callback: (event: { document: KnowledgeDocumentDto }) => void) => () => void;
@@ -172,7 +179,7 @@ export function installWebBridge(): void {
   w.yibiao = {
     // 顶层（桌面 shell 相关）：给 Web 静态/降级值，update/GPU 簇不定义（可选链 no-op）
     platform: 'web',
-    appName: '易标投标工具箱web版',
+    appName: '中科思创',
     getVersion: () => Promise.resolve(import.meta.env.VITE_APP_VERSION || '0.1.0-web'),
     openExternal: (url: string) => {
       try {
@@ -183,7 +190,7 @@ export function installWebBridge(): void {
       return Promise.resolve({ success: true });
     },
 
-    // ── 桌面专属降级 stub（update / GPU / license / requiredOnlineServices / agent / dev 工具）──
+    // ── 桌面专属降级 stub（update / GPU / license / agent / dev 工具）──
     // 这些能力在桌面走 Electron main 或外部服务，Web 版无对应能力。装显式 no-op stub 是为了
     // 「window.yibiao 已安装 → 单层 ?. 不短路 → 调 undefined 抛 TypeError」的防线。
     // 消费这些成员的桌面组件已在 App 树 / SettingsPage 裁剪（P8-2/P8-3），stub 仅作兜底。
@@ -205,11 +212,6 @@ export function installWebBridge(): void {
     startGpuHardwareAccelerationTrial: () => Promise.resolve({ success: false }),
     relaunchWithGpuHardwareAccelerationDisabled: () => Promise.resolve({ success: true }),
 
-    // requiredOnlineServices：桌面探测分析 / license 服务器可达性；Web 服务就在本机，恒「全可达」。
-    requiredOnlineServices: {
-      getStatus: () => Promise.resolve({ allReachable: true, services: [] }),
-    },
-
     // license：桌面 per-machine ECDSA 免费 trial（零功能门禁），Web 走 JWT 账号体系，恒报「已激活」。
     license: {
       getStatus: () => Promise.resolve({ activated: true, valid: true, plan: 'enterprise_premium', expiresAt: null, source: 'web' }),
@@ -230,10 +232,18 @@ export function installWebBridge(): void {
 
     // dev 工具（仅开发者模式页面）：Web 无桌面 token 浮窗 / 原生字体枚举，返 benign 默认。
     developerTokenStats: {
-      openWindow: () => Promise.resolve({ success: false }),
-      get: () => Promise.resolve(null),
-      reset: () => Promise.resolve(null),
-      onChanged: () => () => {},
+      openWindow: () => {
+        requestOpenTokenStatsWindow();
+        return Promise.resolve({ success: true });
+      },
+      get: () => fetchTokenStats(),
+      reset: () => resetTokenStats(),
+      onChanged: (listener: (stats: Awaited<ReturnType<typeof fetchTokenStats>>) => void) => {
+        const timer = window.setInterval(() => {
+          void fetchTokenStats().then(listener).catch(() => undefined);
+        }, 2000);
+        return () => window.clearInterval(timer);
+      },
     },
     developerExpansionReplaceTest: {
       run: () => Promise.reject(new Error('Web 版暂不支持该开发测试')),
@@ -250,8 +260,7 @@ export function installWebBridge(): void {
       saveUser: (patch: unknown) => saveUserConfig(patch as never),
       savePlatform: (config: unknown) => saveConfig(config as never),
       listModels: (config?: unknown) => aiApi.listModels(config),
-      openConfigFolder: () =>
-        Promise.resolve({ success: true, message: 'Web 版不支持打开配置文件夹' }),
+      openConfigFolder: () => Promise.resolve({ success: false, message: '已取消打开配置文件夹' }),
     },
 
     // ai 命名空间：服务端代理上游（持真实 key）。chat 内部走流式聚合，返回完整字符串。
@@ -273,6 +282,7 @@ export function installWebBridge(): void {
         templatesApi.create(config as Record<string, unknown>, isShared),
       update: (templateId: string, config: unknown) =>
         templatesApi.update(templateId, config as Record<string, unknown>),
+      uploadFile: (templateId: string, file: File) => templatesApi.uploadFile(templateId, file),
       delete: (templateId: string) => templatesApi.delete(templateId),
       setShared: (templateId: string, isShared: boolean) => templatesApi.setShared(templateId, isShared),
     },
@@ -323,18 +333,20 @@ export function installWebBridge(): void {
     // 导入：pickFiles 模拟桌面 dialog → multipart 上传 → 服务端解析+落盘。tasks:* 未接（P6 SSE）。
     technicalPlan: {
       loadState: () => technicalPlanApi.loadState(),
-      importTenderDocument: async () => {
+      importTenderDocument: async (onFilesSelected) => {
         const files = await pickFiles({ accept: DOCUMENT_ACCEPT, multiple: true });
         if (!files?.length) {
           return { success: false, message: '已取消选择', state: await technicalPlanApi.loadState(), markdown: '' };
         }
+        onFilesSelected?.(files);
         return technicalPlanApi.importTenderDocument(files);
       },
-      importOriginalPlanDocument: async () => {
+      importOriginalPlanDocument: async (onFilesSelected) => {
         const files = await pickFiles({ accept: DOCUMENT_ACCEPT, multiple: false });
         if (!files?.length) {
           return { success: false, message: '已取消选择', state: await technicalPlanApi.loadState(), markdown: '' };
         }
+        onFilesSelected?.(files);
         return technicalPlanApi.importOriginalPlanDocument(files);
       },
       checkBidSections: () => technicalPlanApi.checkBidSections(),
@@ -379,6 +391,7 @@ export function installWebBridge(): void {
       retryDocument: (documentId: string) => knowledgeBaseApi.retryDocument(documentId),
       startMatching: (documentId: string, batchSize: number) => knowledgeBaseApi.startMatching(documentId, batchSize),
       readMarkdown: (documentId: string) => knowledgeBaseApi.readMarkdown(documentId),
+      readSource: (documentId: string) => knowledgeBaseApi.readSource(documentId),
       readItems: (documentId: string) => knowledgeBaseApi.readItems(documentId),
       readAnalysis: (documentId: string) => knowledgeBaseApi.readAnalysis(documentId),
       onEvent: (callback: (event: { document: KnowledgeDocumentDto }) => void) =>

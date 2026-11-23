@@ -16,20 +16,24 @@ import type {
 } from '../../../shared/types';
 import type { ExportFormatConfig } from '../../../shared/types/exportFormat';
 import { DEFAULT_EXPORT_FORMAT } from '../../../shared/types/exportFormat';
+import WorkflowRefreshButton from '../components/WorkflowRefreshButton';
 import { formatOutlineTitle } from '../../../shared/utils/outlineNumbering';
 
 interface OutlineEditPageProps {
+  onRefresh: () => void;
   workflowKind: TechnicalPlanWorkflowKind;
   projectOverview: string;
   techRequirements: string;
   outlineExpansionMode: OutlineExpansionMode;
   referenceKnowledgeDocumentIds: string[];
+  referenceKnowledgeItemIds: string[];
   mirrorProcurementEnabled: boolean;
   outlineWordControlOptions?: OutlineWordControlOptions;
+  templateStructure?: string;
   outlineData: OutlineData | null;
   task?: BackgroundTaskState;
   contentTaskStatus?: BackgroundTaskState['status'];
-  onOutlineConfigChange: (config: { referenceKnowledgeDocumentIds: string[]; outlineExpansionMode: OutlineExpansionMode; mirrorProcurementEnabled: boolean; outlineWordControlOptions: OutlineWordControlOptions }) => void;
+  onOutlineConfigChange: (config: { referenceKnowledgeDocumentIds: string[]; referenceKnowledgeItemIds: string[]; outlineExpansionMode: OutlineExpansionMode; mirrorProcurementEnabled: boolean; outlineWordControlOptions: OutlineWordControlOptions }) => void;
   onOutlineSaved: (request: SaveOutlineRequest) => Promise<void>;
   onSortGuardChange?: (guard: OutlineSortGuard | null) => void;
 }
@@ -90,7 +94,34 @@ function collectOutlineIds(items: OutlineItem[], ids = new Set<string>()) {
   return ids;
 }
 
+function isVisibleOutlineItem(item: OutlineItem): boolean {
+  if (item.hiddenFromOutline !== true) return true;
+  // Keep the fixed-form container as a navigable directory item. Its
+  // individual fill fields stay out of the tree while remaining in data.
+  const id = String(item.id || '');
+  return /^format-part-\d+-node-\d+$/u.test(id) && Boolean(item.children?.length);
+}
+
+function visibleOutlineItems(items: OutlineItem[] | undefined): OutlineItem[] {
+  return (items || [])
+    .filter(isVisibleOutlineItem)
+    .map((item) => {
+      const children = visibleOutlineItems(item.children);
+      return children.length ? { ...item, children } : { ...item, children: undefined };
+    });
+}
+
+function collectVisibleOutlineIds(items: OutlineItem[], ids = new Set<string>()) {
+  visibleOutlineItems(items).forEach((item) => {
+    ids.add(item.id);
+    if (item.children?.length) collectVisibleOutlineIds(item.children, ids);
+  });
+  return ids;
+}
+
 function collectRootIds(items: OutlineItem[]) {
+  // Keep top-level document parts open by default; hidden fill fields and
+  // fixed tables remain in the data for generation/export, not in this tree.
   return new Set(items.map((item) => item.id));
 }
 
@@ -294,13 +325,16 @@ function includesKeyword(value: string, keyword: string) {
 }
 
 function OutlineEditPage({
+  onRefresh,
   workflowKind,
   projectOverview,
   techRequirements,
   outlineExpansionMode,
   referenceKnowledgeDocumentIds,
+  referenceKnowledgeItemIds,
   mirrorProcurementEnabled,
   outlineWordControlOptions,
+  templateStructure,
   outlineData,
   task,
   contentTaskStatus,
@@ -318,12 +352,15 @@ function OutlineEditPage({
   const [generationDialogOpen, setGenerationDialogOpen] = useState(false);
   const [draftOutlineExpansionMode, setDraftOutlineExpansionMode] = useState<OutlineExpansionMode>(outlineExpansionMode);
   const [draftKnowledgeDocumentIds, setDraftKnowledgeDocumentIds] = useState<string[]>(referenceKnowledgeDocumentIds);
+  const [draftKnowledgeItemIds, setDraftKnowledgeItemIds] = useState<string[]>(referenceKnowledgeItemIds);
   const [draftMirrorProcurement, setDraftMirrorProcurement] = useState<boolean>(mirrorProcurementEnabled);
   const [draftOutlineWordControlOptions, setDraftOutlineWordControlOptions] = useState<OutlineWordControlOptions>(() => normalizeOutlineWordControlOptions(outlineWordControlOptions));
   const [developerMode, setDeveloperMode] = useState(false);
   const [draftForceOutlineAgentRepair, setDraftForceOutlineAgentRepair] = useState(false);
   const [knowledgeSearch, setKnowledgeSearch] = useState('');
+  const [expandedKnowledgeDocumentId, setExpandedKnowledgeDocumentId] = useState<string | null>(null);
   const [expandedKnowledgeFolderIds, setExpandedKnowledgeFolderIds] = useState<Set<string>>(new Set());
+  const [knowledgeItemsByDocument, setKnowledgeItemsByDocument] = useState<Record<string, Array<{ id: string; title: string }>>>({});
   const [knowledgeIndex, setKnowledgeIndex] = useState<KnowledgeBaseIndex>(emptyKnowledgeIndex);
   const [loadingKnowledge, setLoadingKnowledge] = useState(false);
   const [localStartAt, setLocalStartAt] = useState<number | null>(null);
@@ -338,6 +375,7 @@ function OutlineEditPage({
   const [coverageDialogOpen, setCoverageDialogOpen] = useState(false);
   const [activeCoverageIndex, setActiveCoverageIndex] = useState<number | null>(null);
   const logListRef = useRef<HTMLDivElement | null>(null);
+  const progressFloorRef = useRef<{ taskId: string; value: number }>({ taskId: '', value: 0 });
   const sortIdMapRef = useRef<Record<string, string>>({});
   const { showToast } = useToast();
   const { confirmAsync: confirmOutlineAction, dialogElement: outlineConfirmDialog } = useConfirmAction();
@@ -359,10 +397,22 @@ function OutlineEditPage({
   const outlineMutationLocked = generating || contentMutationLocked || savingSort;
   const progressLogs = task?.logs || [];
   const latestLog = progressLogs[progressLogs.length - 1];
+  useEffect(() => {
+    if (!task?.task_id) return;
+    const next = Number(task.progress || 0);
+    if (progressFloorRef.current.taskId !== task.task_id) {
+      progressFloorRef.current = { taskId: task.task_id, value: next };
+      return;
+    }
+    progressFloorRef.current.value = Math.max(progressFloorRef.current.value, next);
+  }, [task?.task_id, task?.progress]);
+  const trackedProgress = task && progressFloorRef.current.taskId === task.task_id
+    ? Math.max(Number(task.progress || 0), progressFloorRef.current.value)
+    : Number(task?.progress || 0);
   const progress = generating
-    ? Math.max(5, Math.min(99, task?.progress || 5))
+    ? Math.max(5, Math.min(99, trackedProgress || 5))
     : taskFailed
-      ? Math.max(0, Math.min(99, task?.progress || 0))
+      ? Math.max(0, Math.min(99, trackedProgress || 0))
       : outlineData || task?.status === 'success'
         ? 100
         : 0;
@@ -416,12 +466,12 @@ function OutlineEditPage({
 
   useEffect(() => {
     if (activeOutlineData?.outline?.length) {
-      const validIds = collectOutlineIds(activeOutlineData.outline);
+      const validIds = collectVisibleOutlineIds(activeOutlineData.outline);
       setExpandedItems((prev) => {
         const next = new Set([...prev].filter((id) => validIds.has(id)));
-        return next.size || sorting ? next : collectRootIds(activeOutlineData.outline);
+        return next.size || sorting ? next : collectRootIds(visibleOutlineItems(activeOutlineData.outline));
       });
-      setSelectedItemId((prev) => (prev && validIds.has(prev) ? prev : activeOutlineData.outline[0]?.id || null));
+      setSelectedItemId((prev) => (prev && validIds.has(prev) ? prev : visibleOutlineItems(activeOutlineData.outline)[0]?.id || null));
       return;
     }
 
@@ -460,12 +510,13 @@ function OutlineEditPage({
 
     setDraftOutlineExpansionMode(isExpansionWorkflow ? outlineExpansionMode : 'ai-complement');
     setDraftKnowledgeDocumentIds(referenceKnowledgeDocumentIds);
+    setDraftKnowledgeItemIds(referenceKnowledgeItemIds);
     setDraftMirrorProcurement(mirrorProcurementEnabled);
     setDraftOutlineWordControlOptions(normalizeOutlineWordControlOptions(outlineWordControlOptions));
     setDraftForceOutlineAgentRepair(false);
     setKnowledgeSearch('');
     void loadKnowledgeIndex();
-  }, [generationDialogOpen, isExpansionWorkflow, outlineExpansionMode, referenceKnowledgeDocumentIds, mirrorProcurementEnabled, outlineWordControlOptions]);
+  }, [generationDialogOpen, isExpansionWorkflow, outlineExpansionMode, referenceKnowledgeDocumentIds, referenceKnowledgeItemIds, mirrorProcurementEnabled, outlineWordControlOptions]);
 
   const loadKnowledgeIndex = async () => {
     try {
@@ -499,6 +550,7 @@ function OutlineEditPage({
 
     setDraftOutlineExpansionMode(isExpansionWorkflow ? outlineExpansionMode : 'ai-complement');
     setDraftKnowledgeDocumentIds(referenceKnowledgeDocumentIds);
+    setDraftKnowledgeItemIds(referenceKnowledgeItemIds);
     setDraftMirrorProcurement(mirrorProcurementEnabled);
     setDraftOutlineWordControlOptions(normalizeOutlineWordControlOptions(outlineWordControlOptions));
     setKnowledgeSearch('');
@@ -508,6 +560,7 @@ function OutlineEditPage({
   const saveOutlineConfig = () => {
     onOutlineConfigChange({
       referenceKnowledgeDocumentIds: draftKnowledgeDocumentIds,
+      referenceKnowledgeItemIds: draftKnowledgeItemIds,
       outlineExpansionMode: isExpansionWorkflow ? draftOutlineExpansionMode : 'ai-complement',
       mirrorProcurementEnabled: draftMirrorProcurement,
       outlineWordControlOptions: draftOutlineWordControlOptions,
@@ -545,6 +598,7 @@ function OutlineEditPage({
       const nextOutlineExpansionMode = isExpansionWorkflow ? draftOutlineExpansionMode : 'ai-complement';
       onOutlineConfigChange({
         referenceKnowledgeDocumentIds: draftKnowledgeDocumentIds,
+      referenceKnowledgeItemIds: draftKnowledgeItemIds,
         outlineExpansionMode: nextOutlineExpansionMode,
         mirrorProcurementEnabled: draftMirrorProcurement,
         outlineWordControlOptions: draftOutlineWordControlOptions,
@@ -552,10 +606,12 @@ function OutlineEditPage({
       setGenerationDialogOpen(false);
       await window.yibiao?.tasks.startOutlineGeneration({
         reference_knowledge_document_ids: draftKnowledgeDocumentIds,
+        reference_knowledge_item_ids: draftKnowledgeItemIds,
         outline_expansion_mode: nextOutlineExpansionMode,
         mirror_procurement: draftMirrorProcurement,
         outline_word_control_options: draftOutlineWordControlOptions,
         debug_force_outline_agent_repair: developerMode && draftForceOutlineAgentRepair,
+        template_structure: templateStructure || '',
       });
       showToast('目录生成任务已在后台启动', 'success');
     } catch (error) {
@@ -565,16 +621,54 @@ function OutlineEditPage({
     }
   };
 
+  const dropDocumentItemIds = (documentIds: string[], itemIds: string[]) => itemIds.filter((id) => !documentIds.some((documentId) => id.startsWith(`${documentId}::`)));
+
   const toggleDraftKnowledgeDocument = (document: KnowledgeDocument) => {
     if (document.status !== 'success' || knowledgePickingDisabled) {
       return;
     }
+    const partial = draftKnowledgeItemIds.some((id) => id.startsWith(`${document.id}::`));
+    const fullySelected = draftKnowledgeDocumentIds.includes(document.id) && !partial;
+    if (fullySelected) {
+      setDraftKnowledgeDocumentIds((prev) => prev.filter((id) => id !== document.id));
+      setDraftKnowledgeItemIds((prev) => dropDocumentItemIds([document.id], prev));
+      return;
+    }
+    setDraftKnowledgeDocumentIds((prev) => (prev.includes(document.id) ? prev : [...prev, document.id]));
+    setDraftKnowledgeItemIds((prev) => dropDocumentItemIds([document.id], prev));
+  };
 
-    setDraftKnowledgeDocumentIds((prev) => (
-      prev.includes(document.id)
-        ? prev.filter((id) => id !== document.id)
-        : [...prev, document.id]
-    ));
+  const loadKnowledgeItems = async (documentId: string) => {
+    if (knowledgeItemsByDocument[documentId]) return knowledgeItemsByDocument[documentId];
+    const rows = await window.yibiao?.knowledgeBase.readItems(documentId) as Array<{ id?: string; title?: string }> | undefined;
+    const items = (rows || [])
+      .map((item) => ({ id: String(item.id || '').trim(), title: String(item.title || '').trim() }))
+      .filter((item) => item.id && item.title);
+    setKnowledgeItemsByDocument((prev) => ({ ...prev, [documentId]: items }));
+    return items;
+  };
+
+  const toggleKnowledgeDocumentItems = (document: KnowledgeDocument) => {
+    const nextId = expandedKnowledgeDocumentId === document.id ? null : document.id;
+    setExpandedKnowledgeDocumentId(nextId);
+    if (nextId) void loadKnowledgeItems(document.id);
+  };
+
+  const toggleDraftKnowledgeItem = (documentId: string, itemId: string) => {
+    if (knowledgePickingDisabled) return;
+    const key = `${documentId}::${itemId}`;
+    const loaded = knowledgeItemsByDocument[documentId] || [];
+    const allKeys = loaded.map((item) => `${documentId}::${item.id}`);
+    const documentSelected = draftKnowledgeDocumentIds.includes(documentId);
+    const currentPartial = draftKnowledgeItemIds.filter((id) => id.startsWith(`${documentId}::`));
+    const current = documentSelected && !currentPartial.length ? allKeys : currentPartial;
+    const next = current.includes(key) ? current.filter((id) => id !== key) : [...current, key];
+    setDraftKnowledgeDocumentIds((prev) => (next.length ? (prev.includes(documentId) ? prev : [...prev, documentId]) : prev.filter((id) => id !== documentId)));
+    setDraftKnowledgeItemIds((prev) => {
+      const others = dropDocumentItemIds([documentId], prev);
+      if (!next.length || (allKeys.length && next.length === allKeys.length)) return others;
+      return [...others, ...next];
+    });
   };
 
   const toggleKnowledgeFolder = (folderId: string) => {
@@ -587,6 +681,7 @@ function OutlineEditPage({
     }
     const ids = documents.filter((document) => document.status === 'success').map((document) => document.id);
     setDraftKnowledgeDocumentIds((prev) => [...prev, ...ids.filter((id) => !prev.includes(id))]);
+    setDraftKnowledgeItemIds((prev) => dropDocumentItemIds(ids, prev));
   };
 
   const clearFolderDocuments = (documents: KnowledgeDocument[]) => {
@@ -595,6 +690,7 @@ function OutlineEditPage({
     }
     const ids = new Set(documents.map((document) => document.id));
     setDraftKnowledgeDocumentIds((prev) => prev.filter((id) => !ids.has(id)));
+    setDraftKnowledgeItemIds((prev) => dropDocumentItemIds([...ids], prev));
   };
 
   const removeDraftKnowledgeDocument = (documentId: string) => {
@@ -602,6 +698,7 @@ function OutlineEditPage({
       return;
     }
     setDraftKnowledgeDocumentIds((prev) => prev.filter((id) => id !== documentId));
+    setDraftKnowledgeItemIds((prev) => dropDocumentItemIds([documentId], prev));
   };
 
   const clearDraftKnowledgeDocuments = () => {
@@ -609,6 +706,7 @@ function OutlineEditPage({
       return;
     }
     setDraftKnowledgeDocumentIds([]);
+    setDraftKnowledgeItemIds([]);
   };
 
   const getMutationLockMessage = () => {
@@ -917,7 +1015,9 @@ function OutlineEditPage({
   };
 
   const renderItem = (item: OutlineItem, level = 0) => {
-    const hasChildren = Boolean(item.children?.length);
+    if (!isVisibleOutlineItem(item)) return null;
+    const visibleChildren = visibleOutlineItems(item.children);
+    const hasChildren = visibleChildren.length > 0;
     const isExpanded = expandedItems.has(item.id);
     const isActive = selectedItemId === item.id;
     const nodeCoverageItems = coverageByNodeId.get(item.id) || [];
@@ -973,7 +1073,7 @@ function OutlineEditPage({
             )}
           </button>
         </div>
-        {hasChildren && isExpanded && item.children?.map((child) => renderItem(child, level + 1))}
+        {hasChildren && isExpanded && visibleChildren.map((child) => renderItem(child, level + 1))}
       </div>
     );
   };
@@ -1012,6 +1112,9 @@ function OutlineEditPage({
   };
 
   const renderKnowledgePicker = () => {
+    if (!isExpansionWorkflow) {
+      return null;
+    }
     if (loadingKnowledge) {
       return <div className="outline-knowledge-empty">正在读取知识库...</div>;
     }
@@ -1076,18 +1179,54 @@ function OutlineEditPage({
                       <div className="outline-knowledge-document-list compact">
                         {documents.map((document) => {
                           const selected = draftKnowledgeDocumentIds.includes(document.id);
+                          const partialIds = draftKnowledgeItemIds.filter((id) => id.startsWith(`${document.id}::`));
+                          const itemsOpen = expandedKnowledgeDocumentId === document.id;
+                          const loadedItems = knowledgeItemsByDocument[document.id] || [];
+                          const selectedItemCount = !selected ? 0 : partialIds.length || document.item_count || loadedItems.length;
 
                           return (
-                            <label className={`outline-knowledge-document compact${selected ? ' is-selected' : ''}`} key={document.id}>
-                              <input
-                                type="checkbox"
-                                checked={selected}
-                                disabled={knowledgePickingDisabled}
-                                onChange={() => toggleDraftKnowledgeDocument(document)}
-                              />
-                              <strong title={document.file_name}>{document.file_name}</strong>
-                              <small>{document.item_count || 0} 条</small>
-                            </label>
+                            <div className="outline-knowledge-document-block" key={document.id}>
+                              <div className={`outline-knowledge-document compact${selected ? ' is-selected' : ''}${partialIds.length ? ' is-partial' : ''}`}>
+                                <label>
+                                  <input
+                                    type="checkbox"
+                                    checked={selected && !partialIds.length}
+                                    ref={(element) => {
+                                      if (element) element.indeterminate = selected && partialIds.length > 0;
+                                    }}
+                                    disabled={knowledgePickingDisabled}
+                                    onChange={() => toggleDraftKnowledgeDocument(document)}
+                                  />
+                                  <strong title={document.file_name}>{document.file_name}</strong>
+                                </label>
+                                <small>{selected ? `已选 ${selectedItemCount}/${document.item_count || loadedItems.length || 0}` : `${document.item_count || 0} 条`}</small>
+                                <button
+                                  type="button"
+                                  onClick={() => toggleKnowledgeDocumentItems(document)}
+                                  disabled={knowledgePickingDisabled}
+                                >
+                                  {itemsOpen ? '收起' : '选条目'}
+                                </button>
+                              </div>
+                              {itemsOpen && (
+                                <div className="outline-knowledge-item-list">
+                                  {loadedItems.length ? loadedItems.map((item) => {
+                                    const checked = selected && (!partialIds.length || partialIds.includes(`${document.id}::${item.id}`));
+                                    return (
+                                      <label key={item.id} className={`outline-knowledge-item${checked ? ' is-selected' : ''}`}>
+                                        <input
+                                          type="checkbox"
+                                          checked={checked}
+                                          disabled={knowledgePickingDisabled}
+                                          onChange={() => toggleDraftKnowledgeItem(document.id, item.id)}
+                                        />
+                                        <span title={item.title}>{item.title}</span>
+                                      </label>
+                                    );
+                                  }) : <span className="outline-knowledge-item-empty">正在读取条目...</span>}
+                                </div>
+                              )}
+                            </div>
                           );
                         })}
                       </div>
@@ -1107,6 +1246,10 @@ function OutlineEditPage({
                 {selectedDocuments.map((document) => (
                   <div className="outline-knowledge-selected-item" key={document.id}>
                     <strong title={document.file_name}>{document.file_name}</strong>
+                    <small>{(() => {
+                      const partial = draftKnowledgeItemIds.filter((id) => id.startsWith(`${document.id}::`)).length;
+                      return partial ? `${partial} 条` : `全部 ${document.item_count || 0} 条`;
+                    })()}</small>
                     <button type="button" onClick={() => removeDraftKnowledgeDocument(document.id)} disabled={knowledgePickingDisabled}>移除</button>
                   </div>
                 ))}
@@ -1126,9 +1269,10 @@ function OutlineEditPage({
         <div>
           <span className="section-kicker">STEP 03</span>
           <strong>目录生成</strong>
-          <p>{isExpansionWorkflow ? `当前原方案目录使用方式：${outlineExpansionModeLabels[outlineExpansionMode]}；参考知识库：${referenceKnowledgeDocumentIds.length ? `已选择 ${referenceKnowledgeDocumentIds.length} 个文档` : '未选择'}。` : `生成前选择参考知识库；当前参考知识库：${referenceKnowledgeDocumentIds.length ? `已选择 ${referenceKnowledgeDocumentIds.length} 个文档` : '未选择'}。`}</p>
+          <p>{isExpansionWorkflow ? `当前原方案目录使用方式：${outlineExpansionModeLabels[outlineExpansionMode]}。` : '目录仅依据本次招标文件生成；参考知识库可在正文生成配置中选择。'}</p>
         </div>
         <div className="outline-command-actions">
+          <WorkflowRefreshButton onClick={onRefresh} />
           <button
             type="button"
             className="outline-config-action"
@@ -1143,7 +1287,11 @@ function OutlineEditPage({
             </svg>
           </button>
           <button type="button" className="primary-action" onClick={openGenerationDialog} disabled={generating || sorting || contentMutationLocked || !projectOverview || !techRequirements}>
-            {generating ? 'AI 正在生成目录' : outlineData ? '重新生成目录' : '生成目录'}
+            {generating
+              ? (isExpansionWorkflow ? 'AI 正在补充原方案目录' : '正在锁定格式目录')
+              : outlineData
+                ? (isExpansionWorkflow ? '重新补充原方案目录' : '重新读取格式目录')
+                : '读取格式目录'}
           </button>
         </div>
       </section>
@@ -1205,7 +1353,7 @@ function OutlineEditPage({
           <div className="analysis-result-head outline-tree-head">
             <div>
               <strong>目录结构</strong>
-              <span>{activeOutlineData?.outline?.length || 0} 个一级目录{sorting ? ' · 排序中' : ''}</span>
+              <span>{visibleOutlineItems(activeOutlineData?.outline).length} 个一级目录{sorting ? ' · 排序中' : ''}</span>
             </div>
             <div className="outline-tree-tools">
               {sorting ? (
@@ -1234,7 +1382,7 @@ function OutlineEditPage({
           </div>
           {activeOutlineData?.outline?.length ? (
             <div className={`outline-tree-list${sorting ? ' is-sorting' : ''}`}>
-              {activeOutlineData.outline.map((item) => renderItem(item))}
+              {visibleOutlineItems(activeOutlineData.outline).map((item) => renderItem(item))}
             </div>
           ) : (
             <div className="markdown-empty-state outline-empty-state">
@@ -1455,7 +1603,7 @@ function OutlineEditPage({
                     <span>0 表示不控制</span>
                   </div>
                   <p className="outline-v2-word-control-help">
-                    在目录生成阶段预设全文规模，系统会据此推导建议小节数量；STEP 05 正文生成将读取本次目录快照执行字数控制。生成目录后若修改字数设置，需要重新生成目录才能生效。
+                    在目录生成阶段预设全文规模，系统会据此推导建议小节数量；STEP 04 正文生成将读取本次目录快照执行字数控制。生成目录后若修改字数设置，需要重新生成目录才能生效。
                   </p>
                   <div className="outline-v2-word-control-grid">
                     <label>
@@ -1536,13 +1684,6 @@ function OutlineEditPage({
                   </section>
                 )}
               </div>
-              <section className="outline-generation-config-section outline-knowledge-picker">
-                <div className="outline-generation-config-head">
-                  <strong>参考知识库</strong>
-                  <span>已选择 {draftKnowledgeDocumentIds.length} 个文档</span>
-                </div>
-                {renderKnowledgePicker()}
-              </section>
             </div>
 
             <div className="content-regenerate-actions">

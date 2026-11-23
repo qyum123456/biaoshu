@@ -136,28 +136,6 @@
   font-size: 15px;
 }
 
-.open-source-notice.is-login {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-top: 2px;
-  padding-top: 14px;
-  color: var(--yb-text-muted);
-  font-size: 11px;
-  line-height: 1.55;
-  text-align: center;
-  border-top: 1px solid var(--yb-border-soft);
-}
-
-.open-source-notice.is-login a {
-  color: var(--yb-primary);
-  text-decoration: none;
-}
-
-.open-source-notice.is-login a:hover {
-  text-decoration: underline;
-}
-
 .initial-password-dialog-overlay {
   position: fixed;
   inset: 0;

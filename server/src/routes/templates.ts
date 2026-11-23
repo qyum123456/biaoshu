@@ -65,4 +65,23 @@ export async function templateRoutes(app: FastifyInstance, _opts: FastifyPluginO
       return reply.code(code).send({ error: msg });
     }
   });
+
+  app.post('/templates/:id/file', { bodyLimit: 50 * 1024 * 1024 }, async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const parts = (req as FastifyRequest & { parts(): AsyncIterable<unknown> }).parts();
+    let uploaded: { filename: string; mimetype: string; buffer: Buffer } | null = null;
+    for await (const rawPart of parts) {
+      const part = rawPart as { filename?: string; mimetype?: string; toBuffer?: () => Promise<Buffer> };
+      if (part.filename && part.toBuffer) {
+        uploaded = { filename: String(part.filename), mimetype: String(part.mimetype || ''), buffer: await part.toBuffer() };
+        break;
+      }
+    }
+    if (!uploaded) return reply.code(400).send({ error: '请选择 .docx 模板文件' });
+    try {
+      return await store.uploadTemplateFile(userOf(req), id, uploaded);
+    } catch (error) {
+      return reply.code(400).send({ error: error instanceof Error ? error.message : '上传模板文件失败' });
+    }
+  });
 }

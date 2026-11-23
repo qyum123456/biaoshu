@@ -55,6 +55,8 @@ export interface KnowledgeBaseRetryDocumentResult {
   document?: KnowledgeDocumentDto;
 }
 
+export type KnowledgeBaseStartMatchingResult = KnowledgeBaseRetryDocumentResult;
+
 export interface KnowledgeBaseIndexMutationResult extends KnowledgeBaseMutationResult {
   index: KnowledgeBaseIndex;
   document?: KnowledgeDocumentDto;
@@ -102,6 +104,24 @@ export const knowledgeBaseApi = {
   readMarkdown(documentId: string): Promise<string> {
     return http.get<string>(`/knowledge-base/documents/${encodeURIComponent(documentId)}/markdown`).then((r) => r.data ?? '');
   },
+  readSource(documentId: string): Promise<{ blob: Blob; contentType: string; fileName: string }> {
+    return http.get<Blob>(`/knowledge-base/documents/${encodeURIComponent(documentId)}/source`, { responseType: 'blob' }).then((response) => {
+      const contentType = String(response.headers['content-type'] || 'application/octet-stream');
+      const disposition = String(response.headers['content-disposition'] || '');
+      const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+      const fileName = encoded ? decodeURIComponent(encoded) : '原文';
+      const blob = response.data.type ? response.data : new Blob([response.data], { type: contentType });
+      return { blob, contentType, fileName };
+    });
+  },
+  readImage(documentId: string, name: string): Promise<Blob> {
+    return http
+      .get<Blob>(`/knowledge-base/documents/${encodeURIComponent(documentId)}/images/${encodeURIComponent(name)}`, { responseType: 'blob' })
+      .then((response) => {
+        const contentType = String(response.headers['content-type'] || 'application/octet-stream');
+        return response.data.type ? response.data : new Blob([response.data], { type: contentType });
+      });
+  },
   readItems(documentId: string): Promise<unknown[]> {
     return http.get<unknown[]>(`/knowledge-base/documents/${encodeURIComponent(documentId)}/items`).then((r) => r.data);
   },
@@ -128,7 +148,7 @@ export const knowledgeBaseApi = {
       .post<KnowledgeBaseRetryDocumentResult>(`/knowledge-base/documents/${encodeURIComponent(documentId)}/retry`)
       .then((r) => r.data);
   },
-  startMatching(documentId: string, batchSize: number): Promise<KnowledgeBaseRetryDocumentResult> {
+  startMatching(documentId: string, batchSize: number): Promise<KnowledgeBaseStartMatchingResult> {
     return http
       .post<KnowledgeBaseRetryDocumentResult>(`/knowledge-base/documents/${encodeURIComponent(documentId)}/match`, { batchSize })
       .then((r) => r.data);

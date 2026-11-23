@@ -80,6 +80,10 @@ export function getSharedKnowledgeBaseDir(dataDir: string = getDataDir()): strin
   return path.join(dataDir, 'shared', 'knowledge-base');
 }
 
+export function getExportTemplateDir(dataDir: string = getDataDir(), templateId: string): string {
+  return path.join(dataDir, 'shared', 'export-templates', templateId);
+}
+
 export function getAiDiagnosticsRoot(dataDir: string = getDataDir()): string {
   return path.join(dataDir, 'ai-diagnostics');
 }

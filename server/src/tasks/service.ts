@@ -61,8 +61,12 @@ interface TaskServiceDeps {
   technicalPlanStore: {
     loadTechnicalPlan(projectId: number): Promise<Record<string, unknown>>;
     updateTechnicalPlan(projectId: number, partial: Record<string, unknown>): Promise<Record<string, unknown>>;
+    persistTechnicalPlanTask?(projectId: number, field: string, task: BackgroundTaskState): Promise<Record<string, unknown>>;
+    persistTechnicalPlanPatch?(projectId: number, partial: Record<string, unknown>): Promise<void>;
+    persistContentGenerationSnapshot?(projectId: number, snapshot: { sections: Record<string, any>; plans: Record<string, any>; runtime: unknown }): Promise<void>;
     readTenderMarkdown(projectId: number): Promise<string>;
     readOriginalTenderMarkdown(projectId: number): Promise<string>;
+    readTenderSourceMarkdown(projectId: number, sourceId: string): Promise<string>;
     readOriginalPlanMarkdown(projectId: number): Promise<string>;
     prepareBidSectionExtraction(projectId: number): Promise<Record<string, unknown>>;
   };
@@ -91,6 +95,7 @@ interface TaskServiceDeps {
 const TASK_DEFINITIONS: Record<string, TaskDefinition> = {
   'bid-section-extraction': { label: '多标段识别', group: 'technical-plan', groupLabel: '技术方案', step: 2, lockPolicy: 'group-exclusive', stateKey: 'technicalPlan', field: 'bidSectionExtractionTask' },
   'bid-analysis': { label: '招标文件解析', group: 'technical-plan', groupLabel: '技术方案', step: 2, lockPolicy: 'group-exclusive', stateKey: 'technicalPlan', field: 'bidAnalysisTask' },
+  'extract-bid-document-structure': { label: '投标文件结构提取', group: 'technical-plan', groupLabel: '技术方案', step: 2, lockPolicy: 'group-exclusive', stateKey: 'technicalPlan', field: 'bidDocumentExtractionTask' },
   'outline-generation': { label: '目录生成', group: 'technical-plan', groupLabel: '技术方案', step: 3, lockPolicy: 'group-exclusive', stateKey: 'technicalPlan', field: 'outlineGenerationTask' },
   'global-facts-generation': { label: '全局事实设定', group: 'technical-plan', groupLabel: '技术方案', step: 4, lockPolicy: 'group-exclusive', stateKey: 'technicalPlan', field: 'globalFactsTask' },
   'content-generation': { label: '正文生成', group: 'technical-plan', groupLabel: '技术方案', step: 5, lockPolicy: 'group-exclusive', stateKey: 'technicalPlan', field: 'contentGenerationTask' },
@@ -99,6 +104,11 @@ const TASK_DEFINITIONS: Record<string, TaskDefinition> = {
   'duplicate-analysis': { label: '标书查重分析', group: 'duplicate-check', groupLabel: '标书查重', step: 2, lockPolicy: 'group-exclusive', stateKey: 'duplicateCheck', field: 'analysisTask' },
   'response-deviation-generation': { label: '技术响应与偏离表生成', group: 'response-deviation', groupLabel: '响应与偏离表', step: 1, lockPolicy: 'group-exclusive', stateKey: 'responseDeviation', field: 'generationTask' },
 };
+
+const OUTLINE_TASK_STALE_AFTER_MS = 15 * 60 * 1000;
+// 正文任务启动后，页面会立即请求一次 active tasks。给数据库状态同步和
+// runner 注册留出时间，避免把刚启动的 running 任务误判为进程中断并改成 paused。
+const CONTENT_TASK_STALE_AFTER_MS = 15 * 60 * 1000;
 
 function now(): string {
   return new Date().toISOString();
@@ -140,7 +150,8 @@ function createTask(type: string, payload: Record<string, unknown> | undefined):
   const definition = getTaskDefinition(type);
   const scopeId = getScopeId(payload);
   const payloadSignature = getPayloadSignature(type, payload);
-  return {
+  const recoveryCount = Number(payload?.recovery_count ?? payload?.recoveryCount);
+  const task: BackgroundTaskState = {
     task_id: randomUUID(),
     type,
     group: definition.group,
@@ -150,11 +161,17 @@ function createTask(type: string, payload: Record<string, unknown> | undefined):
     payload_signature: payloadSignature,
     status: 'running',
     progress: 0,
-    logs: [],
+    logs: Number.isFinite(recoveryCount) && recoveryCount > 0
+      ? ['检测到服务重启，正在自动恢复目录生成任务。']
+      : [],
     started_at: now(),
     updated_at: now(),
     pause_requested: false,
   } as BackgroundTaskState;
+  if (Number.isFinite(recoveryCount) && recoveryCount > 0) {
+    task.stats = { recovery_count: Math.min(1, Math.floor(recoveryCount)) };
+  }
+  return task;
 }
 
 // ---- technicalPlan 快照构造（移植自桌面 buildTechnicalPlanSnapshot，纯函数） ----
@@ -236,6 +253,7 @@ function wrapAiForRunner(
   const baseConfig = { ...config, __sseProjectId: projectId, queueScopeId };
   const withDiagnostic = (request: Record<string, unknown>) => ({
     ...request,
+    queueScopeId,
     ...(diagnostic ? { diagnostic: {
       ...diagnostic,
       context: { ...diagnostic.context, operation: String(request.logTitle || request.progressLabel || diagnostic.context.operation || 'ai-json') },
@@ -322,8 +340,15 @@ export class TaskService {
       return {
         loadTechnicalPlan: () => ts.loadTechnicalPlan(projectId),
         updateTechnicalPlan: (partial: Record<string, unknown>) => ts.updateTechnicalPlan(projectId, partial),
+        persistTechnicalPlanPatch: ts.persistTechnicalPlanPatch
+          ? (partial: Record<string, unknown>) => ts.persistTechnicalPlanPatch!(projectId, partial)
+          : undefined,
+        persistContentGenerationSnapshot: ts.persistContentGenerationSnapshot
+          ? (snapshot: { sections: Record<string, any>; plans: Record<string, any>; runtime: unknown }) => ts.persistContentGenerationSnapshot!(projectId, snapshot)
+          : undefined,
         readTenderMarkdown: () => ts.readTenderMarkdown(projectId),
         readOriginalTenderMarkdown: () => ts.readOriginalTenderMarkdown(projectId),
+        readTenderSourceMarkdown: (sourceId: string) => ts.readTenderSourceMarkdown(projectId, sourceId),
         readOriginalPlanMarkdown: () => ts.readOriginalPlanMarkdown(projectId),
         prepareBidSectionExtraction: () => ts.prepareBidSectionExtraction(projectId),
       };
@@ -385,6 +410,8 @@ export class TaskService {
         const pausedContentTask = technicalPlan.contentGenerationTask as BackgroundTaskState | undefined;
         if (pausedContentTask?.status === 'paused') {
           if (type === 'content-generation' && payload?.resume) return;
+          // 重新解析事实会重置依赖旧事实的正文任务，允许从暂停状态回到此步骤。
+          if (type === 'global-facts-generation') return;
           throw new Error('正文生成已暂停，请先继续当前正文生成任务或重置技术方案后再启动新的任务。');
         }
       }
@@ -417,6 +444,12 @@ export class TaskService {
 
     await this.assertTaskCanStart(projectId, type, payload);
 
+    if (type === 'global-facts-generation' && ps.activeTasks.get('content-generation')?.status === 'paused') {
+      // 已暂停的旧 runner 可能仍在收尾；先撤销其写入权，再重置正文进度。
+      ps.activeTasks.delete('content-generation');
+      ps.activeTaskControls.delete('content-generation');
+    }
+
     const definition = getTaskDefinition(type);
     const task = createTask(type, payload);
     task.diagnostic_trace_id = randomUUID();
@@ -434,6 +467,9 @@ export class TaskService {
       isPauseRequested() {
         return this.pauseRequested;
       },
+      isCurrent() {
+        return ps.activeTasks.get(type)?.task_id === task.task_id;
+      },
       async requestPause() {
         this.pauseRequested = true;
         const pausedLogs = currentTask.logs?.length ? currentTask.logs : ['已请求暂停，正在等待当前 AI 请求完成。'];
@@ -444,10 +480,15 @@ export class TaskService {
     ps.activeTaskControls.set(type, taskControl);
 
     const updateTask = async (partial: Partial<BackgroundTaskState>, shouldPersist?: boolean, eventPatch?: Record<string, unknown>): Promise<BackgroundTaskState> => {
+      const activeTask = ps.activeTasks.get(type);
+      if (activeTask?.task_id !== task.task_id) return currentTask;
       const nextStatus = currentTask.status === 'pausing' && partial.status === 'running' ? 'pausing' : partial.status || currentTask.status;
       currentTask = {
         ...currentTask,
         ...partial,
+        progress: partial.progress === undefined
+          ? currentTask.progress
+          : Math.max(Number(currentTask.progress || 0), Number(partial.progress || 0)),
         status: nextStatus,
         pause_requested: partial.pause_requested === false ? false : taskControl.pauseRequested || Boolean(partial.pause_requested),
         logs: partial.logs ? partial.logs : currentTask.logs,
@@ -455,48 +496,87 @@ export class TaskService {
       } as BackgroundTaskState;
       ps.activeTasks.set(type, currentTask);
       if (shouldPersist) {
-        const persistedState = taskField ? await store.update(projectId, { [taskField]: currentTask }) : await store.load(projectId);
+        const skipTaskPersist = eventPatch?.skipTaskPersist === true;
+        const persistedState = skipTaskPersist
+          ? (eventPatch?.technicalPlanPatch as Record<string, unknown> | undefined)
+          : type === 'content-generation' && taskField && this.deps.technicalPlanStore.persistTechnicalPlanTask
+            ? await this.deps.technicalPlanStore.persistTechnicalPlanTask(projectId, taskField, currentTask)
+            : taskField ? await store.update(projectId, { [taskField]: currentTask }) : await store.load(projectId);
         const snapshot = buildSnapshot(currentTask, persistedState, eventPatch);
         engine.emit(projectId, currentTask, snapshot);
       }
       return currentTask;
     };
 
-    const previousState = await store.load(projectId);
-    const state = await store.update(projectId, { ...initialPartial, ...(taskField ? { [taskField]: currentTask } : {}) });
-    this.emit(projectId, currentTask, buildSnapshot(currentTask, state, undefined));
+    let previousState: Record<string, unknown> = {};
+    let ctx: TaskRunnerContext;
+    try {
+      previousState = await store.load(projectId);
+      const state = await store.update(projectId, { ...initialPartial, ...(taskField ? { [taskField]: currentTask } : {}) });
+      this.emit(projectId, currentTask, buildSnapshot(currentTask, state, undefined));
 
-    // config（含 DeepSeek key）仍按用户存：取项目 owner 的合并配置快照。
-    const project = await this.deps.prisma.project.findUnique({ where: { id: projectId }, select: { ownerId: true } });
-    if (!project) throw new Error('项目不存在，无法启动任务');
-    const config = await buildMerged(this.deps.prisma, project.ownerId);
-    const diagnosticContext = {
-      traceId: task.diagnostic_trace_id!, projectId, userId: project.ownerId,
-      taskId: task.task_id, taskType: type, operation: type,
-    };
-    await this.deps.aiDiagnostics?.startRun(diagnosticContext, {
-      provider: String(config.text_model_provider || ''), model: String(config.model_name || ''),
-      requestMode: String(config.request_mode || ''), status: 'running', stage: 'request',
-    });
-    const runnerAiService = wrapAiForRunner(this.deps.aiService, config, projectId, queueScopeId, this.deps.aiDiagnostics
-      ? { context: diagnosticContext, reporter: this.deps.aiDiagnostics }
-      : undefined);
+      // Config stays server-side; tasks use a snapshot owned by the project owner.
+      const project = await this.deps.prisma.project.findUnique({
+        where: { id: projectId },
+        select: { ownerId: true, status: true },
+      });
+      if (!project) throw new Error('项目不存在，无法启动任务');
+      if (definition.group === 'technical-plan' && project.status !== 'submitted' && project.status !== 'active') {
+        await this.deps.prisma.project.update({ where: { id: projectId }, data: { status: 'active' } });
+      }
+      const config = await buildMerged(this.deps.prisma, project.ownerId);
+      const diagnosticContext = {
+        traceId: task.diagnostic_trace_id!, projectId, userId: project.ownerId,
+        taskId: task.task_id, taskType: type, operation: type,
+      };
+      await this.deps.aiDiagnostics?.startRun(diagnosticContext, {
+        provider: String(config.text_model_provider || ''), model: String(config.model_name || ''),
+        requestMode: String(config.request_mode || ''), status: 'running', stage: 'request',
+      });
+      const runnerAiService = wrapAiForRunner(this.deps.aiService, config, projectId, queueScopeId, this.deps.aiDiagnostics
+        ? { context: diagnosticContext, reporter: this.deps.aiDiagnostics }
+        : undefined);
 
-    const ctx: TaskRunnerContext = {
-      projectId,
-      prisma: this.deps.prisma,
-      aiService: runnerAiService,
-      agentService: this.deps.agentService,
-      workspaceStore: this.buildRunnerWorkspaceStore(definition.stateKey, projectId),
-      knowledgeBaseService: this.deps.knowledgeBaseService,
-      config,
-      updateTask,
-      payload: payload || {},
-      taskControl,
-      previousState,
-      diagnosticTraceId: task.diagnostic_trace_id,
-      aiDiagnostics: this.deps.aiDiagnostics,
-    };
+      ctx = {
+        projectId,
+        prisma: this.deps.prisma,
+        aiService: runnerAiService,
+        agentService: this.deps.agentService,
+        workspaceStore: this.buildRunnerWorkspaceStore(definition.stateKey, projectId),
+        knowledgeBaseService: this.deps.knowledgeBaseService,
+        config,
+        updateTask,
+        payload: payload || {},
+        taskControl,
+        previousState,
+        diagnosticTraceId: task.diagnostic_trace_id,
+        aiDiagnostics: this.deps.aiDiagnostics,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      currentTask = {
+        ...currentTask,
+        status: 'error',
+        progress: 100,
+        error: message || '任务启动失败',
+        logs: [...(currentTask.logs || []), message || '任务启动失败'],
+        updated_at: now(),
+      };
+      if (ps.activeTasks.get(type)?.task_id === task.task_id) {
+        ps.activeTasks.set(type, currentTask);
+        try {
+          const state = taskField ? await store.update(projectId, { [taskField]: currentTask }) : await store.load(projectId);
+          this.emit(projectId, currentTask, buildSnapshot(currentTask, state, undefined));
+        } catch {
+          // The original startup error is returned; in-memory locks must still be released.
+        }
+        ps.activeTasks.delete(type);
+      }
+      if (ps.activeTaskControls.get(type) === taskControl) ps.activeTaskControls.delete(type);
+      const aiWithQueue = this.deps.aiService as unknown as { resumeQueueScope?: (scope: string) => void };
+      aiWithQueue?.resumeQueueScope?.(queueScopeId);
+      throw error;
+    }
 
     // fire-and-forget：runner 自驱推进度，完成/失败各自 updateTask。
     Promise.resolve()
@@ -504,14 +584,22 @@ export class TaskService {
       .catch(async (error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
         const diagnosticError = error as { diagnosticCode?: string; diagnosticStage?: string };
-        await this.deps.aiDiagnostics?.finishRun(task.diagnostic_trace_id!, {
-          status: 'error', stage: diagnosticError.diagnosticStage || 'complete',
-          errorCode: diagnosticError.diagnosticCode || 'AI_UNKNOWN_ERROR', errorMessage: message,
-        });
-        const failedTask = await updateTask({ status: 'error', error: message || '任务执行失败' }, true);
-        ps.activeTasks.delete(type);
-        ps.activeTaskControls.delete(type);
-        return failedTask;
+        try {
+          try {
+            await this.deps.aiDiagnostics?.finishRun(task.diagnostic_trace_id!, {
+              status: 'error', stage: diagnosticError.diagnosticStage || 'complete',
+              errorCode: diagnosticError.diagnosticCode || 'AI_UNKNOWN_ERROR', errorMessage: message,
+            });
+          } catch {
+            // Diagnostic persistence must not prevent the task from reaching an error state.
+          }
+          return await updateTask({ status: 'error', error: message || '任务执行失败' }, true);
+        } finally {
+          if (ps.activeTasks.get(type)?.task_id === task.task_id) ps.activeTasks.delete(type);
+          if (ps.activeTaskControls.get(type) === taskControl) ps.activeTaskControls.delete(type);
+          const aiWithQueue = this.deps.aiService as unknown as { resumeQueueScope?: (scope: string) => void };
+          aiWithQueue?.resumeQueueScope?.(queueScopeId);
+        }
       })
       .then((finalTask) => {
         // 成功路径：runner 已自行 updateTask({status:'success'})。确保内存清理。
@@ -523,8 +611,21 @@ export class TaskService {
         }
         const aiWithQueue = this.deps.aiService as unknown as { resumeQueueScope?: (scope: string) => void };
         if (aiWithQueue?.resumeQueueScope) aiWithQueue.resumeQueueScope(queueScopeId);
-        ps.activeTasks.delete(type);
-        ps.activeTaskControls.delete(type);
+        if (type === 'content-generation' && currentTask.status === 'success') {
+          void (async () => {
+            try {
+              const currentProject = await this.deps.prisma.project.findUnique({ where: { id: projectId }, select: { status: true } });
+              // submitted 是人工业务状态，保留它；草稿/进行中在正文全流程成功后自动进入已完成。
+              if (currentProject?.status === 'active' || currentProject?.status === 'draft') {
+                await this.deps.prisma.project.update({ where: { id: projectId }, data: { status: 'completed' } });
+              }
+            } catch {
+              // 项目状态同步失败不能回滚已经成功的正文任务；下次打开项目时由状态修复逻辑补齐。
+            }
+          })();
+        }
+        if (ps.activeTasks.get(type)?.task_id === task.task_id) ps.activeTasks.delete(type);
+        if (ps.activeTaskControls.get(type) === taskControl) ps.activeTaskControls.delete(type);
       });
 
     return currentTask;
@@ -535,6 +636,7 @@ export class TaskService {
     const ps = this.projectState(projectId);
     if (ps.activeTasks.has('content-generation')) return;
     const technicalPlan = (await this.deps.technicalPlanStore.loadTechnicalPlan(projectId)) || {};
+    if (ps.activeTasks.has('content-generation')) return;
     const contentTask = technicalPlan.contentGenerationTask as BackgroundTaskState | undefined;
     if (!isActiveTaskStatus(contentTask?.status)) return;
     // content-generation 特殊：标 paused（可点继续恢复），其余任务标 error。
@@ -569,6 +671,50 @@ export class TaskService {
     } as BackgroundTaskState;
     const state = await this.deps.technicalPlanStore.updateTechnicalPlan(projectId, { [taskField]: recoveredTask, ...(extraPartial || {}) });
     this.emit(projectId, recoveredTask, buildSnapshot(recoveredTask, state, undefined));
+  }
+
+  /**
+   * A server restart loses the in-memory runner while the database still says
+   * the outline task is running. Recreate it once from the persisted outline
+   * configuration; a second interruption is surfaced instead of looping.
+   */
+  private async recoverInterruptedOutlineGenerationTask(projectId: number): Promise<void> {
+    const ps = this.projectState(projectId);
+    if (ps.activeTasks.has('outline-generation')) return;
+    const technicalPlan = (await this.deps.technicalPlanStore.loadTechnicalPlan(projectId)) || {};
+    const task = technicalPlan.outlineGenerationTask as BackgroundTaskState | undefined;
+    const interruptedByRestart = task?.status === 'error'
+      && (task.error?.includes('上次目录生成未完成') || task.error?.includes('服务重启后再次中断'));
+    if (!isActiveTaskStatus(task?.status) && !interruptedByRestart) return;
+
+    const taskStats = task?.stats && typeof task.stats === 'object'
+      ? task.stats as Record<string, unknown>
+      : {};
+    const recoveryCount = Number(taskStats.recovery_count || 0);
+    if (recoveryCount >= 1) {
+      await this.recoverInterruptedSimpleTask(
+        projectId,
+        'outline-generation',
+        'outlineGenerationTask',
+        '目录生成在服务重启后再次中断，请检查服务状态后手动重新生成。',
+      );
+      return;
+    }
+
+    const payload: Record<string, unknown> = {
+      reference_knowledge_document_ids: Array.isArray(technicalPlan.referenceKnowledgeDocumentIds)
+        ? technicalPlan.referenceKnowledgeDocumentIds
+        : [],
+      reference_knowledge_item_ids: Array.isArray(technicalPlan.referenceKnowledgeItemIds)
+        ? technicalPlan.referenceKnowledgeItemIds
+        : [],
+      outline_expansion_mode: technicalPlan.outlineExpansionMode,
+      mirror_procurement: technicalPlan.mirrorProcurementEnabled !== false,
+      outline_word_control_options: technicalPlan.outlineWordControlOptions,
+      recovery_count: 1,
+    };
+
+    await this.startOutlineGeneration(projectId, payload);
   }
 
   private async recoverInterruptedBidAnalysisTask(projectId: number): Promise<void> {
@@ -656,11 +802,31 @@ export class TaskService {
 
   /** 全量崩溃恢复（某项目）：getActiveTasks 与 boot 扫描调用。 */
   async recoverAllInterruptedTasks(projectId: number): Promise<void> {
-    await this.recoverInterruptedSimpleTask(projectId, 'bid-section-extraction', 'bidSectionExtractionTask', '上次多标段识别未完成，请重新识别', { bidSectionExtractionStatus: 'error', bidSectionExtractionError: '上次多标段识别未完成，请重新识别' });
-    await this.recoverInterruptedBidAnalysisTask(projectId);
-    await this.recoverInterruptedSimpleTask(projectId, 'outline-generation', 'outlineGenerationTask', '上次目录生成未完成，请重新生成目录；如旧方案目录提取已有进度，将自动继续。');
-    await this.recoverInterruptedContentGenerationTask(projectId);
-    await this.recoverInterruptedSimpleTask(projectId, 'global-facts-generation', 'globalFactsTask', '上次全局事实设定未完成，请重新解析');
+    const tasks = await this.deps.prisma.technicalPlanTask.findMany({
+      where: { projectId },
+      select: { type: true, status: true, error: true, updatedAt: true },
+    });
+    const needsRecovery = (type: string) => {
+      const task = tasks.find((item) => item.type === type);
+      if (!task || this.projectState(projectId).activeTasks.has(type)) return false;
+      if (isActiveTaskStatus(task.status)) {
+        if (type === 'content-generation') {
+          const updatedAt = Date.parse(String(task.updatedAt || ''));
+          return !Number.isFinite(updatedAt) || Date.now() - updatedAt > CONTENT_TASK_STALE_AFTER_MS;
+        }
+        if (type !== 'outline-generation') return true;
+        const updatedAt = Date.parse(String(task.updatedAt || ''));
+        return !Number.isFinite(updatedAt) || Date.now() - updatedAt > OUTLINE_TASK_STALE_AFTER_MS;
+      }
+      return type === 'outline-generation'
+        && task.status === 'error'
+        && Boolean(task.error?.includes('上次目录生成未完成') || task.error?.includes('服务重启后再次中断'));
+    };
+    if (needsRecovery('bid-section-extraction')) await this.recoverInterruptedSimpleTask(projectId, 'bid-section-extraction', 'bidSectionExtractionTask', '上次多标段识别未完成，请重新识别', { bidSectionExtractionStatus: 'error', bidSectionExtractionError: '上次多标段识别未完成，请重新识别' });
+    if (needsRecovery('bid-analysis')) await this.recoverInterruptedBidAnalysisTask(projectId);
+    if (needsRecovery('outline-generation')) await this.recoverInterruptedOutlineGenerationTask(projectId);
+    if (needsRecovery('content-generation')) await this.recoverInterruptedContentGenerationTask(projectId);
+    if (needsRecovery('global-facts-generation')) await this.recoverInterruptedSimpleTask(projectId, 'global-facts-generation', 'globalFactsTask', '上次全局事实设定未完成，请重新解析');
     await this.recoverInterruptedRejectionCheckTasks(projectId);
     await this.recoverInterruptedDuplicateCheckTask(projectId);
     await this.recoverInterruptedResponseDeviationTask(projectId);
@@ -696,6 +862,10 @@ export class TaskService {
     return this.startTyped(projectId, 'bid-analysis', payload, {});
   }
 
+  startBidDocumentStructureExtraction(projectId: number, payload?: Record<string, unknown>): Promise<BackgroundTaskState> {
+    return this.startTyped(projectId, 'extract-bid-document-structure', payload, {});
+  }
+
   startOutlineGeneration(projectId: number, payload?: Record<string, unknown>): Promise<BackgroundTaskState> {
     const p = payload || {};
     return this.startTyped(projectId, 'outline-generation', payload, {
@@ -720,13 +890,22 @@ export class TaskService {
     const control = ps.activeTaskControls.get('content-generation');
     const aiWithQueue = this.deps.aiService as unknown as { pauseQueueScope?: (scope: string) => void };
     if (task && isActiveTaskStatus(task.status) && control) {
+      const pausing = control.requestPause();
       if (control.queueScopeId && aiWithQueue?.pauseQueueScope) aiWithQueue.pauseQueueScope(control.queueScopeId);
-      return control.requestPause();
+      return pausing;
     }
     const technicalPlan = (await this.deps.technicalPlanStore.loadTechnicalPlan(projectId)) || {};
-    const contentTask = technicalPlan.contentGenerationTask as BackgroundTaskState | undefined;
-    if (contentTask?.status === 'paused' || contentTask?.status === 'pausing') return contentTask;
-    throw new Error('当前没有正在生成的正文任务。');
+    let contentTask = technicalPlan.contentGenerationTask as BackgroundTaskState | undefined;
+    if (!contentTask) throw new Error('当前没有正文生成任务。');
+    // 页面状态可能落后于服务端，或服务刚重启导致内存控制句柄丢失。
+    // 先把数据库中残留的 running/pausing 任务按中断恢复为 paused，再返回最新状态，
+    // 让重复点击暂停成为幂等操作，不再返回误导性的 409。
+    if (isActiveTaskStatus(contentTask.status)) {
+      await this.recoverInterruptedContentGenerationTask(projectId);
+      const refreshed = (await this.deps.technicalPlanStore.loadTechnicalPlan(projectId)) || {};
+      contentTask = (refreshed.contentGenerationTask as BackgroundTaskState | undefined) || contentTask;
+    }
+    return contentTask;
   }
 
   startRejectionItemsExtraction(projectId: number, payload?: Record<string, unknown>): Promise<BackgroundTaskState> {

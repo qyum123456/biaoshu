@@ -1,7 +1,7 @@
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Popover from '@radix-ui/react-popover';
 import * as Switch from '@radix-ui/react-switch';
-import { memo, useCallback, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { MarkdownEditor, MarkdownFullscreenViewer, MarkdownRenderer, useToast } from '../../../shared/ui';
 import type { ClientConfig, ImageModelStatus, OutlineData, OutlineItem } from '../../../shared/types';
 import { countReadableWords } from '../../../shared/utils/wordCount';
@@ -10,11 +10,24 @@ import type { ExportFormatConfig } from '../../../shared/types/exportFormat';
 import { DEFAULT_EXPORT_FORMAT } from '../../../shared/types/exportFormat';
 import { buildExportFormatCssVars } from '../../../shared/utils/exportFormatCss';
 import { formatOutlineTitle } from '../../../shared/utils/outlineNumbering';
+import ContentKnowledgePicker from '../components/ContentKnowledgePicker';
+import WorkflowRefreshButton from '../components/WorkflowRefreshButton';
+import { collectContentGenerationLeaves, collectLeafItems as collectAllLeafItems, isOutlineDisplayTarget } from '../utils/contentGenerationTargets';
+import SubjectReplacementCard from './SubjectReplacementCard';
+import type { SubjectReplacement } from '../../../shared/api/projects';
+import {
+  analyzeSubjectIdentity,
+  buildSubjectIdentityReplacements,
+  shouldBlockSubjectIdentityBeforeNext,
+  shouldPromptSubjectIdentityConfirmation,
+  type SubjectAliasCandidate,
+} from '../utils/subjectIdentity';
 import aiImageExampleUrl from '../../../../assets/generate_img_example/ai.png';
 import mermaidImageExampleUrl from '../../../../assets/generate_img_example/mermaid.png';
 import htmlImageExampleUrl from '../../../../assets/generate_img_example/html.png';
 
 interface ContentEditPageProps {
+  onRefresh?: () => void | Promise<void>;
   workflowKind: TechnicalPlanWorkflowKind;
   outlineData: OutlineData | null;
   task?: BackgroundTaskState;
@@ -22,7 +35,18 @@ interface ContentEditPageProps {
   contentIllustrationPlan?: ContentIllustrationPlanState;
   sections: ContentGenerationSections;
   onContentGenerationOptionsChange: (options: ContentGenerationOptions) => Promise<void> | void;
+  referenceKnowledgeDocumentIds?: string[];
+  referenceKnowledgeItemIds?: string[];
+  onReferenceKnowledgeChange?: (documentIds: string[], itemIds: string[]) => Promise<void> | void;
+  bidderName?: string;
+  buyerName?: string;
+  tenderMarkdown?: string;
+  subjectIdentityPromptKey?: string;
+  subjectReplacements?: SubjectReplacement[];
+  onBidderNameChange?: (value: string) => Promise<void> | void;
+  onSubjectReplacementsChange?: (value: SubjectReplacement[]) => Promise<void> | void;
   onContentSaved: (item: OutlineItem, content: string) => Promise<void> | void;
+  onTaskStarted?: (task: BackgroundTaskState) => void;
 }
 
 type TreeStatus = ContentGenerationSectionStatus | 'partial' | 'planning';
@@ -113,6 +137,7 @@ const defaultContentGenerationOptions: ContentGenerationOptions = {
   maxHtmlImages: 10,
   htmlImageTypes: DEFAULT_HTML_IMAGE_TYPES,
   tableRequirement: 'heavy',
+  fillFixedFormatNodes: true,
   enableConsistencyAudit: true,
   consistencyRepairMode: 'agent',
   enableOriginalPlanCoverageAudit: false,
@@ -159,15 +184,12 @@ function normalizeGenerationOptions(options: ContentGenerationOptions | DraftCon
     maxHtmlImages: Math.max(0, Math.min(Number.isFinite(requestedMaxHtmlImages) ? Math.round(requestedMaxHtmlImages) : fallback.maxHtmlImages, maxAiImagesLimit)),
     htmlImageTypes: String(options?.htmlImageTypes ?? fallback.htmlImageTypes),
     tableRequirement: isContentTableRequirement(tableRequirement) ? tableRequirement : fallback.tableRequirement,
+    fillFixedFormatNodes: options?.fillFixedFormatNodes !== false,
     enableConsistencyAudit: Boolean(options?.enableConsistencyAudit ?? fallback.enableConsistencyAudit),
     consistencyRepairMode: isConsistencyRepairMode(options?.consistencyRepairMode) ? options.consistencyRepairMode : fallback.consistencyRepairMode,
     enableOriginalPlanCoverageAudit: isExpansionWorkflow ? Boolean(options?.enableOriginalPlanCoverageAudit ?? fallback.enableOriginalPlanCoverageAudit) : false,
     originalPlanCoverageRepairMode: isExpansionWorkflow && isOriginalPlanCoverageRepairMode(options?.originalPlanCoverageRepairMode) ? options.originalPlanCoverageRepairMode : fallback.originalPlanCoverageRepairMode,
   };
-}
-
-function collectLeafItems(items: OutlineItem[]): OutlineItem[] {
-  return items.flatMap((item) => item.children?.length ? collectLeafItems(item.children) : [item]);
 }
 
 function findItem(items: OutlineItem[], id: string): OutlineItem | null {
@@ -226,6 +248,27 @@ function getTreeStatus(item: OutlineItem, sections: ContentGenerationSections): 
   return 'idle';
 }
 
+function visibleOutlineItems(items: OutlineItem[]): OutlineItem[] {
+  return items
+    .filter(isOutlineDisplayTarget)
+    .map((item) => {
+      if (!item.children?.length) return item;
+      const children = visibleOutlineItems(item.children);
+      return children.length ? { ...item, children } : { ...item, children: undefined };
+    });
+}
+
+function isFixedFillOutlineItem(item: OutlineItem): boolean {
+  const id = String(item.id || '');
+  const mode = String(item.contentMode || '');
+  const kind = String((item as OutlineItem & { templateFillKind?: unknown }).templateFillKind || '');
+  const note = String(item.contentModeNote || '');
+  return /^format-part-\d+-(?:field|table|node)-\d+(?:-node-\d+)*$/u.test(id)
+    || mode === 'template-fill'
+    || ['field', 'form', 'table'].includes(kind)
+    || (/固定格式/u.test(note) && /只填对应位置|仅填写对应空白项|对应说明和可由现有资料支持/u.test(note));
+}
+
 function getParentStatus(childStatuses: TreeStatus[]): TreeStatus {
   if (childStatuses.some((status) => status === 'running')) return 'running';
   if (childStatuses.every((status) => status === 'success')) return 'success';
@@ -281,13 +324,26 @@ function ContentEditPage({
   contentGenerationOptions,
   contentIllustrationPlan,
   sections,
+  onRefresh,
   onContentGenerationOptionsChange,
+  referenceKnowledgeDocumentIds = [],
+  referenceKnowledgeItemIds = [],
+  onReferenceKnowledgeChange,
+  bidderName = '',
+  buyerName = '',
+  tenderMarkdown = '',
+  subjectIdentityPromptKey,
+  subjectReplacements = [],
+  onBidderNameChange,
+  onSubjectReplacementsChange,
   onContentSaved,
 }: ContentEditPageProps) {
   const { showToast } = useToast();
   const isExpansionWorkflow = workflowKind === 'existing-plan-expansion';
-  const leaves = useMemo(() => outlineData?.outline ? collectLeafItems(outlineData.outline) : [], [outlineData]);
+  const leaves = useMemo(() => outlineData?.outline ? collectContentGenerationLeaves(outlineData.outline) : [], [outlineData]);
+  const visibleOutline = useMemo(() => outlineData?.outline ? visibleOutlineItems(outlineData.outline) : [], [outlineData]);
   const [selectedItemId, setSelectedItemId] = useState('');
+  const [expandedFixedGroups, setExpandedFixedGroups] = useState<Set<string>>(new Set());
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [isPreviewing, setIsPreviewing] = useState(false);
   const [draftContent, setDraftContent] = useState('');
@@ -297,12 +353,18 @@ function ContentEditPage({
   const [statsCollapsed, setStatsCollapsed] = useState(false);
   const [imageModelStatus, setImageModelStatus] = useState<ImageModelStatus>('untested');
   const [generationDialogOpen, setGenerationDialogOpen] = useState(false);
+  const [knowledgePickerOpen, setKnowledgePickerOpen] = useState(false);
   const [draftGenerationOptions, setDraftGenerationOptions] = useState<DraftContentGenerationOptions>(defaultContentGenerationOptions);
   const [htmlImageTypesDialogOpen, setHtmlImageTypesDialogOpen] = useState(false);
   const [htmlImageTypesDraft, setHtmlImageTypesDraft] = useState(DEFAULT_HTML_IMAGE_TYPES);
   const [pendingMinimumWordsChoice, setPendingMinimumWordsChoice] = useState<PendingMinimumWordsChoice | null>(null);
   const [previewImage, setPreviewImage] = useState<{ src: string; alt: string } | null>(null);
   const [pausePending, setPausePending] = useState(false);
+  const [bidderNameDraft, setBidderNameDraft] = useState(bidderName || '');
+  const [buyerNameDraft, setBuyerNameDraft] = useState(buyerName || '');
+  const [identityDialogOpen, setIdentityDialogOpen] = useState(false);
+  const [identitySaving, setIdentitySaving] = useState(false);
+  const seedAttemptedRef = useRef(false);
   const [exportFormat, setExportFormat] = useState<ExportFormatConfig>(DEFAULT_EXPORT_FORMAT);
   const [developerMode, setDeveloperMode] = useState(false);
   const firstLeafId = leaves[0]?.id || '';
@@ -348,7 +410,7 @@ function ContentEditPage({
   const contentCorrecting = originalAuditing || auditing || tableCleaning;
   const illustrationPlanning = phaseVisible && contentStats?.phase === 'illustration-planning';
   const illustrationGenerating = phaseVisible && contentStats?.phase === 'illustration-generating';
-  const outlineMeta = useMemo(() => outlineData?.outline ? buildOutlineMeta(outlineData.outline, sections, planning) : new Map<string, OutlineNodeMeta>(), [outlineData, planning, sections]);
+  const outlineMeta = useMemo(() => visibleOutline.length ? buildOutlineMeta(visibleOutline, sections, planning) : new Map<string, OutlineNodeMeta>(), [visibleOutline, planning, sections]);
   const contentSummary = useMemo(() => leaves.reduce((summary, item) => {
     const status = getLeafStatus(item, sections);
     return {
@@ -555,10 +617,28 @@ function ContentEditPage({
       return;
     }
 
-    if (!selectedItemId || !findItem(outlineData.outline, selectedItemId)) {
+    if (!selectedItemId || !leaves.some((item) => item.id === selectedItemId)) {
       setSelectedItemId(firstLeafId || outlineData.outline[0].id);
     }
-  }, [firstLeafId, outlineData, selectedItemId]);
+  }, [firstLeafId, leaves, outlineData, selectedItemId]);
+
+  useEffect(() => {
+    const groups = new Set<string>();
+    const visit = (items: OutlineItem[]) => {
+      items.forEach((item) => {
+        if (item.children?.length) {
+          const children = item.children;
+          if (children.length > 0 && children.every(isFixedFillOutlineItem)) groups.add(String(item.id || ''));
+          visit(children);
+        }
+      });
+    };
+    visit(outlineData?.outline || []);
+    setExpandedFixedGroups((previous) => {
+      const next = new Set([...previous].filter((id) => !groups.has(id)));
+      return next.size === previous.size ? previous : next;
+    });
+  }, [outlineData]);
 
   useEffect(() => {
     window.yibiao?.config.load()
@@ -587,7 +667,126 @@ function ContentEditPage({
     setDraftContent('');
   }, [editingItemId, selectedItem]);
 
+
+  useEffect(() => {
+    setBidderNameDraft(bidderName || '');
+  }, [bidderName]);
+
+  useEffect(() => {
+    setBuyerNameDraft((prev) => prev || buyerName || '');
+  }, [buyerName]);
+
+  const subjectIdentity = useMemo(() => analyzeSubjectIdentity({
+    bidderName: bidderNameDraft || bidderName,
+    buyerName: buyerNameDraft || buyerName,
+    tenderMarkdown,
+    existingReplacements: subjectReplacements,
+  }), [bidderName, bidderNameDraft, buyerName, buyerNameDraft, subjectReplacements, tenderMarkdown]);
+
+  const detectedAliases = useMemo(() => [
+    ...subjectIdentity.bidder.aliases,
+    ...subjectIdentity.buyer.aliases,
+  ].filter((item) => item.evidence || item.confidence !== 'default' || item.needsReview), [subjectIdentity]);
+
+  const readPromptStatus = () => {
+    if (!subjectIdentityPromptKey) return null;
+    const status = window.localStorage.getItem(subjectIdentityPromptKey);
+    return status === 'confirmed' || status === 'dismissed' ? status : null;
+  };
+
+  useEffect(() => {
+    if (seedAttemptedRef.current) return;
+    if (!shouldPromptSubjectIdentityConfirmation({
+      bidderName,
+      buyerName,
+      tenderMarkdown,
+      existingReplacements: subjectReplacements,
+      promptStatus: readPromptStatus(),
+    })) return;
+    seedAttemptedRef.current = true;
+    setIdentityDialogOpen(true);
+  }, [subjectReplacements, bidderName, buyerName, tenderMarkdown, subjectIdentityPromptKey]);
+
+  const confirmSubjectIdentity = async () => {
+    const bidder = bidderNameDraft.trim();
+    const buyer = buyerNameDraft.trim();
+    if (!bidder) {
+      showToast('请先填写我方公司全称', 'info');
+      return;
+    }
+    if (!onBidderNameChange || !onSubjectReplacementsChange) {
+      showToast('当前项目无法保存投标主体', 'info');
+      return;
+    }
+    try {
+      setIdentitySaving(true);
+      await onBidderNameChange(bidder);
+      const replacements = buildSubjectIdentityReplacements({
+        bidderName: bidder,
+        buyerName: buyer,
+        tenderMarkdown,
+        existingReplacements: subjectReplacements,
+      });
+      await onSubjectReplacementsChange(replacements);
+      if (subjectIdentityPromptKey) window.localStorage.setItem(subjectIdentityPromptKey, 'confirmed');
+      setIdentityDialogOpen(false);
+      showToast('投标主体身份与代称替换表已确认', 'success');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '保存投标主体身份失败', 'error');
+    } finally {
+      setIdentitySaving(false);
+    }
+  };
+
+  const openIdentityDialog = () => {
+    setBidderNameDraft(bidderNameDraft || bidderName || '');
+    setBuyerNameDraft(buyerNameDraft || buyerName || '');
+    setIdentityDialogOpen(true);
+  };
+
+  const ensureSubjectIdentityConfirmed = () => {
+    if (!shouldBlockSubjectIdentityBeforeNext(readPromptStatus())) return true;
+    openIdentityDialog();
+    showToast('请先确认投标主体后再生成正文', 'info');
+    return false;
+  };
+
+  const commitBidderName = async (value: string) => {
+    const name = value.trim();
+    setBidderNameDraft(name);
+    if (!onBidderNameChange) return;
+    try {
+      if (name !== bidderName) {
+        await onBidderNameChange(name);
+      }
+      if (name && onSubjectReplacementsChange && subjectReplacements.length === 0) {
+        await onSubjectReplacementsChange(buildSubjectIdentityReplacements({
+          bidderName: name,
+          buyerName: buyerNameDraft || buyerName,
+          tenderMarkdown,
+        }));
+      }
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '保存我方公司全称失败', 'error');
+    }
+  };
+
+  const renderAliasCandidates = (title: string, aliases: SubjectAliasCandidate[]) => (
+    <div className="subject-identity-alias-panel">
+      <strong>{title}</strong>
+      <div className="subject-identity-alias-list">
+        {aliases.map((item) => (
+          <span className={`subject-identity-alias-chip${item.needsReview ? ' needs-review' : ''}`} key={`${item.group}-${item.alias}`}>
+            {item.alias}
+            {item.needsReview && <em>需确认</em>}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+
   const openGenerationDialog = async () => {
+    if (!ensureSubjectIdentityConfirmed()) return;
     if (!outlineData?.outline?.length) {
       showToast('请先生成目录', 'info');
       return;
@@ -653,6 +852,7 @@ function ContentEditPage({
     && totalWords < minimumWords;
 
   const openGenerationChoiceOrDialog = async () => {
+    if (!ensureSubjectIdentityConfirmed()) return;
     if (!outlineData?.outline?.length) {
       showToast('请先生成目录', 'info');
       return;
@@ -786,6 +986,8 @@ function ContentEditPage({
 
     await window.yibiao?.tasks.startContentGeneration({
       regenerate,
+      referenceKnowledgeDocumentIds,
+      referenceKnowledgeItemIds,
       generationOptions: {
         useAiImages: nextImageModelAvailable && savedGenerationOptions.useAiImages,
         maxAiImages: savedGenerationOptions.maxAiImages,
@@ -795,6 +997,7 @@ function ContentEditPage({
         maxHtmlImages: savedGenerationOptions.maxHtmlImages,
         htmlImageTypes: savedGenerationOptions.htmlImageTypes,
         tableRequirement: savedGenerationOptions.tableRequirement,
+        fillFixedFormatNodes: savedGenerationOptions.fillFixedFormatNodes !== false,
         enableConsistencyAudit: savedGenerationOptions.enableConsistencyAudit,
         consistencyRepairMode: savedGenerationOptions.consistencyRepairMode,
         enableOriginalPlanCoverageAudit: isExpansionWorkflow && savedGenerationOptions.enableOriginalPlanCoverageAudit,
@@ -904,6 +1107,7 @@ function ContentEditPage({
           maxHtmlImages: savedGenerationOptions.maxHtmlImages,
           htmlImageTypes: savedGenerationOptions.htmlImageTypes,
           tableRequirement: savedGenerationOptions.tableRequirement,
+          fillFixedFormatNodes: savedGenerationOptions.fillFixedFormatNodes !== false,
           enableConsistencyAudit: savedGenerationOptions.enableConsistencyAudit,
           consistencyRepairMode: savedGenerationOptions.consistencyRepairMode,
           enableOriginalPlanCoverageAudit: isExpansionWorkflow && savedGenerationOptions.enableOriginalPlanCoverageAudit,
@@ -971,6 +1175,9 @@ function ContentEditPage({
     const isLeaf = !item.children?.length;
     const leafCount = meta?.leafCount || 0;
     const words = meta?.words || 0;
+    const hasChildren = Boolean(item.children?.length);
+    const fixedOnlyGroup = hasChildren && item.children!.every(isFixedFillOutlineItem);
+    const childrenExpanded = !fixedOnlyGroup || expandedFixedGroups.has(String(item.id || ''));
 
     return (
       <div
@@ -983,6 +1190,25 @@ function ContentEditPage({
           className={`content-outline-item is-${status}${selectedItemId === item.id ? ' is-active' : ''}`}
           onClick={() => setSelectedItemId(item.id)}
         >
+          {fixedOnlyGroup && (
+            <button
+              type="button"
+              className="content-outline-group-toggle"
+              aria-label={`${childrenExpanded ? '折叠' : '展开'}固定填写项`}
+              aria-expanded={childrenExpanded}
+              onClick={(event) => {
+                event.stopPropagation();
+                setExpandedFixedGroups((previous) => {
+                  const next = new Set(previous);
+                  const id = String(item.id || '');
+                  if (next.has(id)) next.delete(id); else next.add(id);
+                  return next;
+                });
+              }}
+            >
+              {childrenExpanded ? '⌄' : '›'}
+            </button>
+          )}
           <span className="content-outline-dot" aria-hidden="true" />
           <span className="content-outline-text">
             <strong>{formatOutlineTitle(item.id, item.title, exportFormat.headings[Math.min(item.id.split('.').length - 1, 5)])}</strong>
@@ -1026,7 +1252,7 @@ function ContentEditPage({
             <em>{statusLabels[status]}</em>
           )}
         </button>
-        {item.children?.length ? renderTree(item.children, level + 1) : null}
+        {hasChildren && childrenExpanded ? renderTree(item.children!, level + 1) : null}
       </div>
     );
   });
@@ -1036,7 +1262,7 @@ function ContentEditPage({
       <div className="plan-step-body content-generation-page">
         <section className="markdown-empty-state content-generation-empty">
           <strong>暂无目录</strong>
-          <p>请先在目录生成步骤完成技术方案目录，再进入正文生成。</p>
+          <p>请先在目录生成步骤完成来自招标文件的目录结构，再进入正文生成。</p>
         </section>
       </div>
     );
@@ -1046,9 +1272,9 @@ function ContentEditPage({
     <div className={`plan-step-body content-generation-page${showIllustrationStats ? ' has-dev-stats' : ''}`}>
       <section className="content-generation-command-bar">
         <div>
-          <span className="section-kicker">STEP 05</span>
+          <span className="section-kicker">STEP 04</span>
           <strong>正文生成</strong>
-          <p>按目录叶子小节并发生成技术方案正文，页面切换不会中断后台任务。</p>
+          <p>按招标文件锁定的目录生成正文，并为固定格式中的填写位置补充内容；页面切换不会中断后台任务。</p>
         </div>
         <div className="content-generation-stats" aria-label="正文生成统计">
           <span><strong>{leaves.length}</strong> 个小节</span>
@@ -1062,6 +1288,7 @@ function ContentEditPage({
           )}
         </div>
         <div className="content-generation-actions">
+          {onRefresh ? <WorkflowRefreshButton onClick={onRefresh} /> : null}
           <button
             type="button"
             className="outline-config-action"
@@ -1080,6 +1307,29 @@ function ContentEditPage({
           </button>
         </div>
       </section>
+
+      {(onBidderNameChange || onSubjectReplacementsChange) && (
+        <details className="content-generation-project-context">
+          <summary>项目上下文与投标主体</summary>
+          <div className="content-generation-project-context-body">
+            {onBidderNameChange && (
+              <label className="content-generation-config-row">
+                <span><strong>投标人法定全称</strong></span>
+                <input
+                  type="text"
+                  value={bidderNameDraft}
+                  onChange={(event) => setBidderNameDraft(event.target.value)}
+                  onBlur={(event) => { void commitBidderName(event.target.value); }}
+                  placeholder="请填写营业执照上的企业全称"
+                />
+              </label>
+            )}
+            {onSubjectReplacementsChange && (
+              <SubjectReplacementCard value={subjectReplacements} onChange={onSubjectReplacementsChange} onConfirmIdentity={openIdentityDialog} />
+            )}
+          </div>
+        </details>
+      )}
 
       {showIllustrationStats && (
         <aside className="content-dev-stats-panel" aria-label="开发者配图统计">
@@ -1126,7 +1376,7 @@ function ContentEditPage({
             )}
           </div>
           <div className="content-outline-list">
-            {renderTree(outlineData.outline)}
+            {renderTree(visibleOutline)}
           </div>
         </aside>
 
@@ -1169,7 +1419,7 @@ function ContentEditPage({
               )}
             </MarkdownFullscreenViewer>
           ) : selectedItem && selectedIsLeaf && selectedContent.trim() ? (
-            <MarkdownFullscreenViewer className="markdown-viewer content-generation-output export-format-preview" style={exportFormatPreviewStyle} title={`${selectedItem.id} ${selectedItem.title}全屏查看`}>
+            <MarkdownFullscreenViewer key={selectedItem.id} className="markdown-viewer content-generation-output export-format-preview" style={exportFormatPreviewStyle} title={`${selectedItem.id} ${selectedItem.title}全屏查看`}>
               <MarkdownContent content={selectedContent} onPreviewImage={handlePreviewImage} />
             </MarkdownFullscreenViewer>
           ) : selectedItem && selectedIsLeaf ? (
@@ -1180,22 +1430,107 @@ function ContentEditPage({
           ) : (
             <div className="markdown-empty-state content-generation-empty">
               <strong>当前是目录分组</strong>
-              <p>该目录下包含 {selectedItem?.children ? collectLeafItems(selectedItem.children).length : 0} 个小节，请选择叶子小节查看具体正文。</p>
+              <p>该目录下包含 {selectedItem?.children ? collectAllLeafItems(selectedItem.children).length : 0} 个小节，请选择叶子小节查看具体正文。</p>
             </div>
           )}
         </article>
       </section>
 
+
+      <Dialog.Root open={identityDialogOpen} onOpenChange={(open) => !identitySaving && setIdentityDialogOpen(open)}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="content-regenerate-modal" />
+          <Dialog.Content className="subject-identity-dialog" aria-describedby={undefined}>
+            <div className="content-regenerate-card-head">
+              <div>
+                <Dialog.Title>确认投标主体与代称替换</Dialog.Title>
+                <Dialog.Description>
+                  系统会基于招标文件自动建议代称，确认后用于正文落库前的确定性替换。
+                </Dialog.Description>
+              </div>
+              <Dialog.Close className="detail-help-close" type="button" aria-label="关闭主体确认弹窗" disabled={identitySaving}>×</Dialog.Close>
+            </div>
+
+            <div className="subject-identity-form-grid">
+              <label>
+                <span>我方公司全称</span>
+                <input
+                  value={bidderNameDraft}
+                  onChange={(event) => setBidderNameDraft(event.target.value)}
+                  placeholder="请填写营业执照上的企业全称"
+                  autoComplete="off"
+                />
+              </label>
+              <label>
+                <span>采购人/招标人全称</span>
+                <input
+                  value={buyerNameDraft}
+                  onChange={(event) => setBuyerNameDraft(event.target.value)}
+                  placeholder="系统会优先从招标解析的甲方信息带出"
+                  autoComplete="off"
+                />
+              </label>
+            </div>
+
+            <div className="subject-identity-preview">
+              {renderAliasCandidates('我方代称', subjectIdentity.bidder.aliases)}
+              {renderAliasCandidates('采购人代称', subjectIdentity.buyer.aliases)}
+            </div>
+
+            {detectedAliases.length > 0 && (
+              <div className="subject-identity-evidence-card">
+                <span className="section-kicker">自动识别证据</span>
+                <div className="subject-identity-evidence-list">
+                  {detectedAliases.map((item) => (
+                    <div className={`subject-identity-evidence-item${item.needsReview ? ' needs-review' : ''}`} key={`evidence-${item.group}-${item.alias}`}>
+                      <div>
+                        <strong>{item.alias}</strong>
+                        <span>{item.group === 'bidder' ? '我方组' : '采购人组'} · {item.reason}</span>
+                      </div>
+                      {item.evidence && <p>{item.evidence}</p>}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="subject-identity-dialog-actions">
+              <Dialog.Close
+                className="secondary-action"
+                type="button"
+                disabled={identitySaving}
+                onClick={() => {
+                  if (subjectIdentityPromptKey) window.localStorage.setItem(subjectIdentityPromptKey, 'dismissed');
+                }}
+              >
+                稍后处理
+              </Dialog.Close>
+              <button type="button" className="primary-action" onClick={() => void confirmSubjectIdentity()} disabled={identitySaving}>
+                {identitySaving ? '保存中...' : '确认使用'}
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
       <Dialog.Root
         open={generationDialogOpen}
         onOpenChange={(open) => {
           setGenerationDialogOpen(open);
-          if (!open) setHtmlImageTypesDialogOpen(false);
+          if (!open) {
+            setHtmlImageTypesDialogOpen(false);
+            setKnowledgePickerOpen(false);
+          }
         }}
       >
         <Dialog.Portal>
           <Dialog.Overlay className="content-regenerate-modal" />
-          <Dialog.Content className="content-generation-config-card" aria-describedby={undefined}>
+          <Dialog.Content
+            className="content-generation-config-card"
+            aria-describedby={undefined}
+            onInteractOutside={(event) => { if (knowledgePickerOpen) event.preventDefault(); }}
+            onEscapeKeyDown={(event) => { if (knowledgePickerOpen) event.preventDefault(); }}
+          >
             <div className="content-regenerate-card-head">
               <Dialog.Title>正文生成配置</Dialog.Title>
             </div>
@@ -1215,6 +1550,27 @@ function ContentEditPage({
               <div className="content-generation-config-note">
                 全文字数、最多字数和每小节字数由 STEP 03「目录生成配置」统一控制；如需调整，请回到 STEP 03 修改并重新生成目录后再生成正文。
               </div>
+              <div className="content-generation-config-row content-generation-knowledge-row">
+                <div>
+                  <strong>参考知识库</strong>
+                  <span>为正文生成提供可检索的企业资料、技术方案和实施案例。</span>
+                </div>
+                <div className="content-generation-knowledge-control">
+                  <em>
+                    {referenceKnowledgeDocumentIds.length
+                      ? `已选 ${referenceKnowledgeDocumentIds.length} 个文档${referenceKnowledgeItemIds.length ? `、${referenceKnowledgeItemIds.length} 个条目` : '（未选条目时检索文档内全部条目）'}，开始生成后将按小节检索引用`
+                      : '尚未选择，生成时不会检索企业知识库'}
+                  </em>
+                  <button
+                    type="button"
+                    className="secondary-action"
+                    onClick={() => setKnowledgePickerOpen(true)}
+                    disabled={generationStrategyLocked || taskInFlight}
+                  >
+                    选择
+                  </button>
+                </div>
+              </div>
               <label className="content-generation-config-row">
                 <span>
                   <strong>全文一致性审计</strong>
@@ -1225,6 +1581,21 @@ function ContentEditPage({
                   disabled={generationStrategyLocked}
                   onCheckedChange={(checked) => setDraftGenerationOptions((prev) => ({ ...prev, enableConsistencyAudit: checked }))}
                   aria-label="是否启用全文一致性审计"
+                >
+                  <Switch.Thumb className="content-generation-switch-thumb" />
+                </Switch.Root>
+              </label>
+              <label className="content-generation-config-row">
+                <span>
+                  <strong>填充固定格式节点</strong>
+                  <small>保留招标文件的目录、表格和版式，只填写有依据的内容；资料不足处标记待补充。</small>
+                </span>
+                <Switch.Root
+                  className="content-generation-switch"
+                  checked={draftGenerationOptions.fillFixedFormatNodes !== false}
+                  disabled={generationStrategyLocked}
+                  onCheckedChange={(checked) => setDraftGenerationOptions((prev) => ({ ...prev, fillFixedFormatNodes: checked }))}
+                  aria-label="是否填充固定格式节点"
                 >
                   <Switch.Thumb className="content-generation-switch-thumb" />
                 </Switch.Root>
@@ -1402,6 +1773,16 @@ function ContentEditPage({
                 </>
               )}
             </div>
+            <ContentKnowledgePicker
+              open={knowledgePickerOpen}
+              selectedIds={referenceKnowledgeDocumentIds}
+              selectedItemIds={referenceKnowledgeItemIds}
+              disabled={generationStrategyLocked || taskInFlight}
+              onOpenChange={setKnowledgePickerOpen}
+              onSave={async (documentIds, itemIds) => {
+                await onReferenceKnowledgeChange?.(documentIds, itemIds);
+              }}
+            />
             <div className="content-regenerate-actions">
               <Dialog.Close className="secondary-action" type="button">取消</Dialog.Close>
               <button type="button" className="secondary-action" onClick={saveGenerationOptions} disabled={taskInFlight || paused}>

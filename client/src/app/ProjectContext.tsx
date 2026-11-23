@@ -19,7 +19,6 @@ interface ProjectContextValue {
   activeProject: Project | null;
   loading: boolean;
   resolved: boolean;
-  projectEpoch: number;
   switchTo: (id: number) => Promise<void>;
   createAndSwitch: (name: string, description?: string) => Promise<Project>;
   refresh: () => void;
@@ -38,7 +37,6 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
 
   // undefined = 尚未完成首次解析；number = 已选定；null = 无项目。
   const [activeId, setActiveId] = useState<number | null | undefined>(undefined);
-  const [epoch, setEpoch] = useState(0);
   const resolvedRef = useRef(false);
 
   // 首次解析：config 提示 → 首个项目 → null。仅跑一次。
@@ -67,20 +65,17 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
     if (activeId === undefined) return;
     setActiveProjectId(activeId);
     sseManager.reconnect();
-    // 工作区数据按项目隔离；切项目后所有已挂载查询重取（header 已是新 projectId）。
-    void qc.invalidateQueries();
-    setEpoch((e) => e + 1);
+    // Project-scoped pages load from the updated project header on mount.
   }, [activeId, qc]);
 
-  const switchTo = useCallback(
-    async (id: number): Promise<void> => {
-      await activateProject(id);
-      // 同步置 http header，避免新挂载的子页（如技术方案/汇总页）mount 效应在 context effect 之前读到旧 projectId。
+  const switchTo = useCallback((id: number): Promise<void> => {
       setActiveProjectId(id);
       setActiveId(id);
-    },
-    [],
-  );
+      void activateProject(id).catch((error) => {
+        console.warn('保存当前项目失败', error);
+      });
+      return Promise.resolve();
+    }, []);
 
   const createAndSwitch = useCallback(
     async (name: string, description?: string): Promise<Project> => {
@@ -104,12 +99,11 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
       activeProject: active,
       loading: projectsLoading,
       resolved: activeId !== undefined,
-      projectEpoch: epoch,
       switchTo,
       createAndSwitch,
       refresh,
     };
-  }, [list, activeId, projectsLoading, epoch, switchTo, createAndSwitch, refresh]);
+  }, [list, activeId, projectsLoading, switchTo, createAndSwitch, refresh]);
 
   return <ProjectContext.Provider value={value}>{children}</ProjectContext.Provider>;
 }

@@ -11,11 +11,14 @@ import {
   shouldPromptSubjectIdentityConfirmation,
   type SubjectAliasCandidate,
 } from '../utils/subjectIdentity';
+import WorkflowRefreshButton from '../components/WorkflowRefreshButton';
 
 interface GlobalFactsPageProps {
+  onRefresh: () => void;
   outlineData: OutlineData | null;
   globalFacts: GlobalFactGroupState[];
   task?: BackgroundTaskState;
+  contentGenerationTask?: BackgroundTaskState;
   subjectReplacements: SubjectReplacement[];
   bidderName: string;
   bidAnalysisBuyerName?: string;
@@ -54,9 +57,11 @@ function getProgress(task: BackgroundTaskState | undefined, hasFacts: boolean) {
 }
 
 function GlobalFactsPage({
+  onRefresh,
   outlineData,
   globalFacts,
   task,
+  contentGenerationTask,
   subjectReplacements,
   bidderName,
   bidAnalysisBuyerName,
@@ -81,6 +86,7 @@ function GlobalFactsPage({
   const [buyerNameDraft, setBuyerNameDraft] = useState(bidAnalysisBuyerName || '');
   const hasOutline = Boolean(outlineData?.outline?.length);
   const running = starting || task?.status === 'running';
+  const contentActive = contentGenerationTask?.status === 'running' || contentGenerationTask?.status === 'pausing';
   const taskFailed = task?.status === 'error';
   const activeGroup = globalFacts.find((group) => group.id === selectedGroupId) || globalFacts[0] || null;
   const progress = getProgress(task, globalFacts.length > 0);
@@ -100,6 +106,10 @@ function GlobalFactsPage({
   ].filter((item) => item.evidence || item.confidence !== 'default' || item.needsReview), [subjectIdentity]);
 
   const startGeneration = useCallback(async () => {
+    if (contentActive) {
+      showToast('请先暂停正文生成，待暂停完成后再重新解析全局事实', 'info');
+      return;
+    }
     if (!hasOutline) {
       showToast('请先生成目录，再进行全局事实设定', 'info');
       return;
@@ -116,7 +126,7 @@ function GlobalFactsPage({
     } finally {
       setStarting(false);
     }
-  }, [hasOutline, onTaskStarted, showToast]);
+  }, [contentActive, hasOutline, onTaskStarted, showToast]);
 
   useEffect(() => {
     if (!globalFacts.length) {
@@ -270,13 +280,19 @@ function GlobalFactsPage({
         <div>
           <span className="section-kicker">STEP 04</span>
           <strong>全局事实设定</strong>
-          <p>基于目录提前预设正文会反复用到的事实变量，避免各小节随机生成人员、时间、型号等内容。</p>
+          <p>仅基于招标文件、项目解析结果和目录预设正文会反复用到的事实变量；参考知识库只在目录和正文生成中使用。</p>
+          {contentActive ? (
+            <p>请先暂停正文生成，待暂停完成后再重新解析。</p>
+          ) : globalFacts.length > 0 && !running ? (
+            <p>重新解析会更新全局事实，并重置正文生成进度。</p>
+          ) : null}
         </div>
         <div className="global-facts-stats">
           <span><strong>{globalFacts.length}</strong> 个大项</span>
           <span><strong>{totalChars}</strong> 字</span>
         </div>
-        <button type="button" className="primary-action" onClick={() => startGeneration()} disabled={running || !hasOutline}>
+        <WorkflowRefreshButton onClick={onRefresh} />
+        <button type="button" className="primary-action" onClick={() => startGeneration()} disabled={running || contentActive || !hasOutline}>
           {running ? '生成中...' : globalFacts.length ? '重新解析' : '开始解析'}
         </button>
       </section>

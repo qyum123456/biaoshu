@@ -51,10 +51,12 @@ const OPENCODE_EVENT_BATCH_LIMIT = 120;
 const BUSY_MESSAGE = 'Agent 正在处理其他任务，请耐心等待';
 const DEFAULT_AGENT_MAX_RETRIES = 1;
 const MAX_AGENT_MAX_RETRIES = 3;
+const DEFAULT_AGENT_MAX_TOOL_CALLS = 80;
+const MAX_AGENT_MAX_TOOL_CALLS = 200;
 
 const SELF_CHECK_TASK_ID = 'self-check';
 const SELF_CHECK_OUTPUT_FILE = 'self-check-output.md';
-const SELF_CHECK_TIMEOUT_MS = 5 * 60 * 1000;
+const SELF_CHECK_TIMEOUT_MS = 10 * 60 * 1000;
 const SELF_CHECK_OK_MARKER = 'YIBIAO_AGENT_SELF_CHECK_OK';
 
 type InternalPhase = 'stopped' | 'starting' | 'idle' | 'running' | 'restarting' | 'unhealthy' | 'closing';
@@ -124,6 +126,12 @@ function normalizeMaxRetries(value: unknown, fallback = DEFAULT_AGENT_MAX_RETRIE
   const number = Number(value);
   if (!Number.isFinite(number)) return fallback;
   return Math.max(0, Math.min(MAX_AGENT_MAX_RETRIES, Math.floor(number)));
+}
+
+function normalizeMaxToolCalls(value: unknown): number {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return DEFAULT_AGENT_MAX_TOOL_CALLS;
+  return Math.max(1, Math.min(MAX_AGENT_MAX_TOOL_CALLS, Math.floor(number)));
 }
 
 function markAgentValidationError(error: unknown): unknown {
@@ -933,10 +941,36 @@ export function createOpenCodeRuntimeService(options: CreateAgentServiceOptions 
     taskActivity: (event: AgentActivityEvent) => void;
     validateOutput: AgentRunTaskPayload['validateOutput'];
     maxRetries: number;
+    maxToolCalls: number;
     retryAttempts: AgentRetryAttempt[];
+    abort: (error: Error) => void;
     onSessionCreated: (session: Record<string, unknown>) => void;
   }): Promise<RetryRunResult> {
-    const session = await createSession(sidecar as OpenCodeSidecar, input.title, { signal: input.signal, onActivity: input.taskActivity });
+    let toolCallCount = 0;
+    let limitTriggered = false;
+    const guardedTaskActivity = (event: AgentActivityEvent) => {
+      const isToolStart = event.source === 'opencode.tool.start' || (event.stage === 'tool' && event.meta?.tool && event.source !== 'workspace.output');
+      if (isToolStart) {
+        toolCallCount += 1;
+        if (toolCallCount > input.maxToolCalls) {
+          if (!limitTriggered) {
+            limitTriggered = true;
+            input.taskActivity({
+              stage: 'tool-limit',
+              message: `Agent 工具调用已达到上限（${input.maxToolCalls} 次），已停止重复调用并进入保底处理`,
+              source: 'opencode.guard',
+              visible: true,
+              activity: false,
+              meta: { tool_call_count: toolCallCount, max_tool_calls: input.maxToolCalls },
+            });
+            input.abort(new Error(`Agent 工具调用超过上限（${input.maxToolCalls} 次）`));
+          }
+          return;
+        }
+      }
+      input.taskActivity(event);
+    };
+    const session = await createSession(sidecar as OpenCodeSidecar, input.title, { signal: input.signal, onActivity: guardedTaskActivity });
     const sessionId =
       (session.id as string) || (session.sessionID as string) || (session.session_id as string) || '';
     if (!sessionId) {
@@ -954,7 +988,7 @@ export function createOpenCodeRuntimeService(options: CreateAgentServiceOptions 
         lastMessageResult = (await sendPrompt(sidecar as OpenCodeSidecar, sessionId, nextPrompt, {
           signal: input.signal,
           agent: input.agent,
-          onActivity: input.taskActivity,
+          onActivity: guardedTaskActivity,
         })) as Record<string, unknown> | null;
         lastText = extractTextFromPromptResult(lastMessageResult as { parts?: Array<{ type?: string; text?: string }> } | null);
         const output = readOutputContent(serviceWorkspaceDir, input.outputFile);
@@ -987,7 +1021,7 @@ export function createOpenCodeRuntimeService(options: CreateAgentServiceOptions 
         }
         const diff = await getSessionDiff(sidecar as OpenCodeSidecar, sessionId, {
           signal: input.signal,
-          onActivity: input.taskActivity,
+          onActivity: guardedTaskActivity,
         }).catch(() => []);
         return {
           session,
@@ -1163,6 +1197,7 @@ export function createOpenCodeRuntimeService(options: CreateAgentServiceOptions 
     const outputFile = payload.output_file || 'agent-result.md';
     const timeoutMs = normalizeTimeoutMs(payload.timeout_ms, DEFAULT_AGENT_IDLE_TIMEOUT_MS);
     const maxRetries = normalizeMaxRetries(payload.max_retries);
+    const maxToolCalls = normalizeMaxToolCalls(payload.max_tool_calls);
     const retryAttempts: AgentRetryAttempt[] = [];
 
     activeTask = createActiveTask({ taskId, title, timeoutMs, onActivity: payload.onActivity });
@@ -1180,7 +1215,7 @@ export function createOpenCodeRuntimeService(options: CreateAgentServiceOptions 
       taskActivity,
     });
     let stopOutputWatcher: (() => void) | null = null;
-    let stopOpenCodeEventWatcher: (() => void) | null = null;
+    const openCodeEventWatcher: { stop?: () => void } = {};
     let mustRestartAfterTask = false;
 
     try {
@@ -1200,10 +1235,15 @@ export function createOpenCodeRuntimeService(options: CreateAgentServiceOptions 
         taskActivity,
         validateOutput: payload.validateOutput,
         maxRetries,
+        maxToolCalls,
         retryAttempts,
+        abort: (error) => {
+          const controller = activeTaskAbortController;
+          if (controller && !controller.signal.aborted) controller.abort(error);
+        },
         onSessionCreated: (session) => {
-          stopOpenCodeEventWatcher?.();
-          stopOpenCodeEventWatcher = startOpenCodeEventWatcher(
+          openCodeEventWatcher.stop?.();
+          openCodeEventWatcher.stop = startOpenCodeEventWatcher(
             (session.id as string) || (session.sessionID as string) || (session.session_id as string) || '',
             taskActivity,
           );
@@ -1271,8 +1311,9 @@ export function createOpenCodeRuntimeService(options: CreateAgentServiceOptions 
       writeTaskDiagnostics(taskId, diagnosticsPayload);
       throw annotateAgentError(error, diagnosticsPayload);
     } finally {
-      stopOpenCodeEventWatcher?.();
-      stopOutputWatcher?.();
+      openCodeEventWatcher.stop?.();
+      const outputWatcherCleanup = stopOutputWatcher;
+      outputWatcherCleanup?.();
       stopWatchdog();
       stopParentAbort();
       const shouldRestart = mustRestartAfterTask || phase === 'unhealthy';

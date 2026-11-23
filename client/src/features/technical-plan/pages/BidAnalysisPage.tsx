@@ -5,8 +5,10 @@ import { MarkdownFullscreenViewer, MarkdownRenderer, useToast } from '../../../s
 import { useConfirmAction } from '../hooks/useConfirmAction';
 import BidSectionSelectorDialog from '../components/BidSectionSelectorDialog';
 import type { BackgroundTaskState, BidAnalysisMode, BidAnalysisTasks, BidAnalysisTaskState, BidSectionExtractionStatus, BidSectionMode, DetectedBidSection, TechnicalPlanState } from '../types';
+import WorkflowRefreshButton from '../components/WorkflowRefreshButton';
 
 interface BidAnalysisPageProps {
+  onRefresh: () => void;
   hasTenderFile: boolean;
   mode: BidAnalysisMode;
   selectedTaskIds: string[];
@@ -36,6 +38,64 @@ const modeOptions: Array<{ id: 'key' | 'full'; title: string; badge: string }> =
     badge: '更多 Token',
   },
 ];
+
+const taskHelp: Record<string, string> = {
+  projectOverview: '提取项目背景、范围、预算、实施内容和关键时间，不负责生成投标方案。',
+  techRequirements: '提取需要写入技术方案并参与技术评分的条款，是目录生成的主要依据。',
+  projectInfo: '提取项目名称、编号、类型、预算和地址等基础字段。',
+  partAInfo: '提取招标人/采购人的名称、地址和联系人。',
+  deliveryAndServiceRequirements: '提取工期、交付、验收、质保、售后、培训和文档要求。',
+  procurementList: '提取采购清单、规格、数量、服务范围和报价明细；适合含表格的招标文件。',
+  responseFileRequirements: '提取投标文件组成、附件格式、签章、密封、上传、递交和偏离表要求。',
+  responseFormatRules: '从同一份文件的格式章节提取可自动应用到 Word 的纸张、页边距、字体、字号、行距等规则。',
+  fixedBidDocumentFormat: '提取固定投标文件组成、章节顺序、附件模板、表格列、空白占位和填写说明，不负责填写投标人信息。',
+  qualificationReview: '提取投标人资格和资格审查条件。',
+  complianceCheck: '提取文件完整性、有效性、响应规范和偏差处理规则。',
+  evaluationBid: '提取评标方法、评分构成、评审原则和评标流程。',
+  businessScoring: '提取业绩、资质、团队、商务服务等商务评分因素。',
+  discardedBids: '提取否决投标、无效响应、废标和重大偏差风险。',
+};
+
+interface FixedBidFormatPart {
+  order?: number;
+  title?: string;
+  required?: string;
+  source?: string;
+  instructions?: string;
+  fields?: Array<{ name?: string; required?: string; placeholder?: string }>;
+  tables?: Array<{ title?: string; columns?: string[]; row_requirement?: string }>;
+}
+
+function FixedBidFormatResult({ content }: { content: string }) {
+  let data: Record<string, unknown> | null = null;
+  try {
+    const parsed = JSON.parse(content);
+    data = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    data = null;
+  }
+  if (!data) return <JsonResultTable content={content} />;
+  const parts = Array.isArray(data.document_parts) ? data.document_parts as FixedBidFormatPart[] : [];
+  const attachments = Array.isArray(data.attachments) ? data.attachments as Array<Record<string, unknown>> : [];
+  const list = (value: unknown) => Array.isArray(value) ? value.map((item) => String(item || '')).filter(Boolean) : [];
+  return (
+    <div className="fixed-bid-format-result">
+      <div className="fixed-bid-format-summary"><strong>{String(data.document_format_title || '固定投标文件格式')}</strong><span>已提取 {parts.length} 个文件部分、{attachments.length} 个附件</span></div>
+      {parts.map((part, index) => (
+        <section className="fixed-bid-format-part" key={`${part.title || 'part'}-${index}`}>
+          <header><strong>{part.order ? `${part.order}. ` : ''}{part.title || '未命名部分'}</strong><em>{part.required || 'unknown'}</em></header>
+          {part.source ? <small>依据：{part.source}</small> : null}
+          {part.instructions ? <p>{part.instructions}</p> : null}
+          {part.fields?.length ? <div className="fixed-bid-format-fields"><b>字段</b>{part.fields.map((field, fieldIndex) => <span key={`${field.name || 'field'}-${fieldIndex}`}>{field.name || '未命名字段'} · {field.required || 'unknown'}{field.placeholder ? ` · 占位：${field.placeholder}` : ''}</span>)}</div> : null}
+          {part.tables?.length ? <div className="fixed-bid-format-fields"><b>表格</b>{part.tables.map((table, tableIndex) => <span key={`${table.title || 'table'}-${tableIndex}`}>{table.title || '未命名表格'}：{(table.columns || []).join('、') || '未识别列名'}{table.row_requirement ? ` · ${table.row_requirement}` : ''}</span>)}</div> : null}
+        </section>
+      ))}
+      {attachments.length ? <section className="fixed-bid-format-part"><header><strong>附件模板</strong><em>{attachments.length} 项</em></header>{attachments.map((attachment, index) => <p key={`${String(attachment.name || 'attachment')}-${index}`}><b>{String(attachment.order || index + 1)}. {String(attachment.name || '未命名附件')}</b> · {String(attachment.required || 'unknown')} {String(attachment.fill_instructions || '')}</p>)}</section> : null}
+      {list(data.global_requirements).length ? <section className="fixed-bid-format-part"><header><strong>通用提交要求</strong></header>{list(data.global_requirements).map((item, index) => <p key={index}>{item}</p>)}</section> : null}
+      {list(data.unresolved_items).length ? <section className="fixed-bid-format-unresolved"><strong>需要人工核对</strong>{list(data.unresolved_items).map((item, index) => <span key={index}>{item}</span>)}</section> : null}
+    </div>
+  );
+}
 
 const GROUP_ORDER = ['关键项', '采购与响应', '投标流程', '评审要求', '主体与合同'];
 
@@ -173,6 +233,7 @@ function JsonResultTable({ content }: { content: string }) {
 }
 
 function BidAnalysisPage({
+  onRefresh,
   hasTenderFile,
   mode,
   selectedTaskIds,
@@ -200,6 +261,10 @@ function BidAnalysisPage({
   // 选中态归一/模式推导：闭包捕获 selection（DB 目录驱动），取代旧的模块级常量。
   const normalizeSelectedTaskIds = (taskIds: string[]) => {
     const requestedIds = new Set(taskIds);
+    if (requestedIds.has('responseFileRequirements')) {
+      requestedIds.add('responseFormatRules');
+      requestedIds.add('fixedBidDocumentFormat');
+    }
     return selection.allIds.filter((taskId) => selection.requiredIdSet.has(taskId) || requestedIds.has(taskId));
   };
 
@@ -621,6 +686,7 @@ function BidAnalysisPage({
           <small>{selectedTasks.length} 项</small>
         </div>
         <div className="bid-analysis-command-actions">
+          <WorkflowRefreshButton onClick={onRefresh} />
           <button
             type="button"
             className="outline-config-action"
@@ -683,6 +749,7 @@ function BidAnalysisPage({
                         onClick={() => setSelectedTaskId(task.id)}
                       >
                         <strong>{task.label}</strong>
+                        {taskHelp[task.id] ? <span className="bid-analysis-task-help">{taskHelp[task.id]}</span> : null}
                         <small>{content ? `${content.length} 字` : task.description}</small>
                         <em>{statusLabel[status]}</em>
                       </button>
@@ -711,7 +778,9 @@ function BidAnalysisPage({
           </div>
 
           {activeTaskContent ? (
-            activeTask?.output === 'json' ? (
+            activeTask?.id === 'fixedBidDocumentFormat' ? (
+              <FixedBidFormatResult content={activeTaskContent} />
+            ) : activeTask?.output === 'json' ? (
               <JsonResultTable content={activeTaskContent} />
             ) : (
               <MarkdownFullscreenViewer className="markdown-viewer bid-analysis-output" title={`${activeTask?.label || '解析结果'}全屏预览`}>

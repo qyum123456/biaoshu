@@ -26,7 +26,7 @@ import {
 const BID_ANALYSIS_GROUP: Record<string, string> = {};
 for (const [groupName, ids] of [
   ['关键项', ['projectOverview', 'techRequirements', 'projectInfo', 'partAInfo', 'deliveryAndServiceRequirements']],
-  ['采购与响应', ['procurementList', 'responseFileRequirements']],
+  ['采购与响应', ['procurementList', 'responseFileRequirements', 'responseFormatRules', 'fixedBidDocumentFormat']],
   ['投标流程', ['keyInfo', 'marginInfo', 'openBid']],
   ['评审要求', ['qualificationReview', 'complianceCheck', 'evaluationBid', 'businessScoring']],
   ['主体与合同', ['agentInfo', 'discardedBids', 'signingProcess', 'terminationCondition']],

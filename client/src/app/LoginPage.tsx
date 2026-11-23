@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useAuth, register } from '../shared/api/auth';
 import { useSystemSettings } from '../shared/api/system-settings';
-import OpenSourceNotice from '../components/OpenSourceNotice';
 import InitialPasswordChangeDialog from './InitialPasswordChangeDialog';
 import logoUrl from '../../assets/icon_256.png';
 
@@ -17,7 +16,7 @@ export default function LoginPage() {
     clearInitialPasswordChange,
   } = useAuth();
   const { data: systemSettings } = useSystemSettings();
-  const systemName = systemSettings?.systemName || '易标投标工具箱web版';
+  const systemName = systemSettings?.systemName || '中科思创';
   const logoSrc = systemSettings?.logoDataUrl || logoUrl;
 
   // 浏览器标签标题跟随系统名（DB 可配）。登录态在 AppTopbar 同步。
@@ -223,8 +222,6 @@ export default function LoginPage() {
         <button type="submit" className="primary-action login-submit" disabled={busy}>
           {busy ? (mode === 'login' ? '登录中…' : '提交中…') : mode === 'login' ? '登录' : '注册'}
         </button>
-
-        <OpenSourceNotice variant="login" />
       </form>
 
       <InitialPasswordChangeDialog

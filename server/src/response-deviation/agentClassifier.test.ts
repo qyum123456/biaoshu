@@ -19,13 +19,13 @@ test('没有歧义候选时不调用 Pi Agent', async () => {
 });
 
 test('歧义候选通过一次受约束 Pi 调用返回分类', async () => {
-  let payload: Record<string, unknown> | null = null;
+  const captured: { payload?: Record<string, unknown> } = {};
   const result = await classifyAmbiguities({
     projectId: 10,
     candidates: candidates as never,
     agentService: {
       runTask: async (next: Record<string, unknown>) => {
-        payload = next;
+        captured.payload = next;
         return {
           success: true,
           output_content: JSON.stringify({
@@ -39,9 +39,9 @@ test('歧义候选通过一次受约束 Pi 调用返回分类', async () => {
 
   assert.equal(result.degraded, false);
   assert.equal(result.decisions[0].candidateId, 'candidate-1');
-  assert.equal((payload?.project_id as number), 10);
-  assert.ok(payload?.json_validation_schemas);
-  assert.equal(Array.isArray(payload?.files), true);
+  assert.equal((captured.payload?.project_id as number), 10);
+  assert.ok(captured.payload?.json_validation_schemas);
+  assert.equal(Array.isArray(captured.payload?.files), true);
 });
 
 test('Pi 返回不存在的候选 ID 时安全降级并要求人工复核', async () => {
