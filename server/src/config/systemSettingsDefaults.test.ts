@@ -3,6 +3,6 @@ import test from 'node:test';
 
 import { defaultConfig } from './normalize';
 
-test('初次部署默认系统名称为易标投标工具箱web版', () => {
-  assert.equal(defaultConfig.system_name, '易标投标工具箱web版');
+test('初次部署默认系统名称为飞侠标书通', () => {
+  assert.equal(defaultConfig.system_name, '飞侠标书通');
 });

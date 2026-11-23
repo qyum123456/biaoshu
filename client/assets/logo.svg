@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="飞侠标书通">
+  <defs>
+    <linearGradient id="fx-bg" x1="6" y1="2" x2="58" y2="62" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1C9974" />
+      <stop offset="1" stop-color="#0B5340" />
+    </linearGradient>
+  </defs>
+
+  <rect width="64" height="64" rx="17" fill="url(#fx-bg)" />
+
+  <!-- 飞侠之翼：标书向上冲刺的动势 -->
+  <path
+    d="M38.5 15.5c9.6 1.6 15.6 7.6 17.5 16.6-6.6-2.8-11.8-3.9-17.5-3.9z"
+    fill="#FFD37A"
+    fill-opacity="0.95"
+  />
+
+  <!-- 标书文档 -->
+  <path
+    d="M19 12h14l9.5 9.5V49a3 3 0 0 1-3 3H19a3 3 0 0 1-3-3V15a3 3 0 0 1 3-3z"
+    fill="#FFFFFF"
+  />
+  <path d="M33 12v9.5h9.5" fill="#CFE9DE" />
+
+  <!-- 文字行 -->
+  <path
+    d="M23 31.5h11M23 37.5h7.5"
+    stroke="#9CCDB9"
+    stroke-width="2.6"
+    stroke-linecap="round"
+  />
+
+  <!-- 通过标记 -->
+  <path
+    d="M22.5 45.5l4.4 4.4 9-9.8"
+    stroke="#176D53"
+    stroke-width="3.4"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

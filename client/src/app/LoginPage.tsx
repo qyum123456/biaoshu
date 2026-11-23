@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { useAuth, register } from '../shared/api/auth';
 import { useSystemSettings } from '../shared/api/system-settings';
 import InitialPasswordChangeDialog from './InitialPasswordChangeDialog';
-import logoUrl from '../../assets/icon_256.png';
+import logoUrl from '../../assets/logo.svg';
 
 const PHONE_RE = /^1[3-9]\d{9}$/;
 
@@ -16,7 +16,7 @@ export default function LoginPage() {
     clearInitialPasswordChange,
   } = useAuth();
   const { data: systemSettings } = useSystemSettings();
-  const systemName = systemSettings?.systemName || '中科思创';
+  const systemName = systemSettings?.systemName || '飞侠标书通';
   const logoSrc = systemSettings?.logoDataUrl || logoUrl;
 
   // 浏览器标签标题跟随系统名（DB 可配）。登录态在 AppTopbar 同步。

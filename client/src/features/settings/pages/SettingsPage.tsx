@@ -1,4 +1,4 @@
-﻿import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { FloatingToolbar, InputWithAction, useToast } from '../../../shared/ui';
 import type { FloatingToolbarGroup } from '../../../shared/ui';
 import { useSystemSettings, useSaveSystemSettings } from '../../../shared/api/system-settings';
@@ -7,15 +7,18 @@ import { useTheme } from '../../../shared/theme/ThemeProvider';
 import type { ThemeMode } from '../../../shared/theme/theme';
 import { readSidebarLayout, writeSidebarLayout, SIDEBAR_LAYOUT_EVENT, type SidebarLayout } from '../../../shared/ui/sidebarLayout';
 import { useAgentStatus, useRunAgentSelfCheck, useRestartAgent, agentPhaseMeta, agentStepStatusMeta, type AgentSelfCheckReport } from '../../../shared/api/agent';
-import logoUrl from '../../../../assets/icon_256.png';
+import logoUrl from '../../../../assets/logo.svg';
 import type { AgentModeScenariosConfig, AiRequestMode, ClientConfig, FileParserConfig, FileParserProvider, ImageModelConfig, ImageModelProfiles, ImageModelProvider, ImageModelSize, ImageModelStatus, TextModelConfig, TextModelProfiles, TextModelProvider, UpdateChannel } from '../../../shared/types';
 import type { SettingsPageState } from '../types';
 import { AiDiagnosticsPanel } from '../components/AiDiagnosticsPanel';
 
-type SettingsTab = 'basic' | 'general' | 'text-model' | 'image-model' | 'file-parser' | 'agent' | 'ai-diagnostics';
+import PromptManagementPage from '../../prompt-management/pages/PromptManagementPage';
+
+type SettingsTab = 'prompts' | 'basic' | 'general' | 'text-model' | 'image-model' | 'file-parser' | 'agent' | 'ai-diagnostics';
 type AgentSelfCheckUiStatus = 'untested' | 'checking' | 'normal' | 'busy' | 'error';
 
 const settingsTabs: Array<{ id: SettingsTab; label: string }> = [
+  { id: 'prompts', label: '提示词管理' },
   { id: 'basic', label: '基本设置' },
   { id: 'general', label: '通用' },
   { id: 'text-model', label: '文本模型' },
@@ -1178,7 +1181,7 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
     <div className="settings-page">
       <div className="settings-page-scroll">
         <div className="settings-tab-shell" role="tablist" aria-label="设置分类">
-          {settingsTabs.filter((tab) => tab.id !== 'ai-diagnostics' || user?.role === 'admin').map((tab) => (
+          {settingsTabs.filter((tab) => (tab.id !== 'ai-diagnostics' && tab.id !== 'prompts') || user?.role === 'admin').map((tab) => (
             <button
               key={tab.id}
               type="button"
@@ -1192,6 +1195,7 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
           ))}
         </div>
 
+      {activeTab === 'prompts' && user?.role === 'admin' && <PromptManagementPage />}
       {activeTab === 'basic' && (
         <section className="settings-page-section">
           <div className="settings-section-title">
@@ -1273,7 +1277,7 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
             <label className="settings-row">
               <div className="settings-row-copy">
                 <strong>应用主题</strong>
-                <span>切换深色或浅色模式，与顶栏的主题按钮保持一致</span>
+                <span>切换深色或浅色模式，设置后全站生效</span>
               </div>
               <select value={theme} onChange={(event) => setTheme(event.target.value as ThemeMode)}>
                 <option value="light">浅色模式</option>
