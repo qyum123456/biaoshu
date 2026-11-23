@@ -10,7 +10,6 @@ export interface AssignableModule {
 export const ASSIGNABLE_MODULES: AssignableModule[] = [
   { id: 'template-settings', label: '格式管理' },
   { id: 'knowledge-base', label: '知识库' },
-  { id: 'bid-check', label: '标书检查' },
   { id: 'docs', label: '使用文档' },
   { id: 'faq', label: '问题FAQ' },
   { id: 'user-management', label: '用户管理' },
@@ -20,13 +19,13 @@ export const ASSIGNABLE_MODULES: AssignableModule[] = [
 export const GRANTABLE_MODULE_IDS: SectionId[] = [
   'template-settings',
   'knowledge-base',
-  'bid-check',
   'docs',
   'faq',
 ];
 
 // 默认对所有登录用户开放的模块（不进授予集）。
-const DEFAULT_OPEN_MODULES: SectionId[] = ['dashboard', 'bid-generation'];
+// 标书检查（查重 / 废标项）属于标书生产主链路，普通用户默认可用。
+const DEFAULT_OPEN_MODULES: SectionId[] = ['dashboard', 'bid-generation', 'bid-check'];
 
 // 子路由 → 所属模块映射（用于判定深链/子页面归属）。
 const SECTION_TO_MODULE: Partial<Record<SectionId, SectionId>> = {
@@ -39,9 +38,7 @@ const SECTION_TO_MODULE: Partial<Record<SectionId, SectionId>> = {
   'tool-asset-library': 'knowledge-base',
   'company-qualification-library': 'knowledge-base',
   'personnel-qualification-library': 'knowledge-base',
-  // 标书检查
-  'duplicate-check': 'bid-check',
-  'rejection-check': 'bid-check',
+  // 标书检查已默认开放，子页面不再做模块门禁
   // 使用文档（faq 顶层 id 经 ASSIGNABLE_MODULES 回退解析，无需在此映射）
   'docs-usage': 'docs',
   'docs-config': 'docs',

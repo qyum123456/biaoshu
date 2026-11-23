@@ -3,10 +3,10 @@ import type { PrismaClient } from '@prisma/client';
 
 // 可授予普通用户的功能模块 section id（user-management 恒不授予——仅管理员可用）。
 // 与 client/src/shared/permissions.ts ASSIGNABLE_MODULES 保持同源。
-export const ASSIGNABLE_MODULE_IDS = ['template-settings', 'knowledge-base', 'bid-check', 'docs', 'faq'] as const;
+export const ASSIGNABLE_MODULE_IDS = ['template-settings', 'knowledge-base', 'docs', 'faq'] as const;
 
-// 默认对所有登录用户开放的模块（不进授予集）：仪表盘、标书生成、设置。
-export const DEFAULT_OPEN_MODULE_IDS = ['dashboard', 'bid-generation'] as const;
+// 默认对所有登录用户开放的模块（不进授予集）：仪表盘、标书生成、标书检查、设置。
+export const DEFAULT_OPEN_MODULE_IDS = ['dashboard', 'bid-generation', 'bid-check'] as const;
 
 // 安全解析 User.modules（JSON 字符串数组），过滤为白名单 id 并去重。
 export function parseModules(raw: string | null | undefined): string[] {
@@ -36,6 +36,8 @@ export function createRequireModule(prisma: PrismaClient, moduleId: string) {
       return;
     }
     if (user.role === 'admin') return; // 管理员拥有全部权限
+    // 默认开放模块无需授予，避免出现「菜单可见但接口 403」的矛盾状态
+    if ((DEFAULT_OPEN_MODULE_IDS as readonly string[]).includes(moduleId)) return;
     const row = await prisma.user.findUnique({ where: { id: user.id }, select: { modules: true } });
     const granted = parseModules(row?.modules);
     if (!granted.includes(moduleId)) {
