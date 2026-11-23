@@ -1,5 +1,5 @@
 // 用户管理路由（受保护 + requireAdmin——在 index.ts 装配时挂 createRequireAdmin preHandler）。
-// 对标 92 Users.vue：注册审批 + 状态切换 + 编辑账号（手机号不可改）+ 删除（禁删自己）。
+// 对标 92 Users.vue：注册审批 + 状态切换 + 编辑账号（账号不可改）+ 删除（禁删自己）。
 import type { FastifyInstance, FastifyPluginOptions, FastifyRequest, FastifyReply } from 'fastify';
 import type { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcryptjs';
@@ -77,7 +77,7 @@ export async function userRoutes(app: FastifyInstance, _opts: FastifyPluginOptio
     return { success: true, user: publicUser(updated) };
   });
 
-  // PUT /users/:id → 编辑姓名/部门/角色/模板·格式权限位/重置密码。手机号不可改。
+  // PUT /users/:id → 编辑姓名/部门/角色/模板·格式权限位/重置密码。账号不可改。
   app.put('/users/:id', async (req: FastifyRequest, reply: FastifyReply) => {
     const id = paramId(req);
     const body = (req.body ?? {}) as {

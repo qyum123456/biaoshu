@@ -70,7 +70,7 @@ export default function LoginPage() {
 
   const onLogin = async (e: FormEvent) => {
     e.preventDefault();
-    // 账号可以是手机号、管理员账号或任意自定义账号，仅做非空校验。
+    // 账号不限制格式（手机号或自定义账号均可），仅做非空校验。
     if (!loginAccount.trim()) {
       setError('请输入账号');
       return;
@@ -166,7 +166,7 @@ export default function LoginPage() {
           <input
             value={mode === 'login' ? loginAccount : regAccount}
             onChange={(e) => (mode === 'login' ? setLoginAccount(e.target.value) : setRegAccount(e.target.value))}
-            placeholder={mode === 'login' ? '请输入账号' : '请输入账号，手机号或自定义均可'}
+            placeholder={mode === 'login' ? '请输入账号' : '请输入账号，如手机号或自定义账号'}
             autoComplete="username"
           />
         </label>

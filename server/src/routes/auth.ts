@@ -13,7 +13,7 @@ import { parseModules } from '../auth/permissions';
 
 // 公开路由（无需登录）：POST /api/login（账号登录）、POST /api/register（自助注册，待审批）。
 const PHONE_RE = /^1[3-9]\d{9}$/;
-// 账号可以是手机号，也可以是自定义账号；只有长得像手机号时才回填 phone 列。
+// 账号不限制格式；形如手机号的账号会同时回填 phone 列（兼容历史数据）。
 const looksLikePhone = (value: string) => PHONE_RE.test(value);
 
 interface AuthUserSource {
@@ -44,7 +44,7 @@ export async function authRoutes(app: FastifyInstance, _opts: FastifyPluginOptio
   const prisma = (app as unknown as { prisma: PrismaClient }).prisma;
 
   // POST /login { username(账号), password } → { token, user }。
-  // username 列为注册时填写的账号（可能是手机号，也可能是自定义账号）；seed 的 admin 同理。
+  // username 列为注册时填写的账号；seed 的 admin 同理。
   app.post('/login', async (req: FastifyRequest, reply: FastifyReply) => {
     const { username, password } = ((req.body ?? {}) as { username?: string; password?: string });
     if (!username || !password) {
@@ -154,7 +154,7 @@ export async function authRoutes(app: FastifyInstance, _opts: FastifyPluginOptio
   });
 
   // POST /register { username, password, displayName, department } → 建 status=pending / role=user 账号。
-  // 兼容旧字段 phone：两者取其一即可。账号不限制格式（手机号或自定义），只校验唯一性。
+  // 兼容旧字段 phone：两者取其一即可。账号不限制格式，只校验唯一性。
   app.post('/register', async (req: FastifyRequest, reply: FastifyReply) => {
     const { username, phone, password, displayName, department } = ((req.body ?? {}) as {
       username?: string;

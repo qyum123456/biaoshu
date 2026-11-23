@@ -83,7 +83,7 @@ function UserManagementPage() {
           <div className="user-mgmt-head-text">
             <span className="section-kicker">用户管理</span>
             <h2>账号审批与权限</h2>
-            <p>审批手机号注册申请，管理账号状态、角色与模板/格式权限。</p>
+            <p>审批账号注册申请，管理账号状态、角色与模板/格式权限。</p>
           </div>
           {data?.pendingCount ? (
             <span className="user-mgmt-pending-badge">{data.pendingCount} 个账号待审批</span>
@@ -111,7 +111,7 @@ function UserManagementPage() {
         <table className="user-mgmt-table">
           <thead>
             <tr>
-              <th>手机号</th>
+              <th>账号</th>
               <th>姓名</th>
               <th>部门</th>
               <th>角色</th>
@@ -268,7 +268,7 @@ function EditUserForm({ target, onClose, onSaved, onError }: EditUserFormProps) 
     <Dialog.Content className="edit-user-dialog">
       <Dialog.Title>编辑账号</Dialog.Title>
       <Dialog.Description className="sr-only">编辑账号的姓名、部门、角色、模块权限或重置密码。</Dialog.Description>
-      <p className="edit-user-dialog-sub">手机号：{target.phone || target.username}（不可修改）</p>
+      <p className="edit-user-dialog-sub">账号：{target.phone || target.username}（不可修改）</p>
       <div className="edit-user-dialog-body">
         <label className="user-mgmt-field">
           姓名

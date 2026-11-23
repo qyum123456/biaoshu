@@ -5,7 +5,7 @@
 ## 范围与现有架构
 
 - 主项目是本仓库 `OpenBidKit-Yibiao-Web`。`client/` 为 React 19、Vite 7；`server/` 为 Fastify 5、Prisma 6、PostgreSQL。浏览器经 `/api` 调用服务端，任务进度经 SSE 推送。
-- 已有手机号注册与审批、登录、全局 `admin/user`、模块开关、项目 CRUD 和按 `X-Project-Id` 的项目工作区；项目访问规则目前是所有者或全局管理员。
+- 已有账号注册与审批、登录、全局 `admin/user`、模块开关、项目 CRUD 和按 `X-Project-Id` 的项目工作区；项目访问规则目前是所有者或全局管理员。
 - 已有 PDF/DOCX 等文档解析、招标分析任务、大纲和章节生成、废标检查、重复检查、响应偏离表、企业资料抽取、AI/Agent 调用和 DOCX 导出。不能由模块名称推断这些流程已满足企业级准确性或稳定性要求。
 - 依据：`server/src/index.ts`、`server/src/routes/auth.ts`、`server/src/routes/projects.ts`、`server/src/auth/middleware.ts`、`server/src/document/parser.ts`、`server/src/tasks/runners/`、`server/src/knowledge-base/`、`server/src/routes/export.ts`、`server/prisma/schema.prisma`。
 
