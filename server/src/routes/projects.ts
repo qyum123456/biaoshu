@@ -210,15 +210,7 @@ export async function projectRoutes(app: FastifyInstance, _opts: FastifyPluginOp
     const body = (req.body ?? {}) as { name?: string; description?: string; bidderName?: string };
     const name = (body.name || '').trim();
     if (!name) return reply.code(400).send({ error: '项目名称必填' });
-    // 第5点硬拦截：普通用户存在未完成项目时禁止新建（管理员豁免）。前端有同款守卫，此为防 API 绕过。
-    if (user.role !== 'admin') {
-      const owned = await prisma.project.findMany({ where: { ownerId: user.id }, orderBy: { updatedAt: 'desc' } });
-      for (const op of owned) {
-        if (!(await isProjectComplete(prisma, op.id))) {
-          return reply.code(409).send({ error: '存在未完成的项目，请先完成或删除', conflictingProjectCode: op.projectCode });
-        }
-      }
-    }
+    // 允许并行创建多个项目：不再要求先完成或删除未完成项目。
     const year = new Date().getFullYear();
     const projectCode = await nextProjectCode(prisma, year);
     const bidderName = (body.bidderName || '').trim();

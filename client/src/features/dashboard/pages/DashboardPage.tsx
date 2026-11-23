@@ -3,9 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { fetchProjectStats, deleteProject, updateProject, type Project } from '../../../shared/api/projects';
 import { useProject } from '../../../app/ProjectContext';
-import { useAuth } from '../../../shared/api/auth';
 import { useToast } from '../../../shared/ui';
-import BlockCreateProjectDialog from '../../../components/BlockCreateProjectDialog';
 import CreateProjectModal from '../../../components/CreateProjectModal';
 import AssetExpiryWidget from '../components/AssetExpiryWidget';
 import type { SectionId } from '../../../shared/types/navigation';
@@ -37,7 +35,6 @@ function formatDate(iso: string): string {
 
 function DashboardPage({ onSectionChange }: DashboardPageProps) {
   const { projects, activeProject, switchTo, createAndSwitch } = useProject();
-  const { user } = useAuth();
   const { showToast } = useToast();
   const qc = useQueryClient();
   const { data: stats } = useQuery({ queryKey: ['projects', 'stats'], queryFn: fetchProjectStats });
@@ -49,8 +46,6 @@ function DashboardPage({ onSectionChange }: DashboardPageProps) {
   const [createOpen, setCreateOpen] = useState(false);
   const [entryError, setEntryError] = useState('');
   const [shaking, setShaking] = useState(false);
-  const [blockProject, setBlockProject] = useState<Project | null>(null);
-  const [blockBusy, setBlockBusy] = useState(false);
 
   const now = new Date();
   const dateTitle = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric' }).format(now);
@@ -104,23 +99,8 @@ function DashboardPage({ onSectionChange }: DashboardPageProps) {
     }
   };
 
-  const firstIncomplete = (): Project | null => {
-    const pending = projects
-      .filter((p) => p.isComplete === false)
-      .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
-    return pending[0] ?? null;
-  };
-
-  const openCreate = () => {
-    if (user?.role !== 'admin') {
-      const incomplete = firstIncomplete();
-      if (incomplete) {
-        setBlockProject(incomplete);
-        return;
-      }
-    }
-    setCreateOpen(true);
-  };
+  // 项目可并行创建，不再限制「必须先完成/删除未完成项目」
+  const openCreate = () => setCreateOpen(true);
 
   const handleCreate = async (name: string, description: string) => {
     await createAndSwitch(name, description);
@@ -129,34 +109,6 @@ function DashboardPage({ onSectionChange }: DashboardPageProps) {
     setCreateOpen(false);
     showToast('项目已创建', 'success');
     onSectionChange('technical-plan');
-  };
-
-  const handleBlockContinue = async () => {
-    if (!blockProject) return;
-    try {
-      await switchTo(blockProject.id);
-      setBlockProject(null);
-      onSectionChange('technical-plan');
-    } catch (err) {
-      showToast(`切换失败：${err instanceof Error ? err.message : String(err)}`, 'error');
-    }
-  };
-
-  const handleBlockDelete = async () => {
-    if (!blockProject) return;
-    setBlockBusy(true);
-    try {
-      await deleteProject(blockProject.id);
-      await qc.invalidateQueries({ queryKey: ['projects'] });
-      await qc.invalidateQueries({ queryKey: ['projects', 'stats'] });
-      setBlockProject(null);
-      showToast('已删除未完成项目，可继续新建', 'success');
-      setCreateOpen(true);
-    } catch (err) {
-      showToast(`删除失败：${err instanceof Error ? err.message : String(err)}`, 'error');
-    } finally {
-      setBlockBusy(false);
-    }
   };
 
   const startRename = (p: Project) => {
@@ -445,15 +397,6 @@ function DashboardPage({ onSectionChange }: DashboardPageProps) {
         onOpenChange={setCreateOpen}
         onCreate={handleCreate}
         onError={(msg) => showToast(msg, 'error')}
-      />
-
-      <BlockCreateProjectDialog
-        open={!!blockProject}
-        conflictingProject={blockProject}
-        busy={blockBusy}
-        onContinue={() => { void handleBlockContinue(); }}
-        onDelete={() => { void handleBlockDelete(); }}
-        onCancel={() => setBlockProject(null)}
       />
     </div>
   );

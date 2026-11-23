@@ -9,18 +9,23 @@ export interface AssignableModule {
 
 export const ASSIGNABLE_MODULES: AssignableModule[] = [
   { id: 'template-settings', label: '格式管理' },
-  { id: 'knowledge-base', label: '知识库' },
   { id: 'docs', label: '使用文档' },
   { id: 'faq', label: '问题FAQ' },
   { id: 'user-management', label: '用户管理' },
 ];
 
 // 普通用户实际可被授予的模块（排除 user-management）。
-export const GRANTABLE_MODULE_IDS: SectionId[] = [
-  'template-settings',
+export const GRANTABLE_MODULE_IDS: SectionId[] = ['template-settings', 'docs', 'faq'];
+
+// 仅管理员可用的模块（不可授予普通用户）。知识库涉及公司素材与资质，只对管理员开放。
+const ADMIN_ONLY_MODULES: SectionId[] = [
+  'user-management',
+  'prompt-management',
   'knowledge-base',
-  'docs',
-  'faq',
+  'document-knowledge-base',
+  'tool-asset-library',
+  'company-qualification-library',
+  'personnel-qualification-library',
 ];
 
 // 默认对所有登录用户开放的模块（不进授予集）。
@@ -59,8 +64,7 @@ export function canAccessSection(
   section: SectionId,
 ): boolean {
   if (role === 'admin') return true;
-  if (section === 'user-management') return false;
-  if (section === 'prompt-management') return false;
+  if ((ADMIN_ONLY_MODULES as string[]).includes(section)) return false;
   if ((DEFAULT_OPEN_MODULES as string[]).includes(section)) return true;
   const mod = getModuleForSection(section);
   if (mod === null) return true; // settings 等非门禁项默认放行
