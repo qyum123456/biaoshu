@@ -3,9 +3,14 @@
 
 .login-page {
   display: flex;
-  align-items: center;
+  /* 垂直居中改用卡片上的 auto 外边距：内容放得下时居中，
+     放不下时自动贴顶，配合 overflow 可滚动，避免注册表单被裁掉。 */
+  align-items: flex-start;
   justify-content: center;
-  min-height: 100vh;
+  height: 100vh;
+  height: 100dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 32px 20px;
   background: var(--yb-bg);
   background-image: radial-gradient(circle at 50% 0%, rgba(23, 109, 83, 0.08), var(--yb-bg) 55%);
@@ -13,6 +18,7 @@
 
 .login-card {
   display: flex;
+  margin: auto 0;
   flex-direction: column;
   gap: 18px;
   width: min(420px, 100%);
