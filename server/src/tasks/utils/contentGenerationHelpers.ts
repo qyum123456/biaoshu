@@ -729,8 +729,22 @@ export function normalizeOutlineWordControlSnapshot(value: unknown): OutlineWord
 }
 
 export function computeGenerationWordTarget(wordControl: OutlineWordControlSnapshot, leafCount: number): number {
-  if (!(wordControl.maximumWords > 0) || !(leafCount > 0)) return 0;
-  const derived = Math.floor((wordControl.maximumWords * GENERATION_WORD_TARGET_RATIO) / leafCount);
+  if (!(leafCount > 0)) return 0;
+
+  // Give the first generation a useful budget even when the user configured
+  // only a minimum.  Without this, every short first draft must make a second
+  // round of expansion requests before the task can finish.
+  const minimumTarget = wordControl.minimumWords > 0
+    ? Math.ceil((wordControl.minimumWords * 11) / (leafCount * 10))
+    : 0;
+  const maximumTarget = wordControl.maximumWords > 0
+    ? Math.max(1, Math.floor((wordControl.maximumWords * GENERATION_WORD_TARGET_RATIO) / leafCount))
+    : 0;
+  if (!(minimumTarget > 0 || maximumTarget > 0 || wordControl.sectionWords > 0)) return 0;
+
+  let derived = maximumTarget || minimumTarget;
+  if (minimumTarget > 0) derived = Math.max(derived, minimumTarget);
+  if (maximumTarget > 0) derived = Math.min(derived, Math.floor(wordControl.maximumWords / leafCount));
   return Math.max(1, wordControl.sectionWords > 0 ? Math.min(wordControl.sectionWords, derived) : derived);
 }
 
@@ -2006,7 +2020,7 @@ export interface ContentExpansionContext {
 }
 
 export function buildContentExpansionMessages(ctx: ContentExpansionContext): ChatMessage[] {
-  const { outlineData, context, projectOverview, selectedFactsText, currentContent, currentWords, targetWords, evidenceText } = ctx;
+  const { context, projectOverview, selectedFactsText, currentContent, currentWords, targetWords, evidenceText } = ctx;
   const mode = ctx.mode === 'shrink' ? 'shrink' : 'expand';
   const { item, parentChapters, siblingChapters } = context;
   const chapterPath = [...(parentChapters || []), item]
@@ -2046,7 +2060,6 @@ ${mode === 'shrink' ? '4. replace 表示重写并压缩某个完整 Markdown 原
 }`,
     },
     { role: 'user', content: `项目概述：\n${projectOverview || '未提供'}` },
-    { role: 'user', content: `完整目录：\n${formatOutlineForPrompt(outlineData.outline || [])}` },
     ...(String(selectedFactsText || '').trim() ? [{ role: 'user' as const, content: `本章节需要使用的全局事实变量（扩写涉及这些内容时必须参考）：\n${selectedFactsText}` }] : []),
     ...(String(evidenceText || '').trim() ? [{ role: 'user' as const, content: `已检索到的填写依据（扩写或精简只能使用这里出现的事实，没有依据不得新增事实）：\n${evidenceText}` }] : []),
     { role: 'user', content: `当前章节路径：${chapterPath}\n当前章节描述：${item.description || ''}` },

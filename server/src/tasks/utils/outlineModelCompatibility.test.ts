@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeRequirementGroupsResponse } from './outlineGenerationHelpers';
+import { buildOfficialFormatOutlineRules, buildOutlineSharedContextMessagesForTest, normalizeRequirementGroupsResponse } from './outlineGenerationHelpers';
+
+test('目录提示词要求完整保留投标文件格式章节，而不是只提取常见表单', () => {
+  const rules = buildOfficialFormatOutlineRules();
+  assert.match(rules, /投标文件格式/);
+  assert.match(rules, /全部正式章节、表格、附件、证明材料/);
+  assert.match(rules, /不能只保留投标函、开标一览表或投标价格明细表/);
+  assert.match(rules, /分项报价表/);
+});
+
+test('目录共享上下文包含正式格式约束', () => {
+  const messages = buildOutlineSharedContextMessagesForTest({ overview: '', requirements: '', oldOutline: null });
+  const joined = messages.map((message) => message.content).join('\n');
+  assert.match(joined, /正式投标文件格式/);
+  assert.match(joined, /不能只保留投标函/);
+});
 
 test('评分项内部编号缺失或重复时自动分配，保留模型提取的内容', () => {
   const result = normalizeRequirementGroupsResponse({ groups: [

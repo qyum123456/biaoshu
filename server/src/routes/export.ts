@@ -10,7 +10,7 @@ import { normalizeSubjectReplacements } from '../tasks/utils/subjectReplacement'
 import { BidDocumentRepository } from '../bid-document/repository';
 import { PrismaBidDocumentStorage } from '../bid-document/prismaStorage';
 import { compileBidDocumentTemplate } from '../bid-document/compile';
-import { buildEditableWordDocument, compileAutoDocxTemplate, detectFormatScopeCandidates, extractBareFact, extractOfficialFactsFromCorpus, inspectDocxTemplate, isShortOfficialLabel, normalizeTemplateTitle, parseOfficialIndexTableSources, patchCompiledDocx, type DocxTemplateFill, type FixedFieldValueMap, type FixedTableSource } from '../bid-document/docxCompiler';
+import { buildEditableWordDocument, compileAutoDocxTemplate, detectFormatScopeCandidates, extractBareFact, extractOfficialFactsFromCorpus, formatHeadingTitlesEquivalent, inspectDocxTemplate, isShortOfficialLabel, normalizeTemplateTitle, parseOfficialIndexTableSources, patchCompiledDocx, type DocxTemplateFill, type FixedFieldValueMap, type FixedTableSource } from '../bid-document/docxCompiler';
 import { loadSavedInstructionalFills } from '../bid-document/instructionalSlotProjectService';
 import { registerInstructionalSlotRoutes } from './instructional-slots';
 import { createTechnicalPlanStore } from '../technical-plan/store';
@@ -519,12 +519,14 @@ export async function exportRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
     if (autoTemplateSources.length) {
       try {
         const sourceCandidates: Array<{ sourceId: string; fileName: string; sourceFile: Buffer; score: number }> = [];
+        let readableSourceCount = 0;
         for (const candidate of autoTemplateSources) {
           const bytes = await technicalPlanStore.readTenderSourceDocx(Number(projectId), candidate.sourceId);
           if (!bytes) continue;
+          readableSourceCount += 1;
           const inspection = inspectDocxTemplate(bytes);
           const matches = inspection.anchors.filter(anchor => anchor.kind === 'paragraph'
-            && formatScopeCandidates.some(format => format.normalizedHeading === normalizeTemplateTitle(anchor.text)));
+            && formatScopeCandidates.some(format => formatHeadingTitlesEquivalent(format.heading, anchor.text)));
           const primary = matches.some(anchor => {
             const title = normalizeTemplateTitle(anchor.text);
             return title.length <= 12 && (title.includes('format') || title.includes('response'));
@@ -532,7 +534,12 @@ export async function exportRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
           sourceCandidates.push({ ...candidate, sourceFile: bytes, score: primary + matches.length });
         }
         const selectedSource = sourceCandidates.sort((a, b) => b.score - a.score)[0];
-        if (!selectedSource || selectedSource.score <= 0) throw new Error('No format entry was found in uploaded DOCX');
+        if (!readableSourceCount) {
+          throw new Error('原始 DOCX 文件不存在或已与项目记录不一致，请重新上传招标 DOCX');
+        }
+        if (!selectedSource || selectedSource.score <= 0) {
+          throw new Error('原始 DOCX 中未找到可识别的投标文件格式章节；请确认 Word 中包含“投标文件格式”“响应文件格式”或“投标文件组成及格式”标题');
+        }
         const sourceFile = selectedSource.sourceFile;
         if (!formatScopeCandidates.length) {
           throw new Error('招标文件未提供可核验的投标文件格式范围');
@@ -811,12 +818,12 @@ export async function exportRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
   const loadSectionDiagnosticContext = async (req: FastifyRequest) => {
     const projectId = Number(getProjectId(req));
     const technicalPlan = await technicalPlanStore.loadTechnicalPlan(projectId);
-    const outline = outlineFromPlan(technicalPlan);
+    const outline = outlineFromPlan(technicalPlan as unknown as Record<string, unknown>);
     const sections = technicalPlan.contentGenerationSections as Record<string, { content?: string }> | undefined;
     let typography: import('../bid-document/docxCompiler').OfficialTypographyPalette | undefined;
     try {
       typography = await chooseOfficialTypographyPalette(
-        officialTemplateSourceCandidates(technicalPlan),
+        officialTemplateSourceCandidates(technicalPlan as unknown as Record<string, unknown>),
         (sourceId) => technicalPlanStore.readTenderSourceDocx(projectId, sourceId),
       );
     } catch (error) {

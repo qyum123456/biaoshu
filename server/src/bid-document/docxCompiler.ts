@@ -529,6 +529,24 @@ export function titlesEquivalent(left: string, right: string): boolean {
   return Boolean(a && b && a === b);
 }
 
+/** Match common aliases used for the official bid-file-format section. */
+export function formatHeadingTitlesEquivalent(left: string, right: string): boolean {
+  const a = canonicalTemplateTitle(left);
+  const b = canonicalTemplateTitle(right);
+  if (!a || !b) return false;
+  if (a === b || titlesEquivalent(left, right)) return true;
+  const family = (value: string): string => {
+    if (/(?:投标|响应)文件(?:组成及格式|组成|格式|编制说明|编制要求)$/.test(value)) return 'official-bid-format';
+    if (/技术文件(?:组成及格式|组成|格式|编制说明|编制要求)$/.test(value)) return 'technical-bid-format';
+    if (/商务文件(?:组成及格式|组成|格式|编制说明|编制要求)$/.test(value)) return 'business-bid-format';
+    if (/报价文件(?:组成及格式|组成|格式|编制说明|编制要求)$/.test(value)) return 'pricing-bid-format';
+    return '';
+  };
+  const leftFamily = family(a);
+  const rightFamily = family(b);
+  return Boolean(leftFamily && leftFamily === rightFamily);
+}
+
 export function isShortOfficialLabel(value: string): boolean {
   const raw = String(value || '').replace(/\s+/g, '').trim();
   if (!raw) return false;
@@ -2771,7 +2789,7 @@ export function selectFormatHeading(inspection: DocxTemplateInspection, formatHe
     : [{ heading: '投标文件格式', normalizedHeading: normalizeTemplateTitle('投标文件格式'), evidence: 'test/default candidate' }];
   return [...inspection.anchors]
     .filter((anchor) => anchor.kind === 'paragraph'
-      && formatCandidates.some((candidate) => candidate.normalizedHeading === normalizeTemplateTitle(anchor.text)))
+      && formatCandidates.some((candidate) => formatHeadingTitlesEquivalent(candidate.heading, anchor.text)))
     .sort((a, b) => {
       const score = (value: string): number => {
         const title = normalizeTemplateTitle(value);

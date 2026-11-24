@@ -5,6 +5,7 @@ import { buildEvidenceCorpusFromHits, renderSectionEvidenceMarkdown, renderSecti
 export type ContentGenerationMode = 'pi-agent' | 'legacy-llm';
 
 export const CONTENT_GENERATION_AGENT_OUTPUT_FILE = 'section.md';
+export const CONTENT_EXPANSION_AGENT_OUTPUT_FILE = 'expanded-section.md';
 export const CONTENT_GENERATION_MODEL_UNCONFIGURED_MESSAGE = '尚未配置 Pi Agent 可用的文本模型或 API Key，无法生成正文。请先在系统设置中配置文本模型后再试。';
 export const CONTENT_GENERATION_AGENT_UNAVAILABLE_MESSAGE = 'Pi Agent 服务尚未初始化，无法生成正文。请检查系统设置中的 Pi Agent 后再试。';
 
@@ -49,6 +50,11 @@ export function buildContentGenerationAgentPrompt(requirement: SectionFillRequir
     '3. 产出当前小节的 Markdown 正文；若本节需要表格，用 Markdown 表格填入能对应的列和行，缺的单元格写「待补充」。',
     '4. 不要输出章节标题、过程说明或最终 Word 版式。程序会把正文写入小节存储，导出仍由编译器套招标原稿「投标文件格式」。',
     '5. 不要修改业务数据库。',
+    '6. 只编写当前小节，不得重写目录、其他章节或整份投标文件；不得新增当前小节无关的内容。',
+    '7. 先按 section-requirement.md 的要求检查 evidence.md，优先使用与当前小节标题、要求和官方槽位直接匹配的证据；不得把无关材料当成本节事实。',
+    '8. 固定标书格式优先：如果本节对应官方格式槽位、字段或表格，必须保留官方标题、字段名、列名和已有结构，只在对应空白位置填内容；不得另造替代表格或修改格式。',
+    '9. 如果官方表格缺少证据支持某个单元格，保留该单元格并写「待补充」；不得用相似但不匹配内容强行填入。',
+    '10. 普通正文只覆盖本节的招标要求和评分点，不得把推断写成招标文件明确事实。',
     `请把本节完整正文写入 ${CONTENT_GENERATION_AGENT_OUTPUT_FILE}。`,
     `当前小节：${requirement.title}（${requirement.sectionId || 'unknown'}），类型：${requirement.kind}。`,
   ].join('\n');
@@ -64,6 +70,38 @@ export function buildContentGenerationAgentFiles(options: {
     { path: 'evidence.md', content: renderSectionEvidenceMarkdown(options.retrieval) },
     { path: 'outline.json', content: options.outlineJson || '[]' },
     { path: CONTENT_GENERATION_AGENT_OUTPUT_FILE, content: '' },
+  ];
+}
+
+export function buildContentExpansionAgentPrompt(input: {
+  requirement: SectionFillRequirement;
+  currentWords: number;
+  targetWords: number;
+}): string {
+  return [
+    '你是投标技术方案正文扩写助手。只扩写当前小节，不要重新规划目录。',
+    '先阅读 section-requirement.md、evidence.md 和 current-section.md，再把扩写后的完整小节正文写入 expanded-section.md。',
+    `当前字数：${input.currentWords}；本次目标上限：${input.targetWords}。必须增加内容，但不得超过目标上限。`,
+    '只能使用 evidence.md 中的事实；没有依据的金额、日期、人员、地址、账号、证书、承诺和时限必须写“待补充”。',
+    '固定标书格式优先：保留当前小节已有表格、字段和段落结构；不得新增非官方表格，不得修改官方字段名称，不得生成章节标题。',
+    '扩写应补充当前小节缺失的实施步骤、责任分工、质量控制、风险和验收内容，但只能补充与当前小节直接相关且有依据的内容。',
+    '禁止重复原文、堆砌同义句或为了凑字数写空泛承诺。只输出正文文件，不要解释。',
+    `当前小节：${input.requirement.title}（${input.requirement.sectionId || 'unknown'}）`,
+  ].join('\n');
+}
+
+export function buildContentExpansionAgentFiles(options: {
+  requirement: SectionFillRequirement;
+  retrieval: SectionRetrievalResult;
+  currentContent: string;
+  outlineJson?: string;
+}): Array<{ path: string; content: string }> {
+  return [
+    { path: 'section-requirement.md', content: renderSectionRequirementMarkdown(options.requirement) },
+    { path: 'evidence.md', content: renderSectionEvidenceMarkdown(options.retrieval) },
+    { path: 'current-section.md', content: options.currentContent },
+    { path: 'outline.json', content: options.outlineJson || '[]' },
+    { path: CONTENT_EXPANSION_AGENT_OUTPUT_FILE, content: '' },
   ];
 }
 

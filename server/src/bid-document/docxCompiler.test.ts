@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AlignmentType, Document, HeadingLevel, Paragraph, Table, TableCell, TableRow, Packer, TextRun } from 'docx';
 import AdmZip from 'adm-zip';
-import { classifyOfficialSlot, compileAnchoredDocx, compileAutoDocxTemplate, detectFormatScopeCandidates, extractBareFact, inspectDocxTemplate, patchCompiledDocx, normalizeTemplateTitle, parseGeneratedTableSources, resolveFormatScopeRange, stripGeneratedTablesFromText, titlesEquivalent } from './docxCompiler';
+import { classifyOfficialSlot, compileAnchoredDocx, compileAutoDocxTemplate, detectFormatScopeCandidates, extractBareFact, formatHeadingTitlesEquivalent, inspectDocxTemplate, patchCompiledDocx, normalizeTemplateTitle, parseGeneratedTableSources, resolveFormatScopeRange, stripGeneratedTablesFromText, titlesEquivalent } from './docxCompiler';
 
 async function fixture(): Promise<Buffer> {
   const document = new Document({
@@ -204,6 +204,12 @@ test('detects nonstandard format headings from tender evidence', () => {
   const candidates = detectFormatScopeCandidates('第七章 响应文件组成及格式\n投标文件编制说明\n技术要求');
   assert.ok(candidates.some(item => item.normalizedHeading === normalizeTemplateTitle('响应文件组成及格式')));
   assert.ok(candidates.some(item => item.normalizedHeading === normalizeTemplateTitle('投标文件编制说明')));
+});
+
+test('matches semantic format-heading aliases between Markdown and Word', () => {
+  assert.equal(formatHeadingTitlesEquivalent('响应文件组成及格式', '投标文件格式'), true);
+  assert.equal(formatHeadingTitlesEquivalent('第七章 响应文件组成及格式', '一、投标文件格式'), true);
+  assert.equal(formatHeadingTitlesEquivalent('技术文件格式', '商务文件格式'), false);
 });
 
 test('inherits the following body style when inserting after a centered heading', async () => {

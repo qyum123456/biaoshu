@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  buildContentExpansionAgentFiles,
+  buildContentExpansionAgentPrompt,
   buildContentGenerationAgentFiles,
   buildContentGenerationAgentPrompt,
   formatContentAgentProgressMessage,
@@ -13,6 +15,22 @@ import {
   formatIncompleteSectionsError,
 } from './contentGenerationPiAgent';
 import { deriveSectionFillRequirements, retrieveSectionEvidence } from './contentGenerationRetrieval';
+
+test('Pi Agent expansion uses current section, targeted evidence, and a dedicated output file', () => {
+  const requirement = deriveSectionFillRequirements({
+    item: { id: 's1', title: '项目实施方案', description: '补充实施步骤和质量控制' },
+  });
+  const retrieval = retrieveSectionEvidence(requirement, {
+    tenderMarkdown: '项目实施方案应包含实施步骤和质量控制。',
+  });
+  const prompt = buildContentExpansionAgentPrompt({ requirement, currentWords: 100, targetWords: 300 });
+  const files = Object.fromEntries(buildContentExpansionAgentFiles({ requirement, retrieval, currentContent: '原有正文', outlineJson: '[]' }).map((file) => [file.path, file.content]));
+  assert.match(prompt, /expanded-section\.md/);
+  assert.match(prompt, /固定标书格式优先/);
+  assert.equal(files['current-section.md'], '原有正文');
+  assert.ok(files['evidence.md'].includes('实施步骤'));
+  assert.equal(files['expanded-section.md'], '');
+});
 
 test('正文生成默认走 Pi Agent，仅在明确开关时降级旧路径', () => {
   assert.equal(normalizeContentGenerationMode(undefined), 'pi-agent');

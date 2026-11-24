@@ -4,7 +4,7 @@ import type { PrismaClient } from '@prisma/client';
 import type { AgentService } from '../agent/types';
 import { createWorkspacePaths } from '../document/paths';
 import { createKnowledgeBaseStore } from '../knowledge-base/store';
-import { detectFormatScopeCandidates, inspectDocxTemplate, normalizeTemplateTitle, type FormatScopeCandidate, type OfficialInstructionalFill } from './docxCompiler';
+import { detectFormatScopeCandidates, formatHeadingTitlesEquivalent, inspectDocxTemplate, normalizeTemplateTitle, type FormatScopeCandidate, type OfficialInstructionalFill } from './docxCompiler';
 import { InstructionalSlotAgentError, fillInstructionalSlots, type InstructionalSlotContext, type InstructionalSlotFillOptions, type InstructionalSlotFillResult } from './instructionalSlotAgent';
 import type { GroundedSlotFill } from './instructionalSlots';
 
@@ -204,7 +204,7 @@ export async function resolveTenderFormatSource(
     const inspection = inspectDocxTemplate(bytes);
     const matches = formatScopeCandidates.length
       ? inspection.anchors.filter((anchor) => anchor.kind === 'paragraph'
-        && formatScopeCandidates.some((format) => format.normalizedHeading === normalizeTemplateTitle(anchor.text)))
+        && formatScopeCandidates.some((format) => formatHeadingTitlesEquivalent(format.heading, anchor.text)))
       : inspection.anchors.filter((anchor) => anchor.kind === 'paragraph' && normalizeTemplateTitle(anchor.text) === normalizeTemplateTitle('投标文件格式'));
     const score = matches.length;
     if (score > (best?.score || 0)) best = { sourceFile: bytes, score };

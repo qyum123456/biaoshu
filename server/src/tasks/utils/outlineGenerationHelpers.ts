@@ -616,10 +616,22 @@ interface OutlineSharedContextInput {
   templateStructureInstruction?: string;
 }
 
+export function buildOfficialFormatOutlineRules(): string {
+  return `正式投标文件格式是本次目录生成的结构约束，必须优先处理。
+1. 先定位“投标文件格式”“响应文件格式”“投标文件组成”“技术文件组成”“商务文件组成”及语义相近章节。
+2. 找到格式章节后，必须保留该章节下全部正式章节、表格、附件、证明材料和填写说明；不能只保留投标函、开标一览表或投标价格明细表。
+3. 保留正式格式节点的原文标题、原文顺序和层级，不得合并、改名、调序或删除；格式节点必须绑定对应的 source_quote 或 source_requirement_title。
+4. 技术评分项用于确定需要编写的响应内容，正式投标文件格式用于确定文件结构。两者交叉时，将评分要求映射到对应格式章节下，不得用评分目录替换正式格式章节。
+5. 固定表格、附件、资格证明和签章材料是格式节点，不要把它们改写成普通技术正文；没有原文依据时不得补充行业惯例章节。
+
+Few-shot：如果原文依次出现“投标函、开标一览表、分项报价表、技术响应文件、资格证明文件、类似项目业绩证明材料、其他材料”，输出必须逐项保留这 7 个节点，即使其中某些节点没有技术评分内容。`;
+}
+
 function buildOutlineSharedContextMessages({ overview, requirements, oldOutline, wordControlInstruction, proposalStructureInstruction, templateStructureInstruction }: OutlineSharedContextInput): Array<{ role: string; content: string }> {
   const messages = [
     { role: 'user', content: `项目概述：\n${overview}` },
     { role: 'user', content: `技术评分要求：\n${requirements}` },
+    { role: 'user', content: buildOfficialFormatOutlineRules() },
   ];
   if (String(proposalStructureInstruction || '').trim()) {
     messages.push({ role: 'user', content: String(proposalStructureInstruction || '').trim() });

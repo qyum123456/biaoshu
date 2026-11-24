@@ -346,6 +346,22 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
   }
   const proposalStructureRequirement = extractTechnicalProposalStructureRequirement(tenderMarkdownForOutline);
   const proposalStructureInstruction = formatTechnicalProposalStructureForPrompt(proposalStructureRequirement);
+  const officialFormatHeadings = extractOfficialBidFormatHeadings(tenderMarkdownForOutline);
+  const formatHeadingLines: string[] = [];
+  const appendFormatHeading = (heading: { title: string; number: string; depth: number; children?: unknown[] }, parentPath = ''): void => {
+    const title = String(heading.title || '').trim();
+    if (!title) return;
+    const path = parentPath ? `${parentPath} > ${title}` : title;
+    formatHeadingLines.push(`- ${heading.number || '-'} | level=${heading.depth || 1} | ${path}`);
+    for (const child of heading.children || []) {
+      if (child && typeof child === 'object') appendFormatHeading(child as { title: string; number: string; depth: number; children?: unknown[] }, path);
+    }
+  };
+  officialFormatHeadings.forEach((heading) => appendFormatHeading(heading));
+  const officialFormatInstruction = formatHeadingLines.length
+    ? `正式投标文件格式（已从招标文件“投标文件格式/响应文件格式”章节提取，必须完整保留）：\n${formatHeadingLines.join('\n')}\n请将技术评分要求映射到这些正式节点下，不能遗漏、改名、调序或只保留常见的投标函/开标一览表/投标价格明细表。`
+    : '正式投标文件格式未能从当前招标原文中提取出可靠章节；不得凭行业惯例猜测格式节点，若已有格式结构证据则必须优先使用该证据。';
+  const combinedProposalStructureInstruction = [proposalStructureInstruction, officialFormatInstruction].filter(Boolean).join('\n\n');
   const templateStructure = String((payload as Record<string, unknown>).template_structure || '').trim();
   const templateStructureInstruction = templateStructure
     ? `\n默认投标模板的章节与页面结构必须作为本次技术方案的结构约束：\n${templateStructure.slice(0, 50000)}\n请尽量按模板已有的章节顺序、每章主题和页面内容组织目录；招标文件的强制要求优先，模板不得覆盖或删除招标要求。`
@@ -373,7 +389,7 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
     outline_word_control_options: outlineWordControlOptions,
     wordControlInstruction: buildOutlineWordControlInstruction(outlineWordControlOptions),
     proposalStructureRequirement,
-    proposalStructureInstruction,
+    proposalStructureInstruction: combinedProposalStructureInstruction,
     templateStructureInstruction,
     reference_knowledge_document_ids: referenceKnowledgeDocumentIds,
   };

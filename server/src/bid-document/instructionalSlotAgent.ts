@@ -110,7 +110,7 @@ function parseAgentProposals(raw: string): AgentSlotFillProposal[] {
     anchorId: String(item?.anchorId || '').trim(),
     value: String(item?.value || '').trim(),
     evidence: item?.evidence,
-    status: item?.status === 'insufficient_evidence' ? 'insufficient_evidence' : 'filled',
+    status: item?.status === 'insufficient_evidence' ? ('insufficient_evidence' as const) : ('filled' as const),
   })).filter((item) => item.anchorId);
 }
 

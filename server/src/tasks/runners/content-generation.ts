@@ -25,10 +25,13 @@ import { buildInstructionalSlotContext, fillInstructionalSlotsForGeneratedConten
 import { composeKnowledgeMaterials } from '../utils/contentKnowledgeReference';
 import {
   CONTENT_GENERATION_AGENT_OUTPUT_FILE,
+  CONTENT_EXPANSION_AGENT_OUTPUT_FILE,
   CONTENT_GENERATION_AGENT_UNAVAILABLE_MESSAGE,
   CONTENT_GENERATION_MODEL_UNCONFIGURED_MESSAGE,
   buildContentGenerationAgentFiles,
   buildContentGenerationAgentPrompt,
+  buildContentExpansionAgentFiles,
+  buildContentExpansionAgentPrompt,
   formatContentAgentProgressMessage,
   createSerializedTaskQueue,
   formatIncompleteSectionsError,
@@ -2264,7 +2267,34 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
 
     try {
       let nextContent: string;
-      if (options.mode === 'shrink') {
+      if (options.mode === 'expand' && usePiAgent) {
+        const requirement = deriveSectionFillRequirements({
+          item,
+          parents: context.parentChapters,
+          officialSlots,
+        });
+        const { outputContent } = await runQueuedContentAgentTask({
+          title: `正文扩写 Agent-${item.id}`,
+          prompt: buildContentExpansionAgentPrompt({
+            requirement,
+            currentWords: words,
+            targetWords: options.targetWords,
+          }),
+          outputFile: CONTENT_EXPANSION_AGENT_OUTPUT_FILE,
+          files: buildContentExpansionAgentFiles({
+            requirement,
+            retrieval,
+            currentContent: content,
+            outlineJson: JSON.stringify(outlineData.outline || [], null, 2).slice(0, 80_000),
+          }),
+          eventPrefix: 'content.expansion.pi_agent',
+          activityLabel: 'Pi Agent 正在依据当前小节证据扩写正文',
+          startPauseMessage: '正文生成已在 Pi Agent 扩写开始前暂停，本次扩写未启动；继续后将重新执行。',
+          resultPauseMessage: '正文生成已在 Pi Agent 扩写回写前暂停，本次扩写未回写；继续后将重新执行。',
+          pausedLogMessage: '正文扩写 Agent 已暂停：本轮扩写已取消并清理，继续后将重新执行。',
+        });
+        nextContent = stripRepeatedChapterTitle(normalizeGeneratedMarkdown(outputContent), item);
+      } else if (options.mode === 'shrink') {
         const result = await aiService.chat({
           messages: [
             { role: 'user', content: `请重写整个小节，将原文压缩到指定字数以内。只返回精简后的完整小节正文，不返回 JSON、解释或章节标题。保留核心承诺、参数、时间、人员及验收要求，删除重复和空泛描述，不得编造事实；只能保留已有正文和填写依据中出现的事实。\n小节：${item.id} ${item.title || ''}\n当前字数：${words}\n字数上限：${options.targetWords}\n请尽量贴近上限，绝对不要超过上限。` },
