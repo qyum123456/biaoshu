@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import AdmZip from 'adm-zip';
+import { Document, Packer, Paragraph } from 'docx';
 
 export type DocxAnchorKind = 'paragraph' | 'table-cell';
 
@@ -50,6 +51,27 @@ export interface AutoDocxCompileResult {
   filledFixedCount?: number;
   filledTableCellCount?: number;
   unresolvedFixedLabels?: string[];
+  scopeStartBlockIndex?: number;
+  scopeEndBlockIndex?: number;
+  scopeEndReason?: FormatScopeEndReason;
+  scopeEndHeading?: string;
+}
+
+export type FormatScopeEndReason = 'next-same-level-heading' | 'end-of-document';
+
+export interface FormatScopeRange {
+  startBlockIndex: number;
+  endBlockIndex: number;
+  formatHeadingText: string;
+  endReason: FormatScopeEndReason;
+  endHeadingText?: string;
+}
+
+export type OfficialSlotKind = 'blank' | 'instructional' | 'none';
+
+export interface OfficialInstructionalFill {
+  anchorId: string;
+  value: string;
 }
 
 /** Values that are safe to copy into a fixed template field.  The compiler
@@ -257,12 +279,137 @@ function isDisplayHeadingParagraph(xml: string, paragraph: XmlElement): boolean 
   return jc === 'center' && size >= 36;
 }
 
+function isOutlineHeadingParagraph(xml: string, paragraph: XmlElement, headingStyleIds?: Set<string>): boolean {
+  const pPrXml = paragraphPropertiesXml(xml, paragraph);
+  if (/<w:outlineLvl\b/.test(pPrXml)) return true;
+  const styleId = paragraphStyleId(pPrXml);
+  if (!styleId) return false;
+  if (headingStyleIds?.has(styleId)) return true;
+  return /^(?:Heading\d+|标题\d+)$/i.test(styleId);
+}
+
+function isStructuralOutlineHeading(xml: string, paragraph: XmlElement, headingStyleIds?: Set<string>): boolean {
+  return isOutlineHeadingParagraph(xml, paragraph, headingStyleIds) && !isDisplayHeadingParagraph(xml, paragraph);
+}
+
+function isFormatSelfDraftInstruction(text: string): boolean {
+  const value = String(text || '').replace(/\s+/g, '');
+  if (!value || value.length > 160) return false;
+  return /格式自拟|格式自定|内容自拟|自行拟制|自行编写|请自行编写|格式由投标人自拟|投标人自拟格式/.test(value);
+}
+
+function officialSectionHasFormSlots(texts: string[]): boolean {
+  const joined = texts.join('\n');
+  if (/[×xX＊*]{2,}/.test(joined)) return true;
+  if (/（招标人）|（采购人）|（招标代理机构）|（投标人名称）|（项目编号）|（项目名称）/.test(joined)) return true;
+  if (/投标人名称（公章）|法定代表人资格|授权委托|承诺同意以下条款|声明如下/.test(joined)) return true;
+  return false;
+}
+
+type OfficialSectionKind = 'form' | 'table' | 'self-draft' | 'empty' | 'instructions';
+
+interface OfficialSectionLayout {
+  visualTitleIndex?: number;
+  leftoverIndexes: number[];
+  instructionIndexes: number[];
+  kind: OfficialSectionKind;
+  bodyEndIndex: number;
+  officialBodyTexts: string[];
+}
+
+function isKeepableOfficialInstruction(text: string): boolean {
+  const value = String(text || '').replace(/\s+/g, '');
+  if (!value || value.length > 200 || isFormatSelfDraftInstruction(text)) return false;
+  return /^(?:投标人务必|（适用于|说明|注[:：]|备注[:：]?|投标人应当|投标人应根据)/.test(value)
+    || (value.length <= 120 && /务必|应当根据本单位|不得虚报|按要求逐项/.test(value));
+}
+
+function looksLikeOfficialSectionBoundary(xml: string, block: XmlElement, text: string, headingText: string): boolean {
+  if (!text) return false;
+  const sameTitle = titlesEquivalent(text, headingText) || normalizeTemplateTitle(text) === normalizeTemplateTitle(headingText);
+  if (sameTitle) return false;
+  if (isOutlineHeadingParagraph(xml, block)) return true;
+  return looksLikeNextSectionHeading(text, headingText);
+}
+
+function findOfficialSectionLayout(xml: string, blocks: XmlElement[], headingIndex: number, headingText: string): OfficialSectionLayout {
+  const leftoverIndexes: number[] = [];
+  const instructionIndexes: number[] = [];
+  const officialBodyTexts: string[] = [];
+  let visualTitleIndex: number | undefined;
+  let hasTable = false;
+  let bodyEndIndex = headingIndex;
+
+  for (let index = headingIndex + 1; index < blocks.length; index += 1) {
+    const block = blocks[index];
+    if (block.name === 'w:tbl') {
+      hasTable = true;
+      bodyEndIndex = index;
+      continue;
+    }
+    if (block.name !== 'w:p') {
+      bodyEndIndex = index;
+      continue;
+    }
+    const text = textOf(xml, block).trim();
+    if (!text) {
+      bodyEndIndex = index;
+      continue;
+    }
+    const sameTitle = titlesEquivalent(text, headingText) || normalizeTemplateTitle(text) === normalizeTemplateTitle(headingText);
+    if (sameTitle && visualTitleIndex == null && (isDisplayHeadingParagraph(xml, block) || !isOutlineHeadingParagraph(xml, block))) {
+      visualTitleIndex = index;
+      bodyEndIndex = index;
+      continue;
+    }
+    if (looksLikeOfficialSectionBoundary(xml, block, text, headingText)) break;
+    const startedBody = hasTable || officialBodyTexts.length > 0 || leftoverIndexes.length > 0 || instructionIndexes.length > 0;
+    if (!startedBody && !sameTitle && isShortOfficialLabel(text)) break;
+    if (isFormatSelfDraftInstruction(text)) leftoverIndexes.push(index);
+    else if (isKeepableOfficialInstruction(text)) {
+      instructionIndexes.push(index);
+      officialBodyTexts.push(text);
+    } else officialBodyTexts.push(text);
+    bodyEndIndex = index;
+  }
+
+  let kind: OfficialSectionKind = 'empty';
+  if (hasTable) kind = 'table';
+  else if (officialSectionHasFormSlots(officialBodyTexts)) kind = 'form';
+  else if (leftoverIndexes.length && officialBodyTexts.length === 0) kind = 'self-draft';
+  else if (officialBodyTexts.length === 0) kind = 'empty';
+  else if (officialBodyTexts.length === instructionIndexes.length) kind = 'instructions';
+  else kind = 'form';
+  return { visualTitleIndex, leftoverIndexes, instructionIndexes, kind, bodyEndIndex, officialBodyTexts };
+}
+
+function generatedProseDuplicatesOfficial(generated: string, officialTexts: string[]): boolean {
+  const norm = (value: string) => String(value || '').replace(/\s+/g, '').replace(/[（）()：:。；;，,、]/g, '');
+  const gen = norm(generated);
+  if (!gen) return true;
+  return officialTexts.some((text) => {
+    const official = norm(text);
+    return official.length >= 10 && (gen.includes(official) || official.includes(gen));
+  });
+}
+
+function knownOfficialYear(values: FixedFieldValueMap): string | undefined {
+  const years = new Set<string>();
+  for (const [label, raw] of Object.entries(values || {})) {
+    if (!isDateLikeLabel(label)) continue;
+    const year = String(raw || '').match(/(\d{4})年/)?.[1];
+    if (year && year !== '20××' && !/^20[×xX]{2}$/.test(year)) years.add(year);
+  }
+  return years.size === 1 ? [...years][0] : undefined;
+}
+
 function pickTypographyParagraph(
   xml: string,
   blocks: XmlElement[],
   paragraph: XmlElement,
   bodyBlockIndex: number,
   mode: 'replace' | 'after',
+  headingStyleIds?: Set<string>,
 ): XmlElement {
   const candidates: XmlElement[] = [];
   if (mode === 'after') {
@@ -270,26 +417,29 @@ function pickTypographyParagraph(
       const block = blocks[index];
       if (block.name === 'w:tbl') break;
       if (block.name !== 'w:p' || !isSimpleParagraph(block)) continue;
-      if (!textOf(xml, block).trim() && !paragraphHasTypography(xml, block)) continue;
-      if (isDisplayHeadingParagraph(xml, block)) continue;
+      if (!textOf(xml, block).trim() && !hasConcreteRunTypography(xml, block)) continue;
+      if (paragraphUsesHeadingStyle(xml, block, headingStyleIds) || isStructuralOutlineHeading(xml, block, headingStyleIds) || isDisplayHeadingParagraph(xml, block)) continue;
       candidates.push(block);
       if (textOf(xml, block).trim()) break;
     }
-    if (isShortOfficialLabel(textOf(xml, paragraph)) || !isDisplayHeadingParagraph(xml, paragraph)) {
+    if (!paragraphUsesHeadingStyle(xml, paragraph, headingStyleIds)
+      && !isStructuralOutlineHeading(xml, paragraph, headingStyleIds)
+      && !isDisplayHeadingParagraph(xml, paragraph)
+      && (isShortOfficialLabel(textOf(xml, paragraph)) || hasConcreteRunTypography(xml, paragraph) || !paragraphStyleId(paragraphPropertiesXml(xml, paragraph)))) {
       candidates.unshift(paragraph);
     }
   } else {
     candidates.push(paragraph);
-    if (!paragraphHasTypography(xml, paragraph)) {
+    if (!hasConcreteRunTypography(xml, paragraph)) {
       const previous = blocks[bodyBlockIndex - 1];
-      if (previous?.name === 'w:p' && isSimpleParagraph(previous) && paragraphHasTypography(xml, previous)
-        && !isDisplayHeadingParagraph(xml, previous)) {
+      if (previous?.name === 'w:p' && isSimpleParagraph(previous) && hasConcreteRunTypography(xml, previous)
+        && !paragraphUsesHeadingStyle(xml, previous, headingStyleIds)) {
         candidates.unshift(previous);
       }
     }
   }
   for (const candidate of candidates) {
-    if (paragraphHasTypography(xml, candidate)) return candidate;
+    if (hasConcreteRunTypography(xml, candidate)) return candidate;
   }
   return candidates[0] || paragraph;
 }
@@ -415,6 +565,7 @@ export interface OfficialTypographyPalette {
   headings: OfficialHeadingTypography[];
   tableHeader: OfficialRunTypography;
   tableData: OfficialRunTypography;
+  bodyStyleId?: string;
 }
 
 export type OfficialTypographyRole = 'body' | 'heading' | 'field' | 'table-header' | 'table-data' | 'special';
@@ -487,6 +638,37 @@ function layoutFromPpr(pPrXml: string): OfficialParagraphLayout {
 
 function paragraphStyleId(pPrXml: string): string | undefined {
   return pPrXml.match(/<w:pStyle\b[^>]*w:val="([^"]+)"/)?.[1];
+}
+
+function headingStyleIdsFromPalette(palette: OfficialTypographyPalette): Set<string> {
+  return new Set(palette.headings.map((item) => item.styleId).filter((item): item is string => Boolean(item)));
+}
+
+function paragraphUsesHeadingStyle(xml: string, paragraph: XmlElement, headingStyleIds?: Set<string>): boolean {
+  if (isDisplayHeadingParagraph(xml, paragraph)) return true;
+  const styleId = paragraphStyleId(paragraphPropertiesXml(xml, paragraph));
+  return Boolean(styleId && headingStyleIds?.has(styleId));
+}
+
+function hasConcreteRunTypography(xml: string, paragraph: XmlElement): boolean {
+  const typography = bestTypographyXml(xml, paragraph);
+  const blob = `${typography.rPrXml}${typography.pPrXml}`;
+  return typographyScore(typography.rPrXml, typography.pPrXml) >= 4
+    && /w:(?:ascii|hAnsi|eastAsia|cs)="[^"]+"/.test(blob);
+}
+
+function sanitizeBodyParagraphProperties(pPrXml: string, palette: OfficialTypographyPalette): string {
+  const headingIds = headingStyleIdsFromPalette(palette);
+  const styleId = paragraphStyleId(pPrXml);
+  const headingStyle = Boolean(styleId && headingIds.has(styleId)) || /<w:outlineLvl\b/.test(pPrXml);
+  if (!headingStyle) return pPrXml || (palette.bodyStyleId ? `<w:pPr><w:pStyle w:val="${encodeXml(palette.bodyStyleId)}"/></w:pPr>` : pPrXml);
+  let next = pPrXml || '<w:pPr></w:pPr>';
+  next = next.replace(/<w:pStyle\b[^>]*?\/>|<w:pStyle\b[\s\S]*?<\/w:pStyle>/g, '');
+  next = next.replace(/<w:outlineLvl\b[^>]*?\/>|<w:outlineLvl\b[\s\S]*?<\/w:outlineLvl>/g, '');
+  if (palette.bodyStyleId) {
+    next = next.replace(/<w:pPr\b[^>]*>/, (open) => `${open}<w:pStyle w:val="${encodeXml(palette.bodyStyleId!)}"/>`);
+  }
+  return next;
 }
 
 function officialRunPropertiesXml(typo: OfficialRunTypography): string {
@@ -655,6 +837,7 @@ export function extractOfficialTypographyPalette(
 ): OfficialTypographyPalette {
   const styles = parseDocumentStyles(stylesXml);
   const fallback = defaultBodyTypography(styles);
+  const normalStyle = styles.find((item) => /^(?:Normal|正常|正文)$/i.test(item.name)) || styles.find((item) => item.styleId === '1');
   const bodyRuns: OfficialRunTypography[] = [];
   const bodyLayouts: OfficialParagraphLayout[] = [];
   const headingSamples: Array<{ typo: OfficialRunTypography; layout: OfficialParagraphLayout; styleId?: string; level?: number }> = [];
@@ -775,6 +958,7 @@ export function extractOfficialTypographyPalette(
       size: commonSize,
       layout: commonLayout,
     },
+    bodyStyleId: normalStyle?.styleId,
     headings,
     tableHeader: {
       ascii: tableHeader.ascii || tableHeader.eastAsia,
@@ -846,6 +1030,10 @@ function paragraphTypographyRole(
   }
   const display = isDisplayHeadingParagraph(xml, paragraph) || (layout.jc === 'center' && (typo?.size || 0) >= 28);
   const headingStyle = Boolean(heading && styleId && heading.styleId === styleId);
+  if (isStructuralOutlineHeading(xml, paragraph) && !options?.insertAfter) {
+    // Keep official outline headings as structure; do not lock them to body 宋体 12pt.
+    return { role: 'special', typography: typo || palette.body, layout };
+  }
   if ((display || headingStyle) && !options?.insertAfter) {
     return { role: 'heading', typography: typographyForRole('heading', palette, heading), layout: heading?.layout || layout };
   }
@@ -880,7 +1068,13 @@ function applyTypographyToParagraphXml(
   let rPrXml = mergeRunProperties(typography.rPrXml, roleInfo.typography, roleInfo.role === 'body' || roleInfo.lockLayout ? 'lock' : 'complete');
   rPrXml = ensureEastAsiaFont(rPrXml);
   let pPrXml = typography.pPrXml;
-  if (roleInfo.role === 'body' && (separateParagraphs || roleInfo.lockLayout) && roleInfo.layout && Object.keys(roleInfo.layout).length) {
+  if (separateParagraphs) {
+    // Inserted body must never inherit a visual title's 小标宋 / centering, or notes
+    // after an official title get painted as headings later.
+    rPrXml = officialRunPropertiesXml(palette.body);
+    pPrXml = officialParagraphPropertiesXml(palette.body.layout || {}, '<w:pPr></w:pPr>');
+    pPrXml = sanitizeBodyParagraphProperties(pPrXml, palette);
+  } else if (roleInfo.role === 'body' && roleInfo.lockLayout && roleInfo.layout && Object.keys(roleInfo.layout).length) {
     pPrXml = officialParagraphPropertiesXml(roleInfo.layout, typography.pPrXml);
   }
   if (!separateParagraphs && styleParagraph === paragraph && !roleInfo.lockLayout && roleInfo.role !== 'body') {
@@ -942,6 +1136,7 @@ function applyOfficialTypographyToXml(
   const end = Math.min(blocks.length - 1, endBlockIndex);
   const visitParagraph = (paragraph: XmlElement, inTable: boolean, tableHeader: boolean) => {
     if (!isSimpleParagraph(paragraph) && !inTable) return;
+    if (!inTable && isStructuralOutlineHeading(xml, paragraph, headingStyleIdsFromPalette(palette))) return;
     const roleInfo = paragraphTypographyRole(xml, paragraph, palette, { inTable, tableHeader });
     if (roleInfo.role === 'special') return;
     const typography = bestTypographyXml(xml, paragraph);
@@ -1018,7 +1213,7 @@ export function isShortPlaceholderText(value: string): boolean {
   return /^(?:第[×xX＊*]+册|共[×xX＊*]+册|20[×xX]{2}年.*)$/u.test(normalized);
 }
 
-function isBarePlaceholderText(value: string): boolean {
+export function isBarePlaceholderText(value: string): boolean {
   const normalized = String(value || '').replace(/\s+/g, '');
   return !normalized || /^(?:[×xX＊*＿_]{2,}|-{3,}|\.{3,}|20[×xX]{2}年[×xX]{2}月[×xX]{2}日|（(?:填写|填报|签字|盖章)[^）]*）|\((?:填写|填报|签字|盖章)[^)]*\))$/u.test(normalized);
 }
@@ -1221,6 +1416,11 @@ export function patchInlineOfficialText(text: string, values: FixedFieldValueMap
   if (projectName) next = next.replace(/（\s*项目名称\s*）/g, projectName);
   const labeled = fillLabeledPlaceholderLine(next, values);
   if (labeled) next = labeled;
+  const year = knownOfficialYear(values);
+  if (year) {
+    // Fill only the known year in official date blanks; never invent month/day.
+    next = next.replace(/20[×xX]{2}年(?=××月××日)/g, `${year}年`);
+  }
   return next === original ? undefined : next;
 }
 
@@ -1709,13 +1909,9 @@ function findGeneratedTableInsertOffset(xml: string, blocks: XmlElement[], sourc
   for (let index = headingIndex + 1; index < blocks.length; index += 1) {
     const block = blocks[index];
     if (block.name === 'w:tbl') {
-      const rows = block.children.filter((child) => child.name === 'w:tr');
-      const headerCells = rows[0] ? rows[0].children.filter((child) => child.name === 'w:tc').map((cell) => textOf(xml, cell).trim()) : [];
-      const altHeader = rows[1] ? rows[1].children.filter((child) => child.name === 'w:tc').map((cell) => textOf(xml, cell).trim()) : [];
-      if (formatHeaderScore(headerCells, source.headers) >= 2 || formatHeaderScore(altHeader, source.headers) >= 2) {
-        return undefined;
-      }
-      return lastEnd;
+      // An official table already exists in this section. Fill that table later
+      // when headers match; never insert a second unofficial copy beside it.
+      return undefined;
     }
     if (block.name !== 'w:p') return lastEnd;
     const text = textOf(xml, block).trim();
@@ -2150,15 +2346,20 @@ function isFieldLabelCandidate(label: string): boolean {
   return key.length >= 2 && key.length <= 40 && !/^\d+(?:\.\d+)*$/u.test(key) && !/^[x×…_]+$/iu.test(key);
 }
 
+function isBlockInFormatScope(index: number, startBlockIndex: number, endBlockIndex = Number.POSITIVE_INFINITY): boolean {
+  return index >= startBlockIndex && index <= endBlockIndex;
+}
+
 function shortParagraphFieldFills(
   inspection: DocxTemplateInspection,
   startBlockIndex: number,
   values: FixedFieldValueMap,
   usedAnchors: Set<string>,
+  endBlockIndex = Number.POSITIVE_INFINITY,
 ): DocxTemplateFill[] {
   if (!Object.values(values).some(value => String(value || '').trim())) return [];
   const paragraphs = inspection.anchors
-    .filter(anchor => anchor.kind === 'paragraph' && anchor.bodyBlockIndex >= startBlockIndex)
+    .filter(anchor => anchor.kind === 'paragraph' && isBlockInFormatScope(anchor.bodyBlockIndex, startBlockIndex, endBlockIndex))
     .sort((a, b) => a.bodyBlockIndex - b.bodyBlockIndex);
   const result: DocxTemplateFill[] = [];
   for (const label of paragraphs) {
@@ -2200,9 +2401,10 @@ function fixedFieldFills(
   startBlockIndex: number,
   values: FixedFieldValueMap,
   usedAnchors: Set<string> = new Set(),
+  endBlockIndex = Number.POSITIVE_INFINITY,
 ): DocxTemplateFill[] {
   if (!Object.values(values).some(value => String(value || '').trim())) return [];
-  const anchors = inspection.anchors.filter(anchor => anchor.bodyBlockIndex >= startBlockIndex);
+  const anchors = inspection.anchors.filter(anchor => isBlockInFormatScope(anchor.bodyBlockIndex, startBlockIndex, endBlockIndex));
   const byTableRow = new Map<string, DocxTemplateAnchorCandidate[]>();
   for (const anchor of anchors) {
     if (anchor.kind !== 'table-cell') continue;
@@ -2237,8 +2439,9 @@ function unresolvedFixedFieldLabels(
   inspection: DocxTemplateInspection,
   startBlockIndex: number,
   values: FixedFieldValueMap,
+  endBlockIndex = Number.POSITIVE_INFINITY,
 ): string[] {
-  const anchors = inspection.anchors.filter(anchor => anchor.bodyBlockIndex >= startBlockIndex && anchor.kind === 'table-cell');
+  const anchors = inspection.anchors.filter(anchor => isBlockInFormatScope(anchor.bodyBlockIndex, startBlockIndex, endBlockIndex) && anchor.kind === 'table-cell');
   const rows = new Map<string, DocxTemplateAnchorCandidate[]>();
   for (const anchor of anchors) {
     const match = /^(tbl:\d+:r:\d+):c:\d+$/.exec(anchor.id);
@@ -2263,9 +2466,10 @@ function fixedTableFills(
   inspection: DocxTemplateInspection,
   startBlockIndex: number,
   sources: FixedTableSource[],
+  endBlockIndex = Number.POSITIVE_INFINITY,
 ): DocxTemplateFill[] {
   if (!sources.length) return [];
-  const cells = inspection.anchors.filter(anchor => anchor.kind === 'table-cell' && anchor.bodyBlockIndex >= startBlockIndex);
+  const cells = inspection.anchors.filter(anchor => anchor.kind === 'table-cell' && isBlockInFormatScope(anchor.bodyBlockIndex, startBlockIndex, endBlockIndex));
   const tableIds = [...new Set(cells.map(cell => cell.id.match(/^(tbl:\d+):/)?.[1]).filter((id): id is string => Boolean(id)))];
   const result: DocxTemplateFill[] = [];
   for (const tableId of tableIds) {
@@ -2359,6 +2563,43 @@ function isFillableText(value: string): boolean {
   return isBarePlaceholderText(value) || isLabeledPlaceholderText(value);
 }
 
+const INSTRUCTIONAL_SLOT_PATTERNS = [
+  /此处应(?:该)?(?:写|填写|填入|填报|说明|列出)/u,
+  /应(?:在此|于此处)?(?:写|填写|填入|填报).{0,24}(?:价格|报价|单价|总价|金额|偏离|偏差|响应)/u,
+  /按.{0,16}要求填写/u,
+  /请(?:填写|写明|列出|说明|补充)/u,
+  /须(?:填写|写明|列出|注明)/u,
+  /应当填写/u,
+  /填写(?:本栏|下表|下列|以下)?(?:价格|报价|偏离|偏差|内容)/u,
+  /（[^）]{0,40}(?:此处|应写|应该写|按.{0,8}要求填写)[^）]{0,40}）/u,
+];
+
+export function isInstructionalRequirementText(value: string): boolean {
+  const raw = String(value || '').trim();
+  const compact = raw.replace(/\s+/g, '');
+  if (!compact || compact.length > 120) return false;
+  if (isBarePlaceholderText(raw) || isShortPlaceholderText(raw) || isLabeledPlaceholderText(raw)) return false;
+  return INSTRUCTIONAL_SLOT_PATTERNS.some((pattern) => pattern.test(raw) || pattern.test(compact));
+}
+
+export function classifyOfficialSlot(text: string): OfficialSlotKind {
+  const raw = String(text || '');
+  if (isBarePlaceholderText(raw) || isShortPlaceholderText(raw) || isLabeledPlaceholderText(raw)) return 'blank';
+  const labeled = raw.match(/^(\s*([^：:\n]{1,40}?)[：:])([\s\S]*)$/u);
+  if (labeled && isInstructionalRequirementText(labeled[3])) return 'instructional';
+  if (isInstructionalRequirementText(raw)) return 'instructional';
+  return 'none';
+}
+
+const JUDGEMENT_TABLE_HEADER_PATTERN = /报价|单价|总价|金额|投标价|偏离|偏差|响应情况|是否响应|差异/;
+
+export function tableRequiresJudgement(headers: string[], nearbyText = ''): boolean {
+  const joined = [...headers, nearbyText].join(' ');
+  if (JUDGEMENT_TABLE_HEADER_PATTERN.test(joined)) return true;
+  if (isInstructionalRequirementText(nearbyText)) return true;
+  return headers.some((header) => isInstructionalRequirementText(header));
+}
+
 function isSimpleParagraph(paragraph: XmlElement): boolean {
   if (paragraph.name !== 'w:p') return false;
   return paragraph.children.every(child => {
@@ -2424,29 +2665,113 @@ export function inspectDocxTemplate(buffer: Buffer): DocxTemplateInspection {
   return { sourceFileHash: hash, anchors, bodyBlockIds };
 }
 
-/**
- * Fill an uploaded Word template without requiring a prior structure-review
- * record. Matching is deliberately conservative: only an existing paragraph
- * whose text matches an outline title is used, and content is written into an
- * immediately following blank paragraph when one exists. The original OOXML
- * package (headers, footers, tables, images, sections and relationships) is
- * otherwise retained byte-for-byte.
- */
-export function compileAutoDocxTemplate(source: Buffer, outline: unknown, options: { allowedTitles?: Set<string>; fixedTitles?: Set<string>; formatHeadings?: FormatScopeCandidate[]; fixedFieldValues?: FixedFieldValueMap; fixedTableSources?: FixedTableSource[]; indexTableSources?: FixedTableSource[] } = {}): AutoDocxCompileResult {
-  const inspection = inspectDocxTemplate(source);
-  const sourceZip = new AdmZip(source);
-  const templateXml = documentXml(sourceZip);
-  const templateBlocks = bodyBlocks(templateXml).blocks;
-  const stylesXml = sourceZip.getEntry('word/styles.xml')?.getData().toString('utf8');
-  // A tender source DOCX normally contains both the instructions and the
-  // appendixed "投标文件格式" section. The output must start at that section;
-  // exporting the whole source would reproduce the tender notice itself.
-  const formatCandidates = options.formatHeadings?.length
-    ? options.formatHeadings
+function parseHeadingOrdinal(raw: string): number | undefined {
+  const value = String(raw || '').trim();
+  if (!value) return undefined;
+  if (/^\d+$/.test(value)) return Number(value);
+  const digits: Record<string, number> = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  if (value in digits) return digits[value];
+  const ten = value.match(/^([一二三四五六七八九])?十([一二三四五六七八九])?$/u);
+  if (ten) return (ten[1] ? digits[ten[1]] : 1) * 10 + (ten[2] ? digits[ten[2]] : 0);
+  return undefined;
+}
+
+export function parseChapterHeading(text: string): { level: number; ordinal?: number; tag: string } | undefined {
+  const compact = String(text || '').replace(/[\s\u3000]+/g, '').trim();
+  if (!compact) return undefined;
+  const chapter = compact.match(/^第([一二三四五六七八九十百千零〇两0-9]+)(部分|章节|章|编|篇|节|卷|部)/u);
+  if (chapter) {
+    const tag = chapter[2];
+    const level = tag === '节' ? 2 : 1;
+    return { level, ordinal: parseHeadingOrdinal(chapter[1]), tag };
+  }
+  const bare = compact.replace(/[：:。；;，,、（）()【】［］[\]{}]/g, '');
+  if (/^(?:附件|附录)(?:目录)?$/.test(bare)) return { level: 1, tag: 'annex' };
+  return undefined;
+}
+
+export function isFormatEntryTitle(text: string): boolean {
+  const title = normalizeTemplateTitle(text);
+  return /^(?:投标文件格式|响应文件格式|投标文件组成及格式|响应文件组成及格式|投标文件编制说明|响应文件编制说明)$/.test(title);
+}
+
+function paragraphHeadingLevel(xml: string, block: XmlElement, styles: ResolvedStyleTypography[]): number | undefined {
+  if (block.name !== 'w:p') return undefined;
+  const pPrXml = paragraphPropertiesXml(xml, block);
+  const outline = pPrXml.match(/<w:outlineLvl\s+w:val="(\d+)"/);
+  if (outline) return Number(outline[1]) + 1;
+  const styleId = paragraphStyleId(pPrXml);
+  const style = styles.find((item) => item.styleId === styleId);
+  return style?.headingLevel;
+}
+
+function shouldSkipRepeatedFormatHeading(formatHeadingText: string, text: string): boolean {
+  const current = normalizeTemplateTitle(text);
+  const format = normalizeTemplateTitle(formatHeadingText);
+  if (!current || !format) return false;
+  if (current === format) return true;
+  if (current === normalizeTemplateTitle('投标文件') || current === normalizeTemplateTitle('响应文件')) return true;
+  return false;
+}
+
+function adjustFormatScopeStart(xml: string, blocks: XmlElement[], formatHeadingIndex: number): number {
+  let startBlockIndex = formatHeadingIndex;
+  let blankRun = 0;
+  for (let index = formatHeadingIndex + 1; index < blocks.length; index += 1) {
+    const block = blocks[index];
+    const text = block.name === 'w:p' ? textOf(xml, block).trim() : '';
+    if (block.name === 'w:p' && !text) {
+      blankRun += 1;
+      continue;
+    }
+    if (blankRun >= 2 && text) {
+      startBlockIndex = index;
+      break;
+    }
+    blankRun = 0;
+  }
+  return startBlockIndex;
+}
+
+function findFormatScopeEnd(xml: string, blocks: XmlElement[], formatHeading: { text: string; bodyBlockIndex: number }, stylesXml?: string): { endBlockIndex: number; endReason: FormatScopeEndReason; endHeadingText?: string } {
+  const last = blocks.length - 1;
+  const styles = parseDocumentStyles(stylesXml);
+  const formatBlock = blocks[formatHeading.bodyBlockIndex];
+  const formatStyleLevel = formatBlock ? paragraphHeadingLevel(xml, formatBlock, styles) : undefined;
+  const formatChapter = parseChapterHeading(formatHeading.text);
+  const formatIsChapter = Boolean(formatChapter?.level === 1 || isFormatEntryTitle(formatHeading.text) || formatStyleLevel === 1);
+  const effectiveFormatLevel = formatStyleLevel || (formatIsChapter ? 1 : undefined);
+
+  for (let index = formatHeading.bodyBlockIndex + 1; index < blocks.length; index += 1) {
+    const block = blocks[index];
+    if (block.name !== 'w:p') continue;
+    const text = textOf(xml, block).trim();
+    if (!text || isShortOfficialLabel(text)) continue;
+    if (shouldSkipRepeatedFormatHeading(formatHeading.text, text)) continue;
+    if (isFormatEntryTitle(text)) continue;
+
+    const styleLevel = paragraphHeadingLevel(xml, block, styles);
+    if (effectiveFormatLevel && styleLevel && styleLevel <= effectiveFormatLevel) {
+      return { endBlockIndex: Math.max(formatHeading.bodyBlockIndex, index - 1), endReason: 'next-same-level-heading', endHeadingText: text };
+    }
+
+    const chapter = parseChapterHeading(text);
+    if (!chapter || !formatIsChapter || chapter.level > (formatChapter?.level || 1)) continue;
+    if (formatChapter?.ordinal != null && chapter.ordinal != null && chapter.ordinal <= formatChapter.ordinal && chapter.tag === formatChapter.tag) {
+      continue;
+    }
+    return { endBlockIndex: Math.max(formatHeading.bodyBlockIndex, index - 1), endReason: 'next-same-level-heading', endHeadingText: text };
+  }
+  return { endBlockIndex: last, endReason: 'end-of-document' };
+}
+
+export function selectFormatHeading(inspection: DocxTemplateInspection, formatHeadings?: FormatScopeCandidate[]): DocxTemplateAnchorCandidate | undefined {
+  const formatCandidates = formatHeadings?.length
+    ? formatHeadings
     : [{ heading: '投标文件格式', normalizedHeading: normalizeTemplateTitle('投标文件格式'), evidence: 'test/default candidate' }];
-  const formatHeading = [...inspection.anchors]
-    .filter(anchor => anchor.kind === 'paragraph'
-      && formatCandidates.some(candidate => candidate.normalizedHeading === normalizeTemplateTitle(anchor.text)))
+  return [...inspection.anchors]
+    .filter((anchor) => anchor.kind === 'paragraph'
+      && formatCandidates.some((candidate) => candidate.normalizedHeading === normalizeTemplateTitle(anchor.text)))
     .sort((a, b) => {
       const score = (value: string): number => {
         const title = normalizeTemplateTitle(value);
@@ -2458,25 +2783,51 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
       };
       return score(b.text) - score(a.text) || a.bodyBlockIndex - b.bodyBlockIndex;
     })[0];
-  let startBlockIndex = formatHeading?.bodyBlockIndex ?? -1;
-  if (formatHeading) {
-    let blankRun = 0;
-    for (let index = formatHeading.bodyBlockIndex + 1; index < templateBlocks.length; index += 1) {
-      const block = templateBlocks[index];
-      const text = block.name === 'w:p' ? textOf(templateXml, block).trim() : '';
-      if (block.name === 'w:p' && !text) {
-        blankRun += 1;
-        continue;
-      }
-      if (blankRun >= 2 && text) {
-        startBlockIndex = index;
-        break;
-      }
-      blankRun = 0;
-    }
-  }
-  const endBlockIndex = inspection.bodyBlockIds.length - 1;
-  const scopeFound = Boolean(formatHeading && startBlockIndex >= 0 && endBlockIndex >= startBlockIndex);
+}
+
+export function resolveFormatScopeRange(source: Buffer, formatHeadings?: FormatScopeCandidate[]): FormatScopeRange | undefined {
+  const inspection = inspectDocxTemplate(source);
+  const zip = new AdmZip(source);
+  const xml = documentXml(zip);
+  const { blocks } = bodyBlocks(xml);
+  const stylesXml = zip.getEntry('word/styles.xml')?.getData().toString('utf8');
+  const formatHeading = selectFormatHeading(inspection, formatHeadings);
+  if (!formatHeading) return undefined;
+  const startBlockIndex = adjustFormatScopeStart(xml, blocks, formatHeading.bodyBlockIndex);
+  const end = findFormatScopeEnd(xml, blocks, formatHeading, stylesXml);
+  const endBlockIndex = Math.max(startBlockIndex, end.endBlockIndex);
+  return {
+    startBlockIndex,
+    endBlockIndex,
+    formatHeadingText: formatHeading.text,
+    endReason: end.endReason,
+    endHeadingText: end.endHeadingText,
+  };
+}
+
+/**
+ * Fill an uploaded Word template without requiring a prior structure-review
+ * record. Matching is deliberately conservative: only an existing paragraph
+ * whose text matches an outline title is used, and content is written into an
+ * immediately following blank paragraph when one exists. The original OOXML
+ * package (headers, footers, tables, images, sections and relationships) is
+ * otherwise retained byte-for-byte.
+ */
+export function compileAutoDocxTemplate(source: Buffer, outline: unknown, options: { allowedTitles?: Set<string>; fixedTitles?: Set<string>; formatHeadings?: FormatScopeCandidate[]; fixedFieldValues?: FixedFieldValueMap; fixedTableSources?: FixedTableSource[]; indexTableSources?: FixedTableSource[]; instructionalFills?: OfficialInstructionalFill[] } = {}): AutoDocxCompileResult {
+  const inspection = inspectDocxTemplate(source);
+  const sourceZip = new AdmZip(source);
+  const templateXml = documentXml(sourceZip);
+  const templateBlocks = bodyBlocks(templateXml).blocks;
+  const stylesXml = sourceZip.getEntry('word/styles.xml')?.getData().toString('utf8');
+  // A tender source DOCX normally contains both the instructions and the
+  // appendixed "投标文件格式" section. The output must start at that section
+  // and stop before the next same-level heading, otherwise later annexes or
+  // unrelated chapters would be copied into the bid format booklet.
+  const formatHeading = selectFormatHeading(inspection, options.formatHeadings);
+  const formatScope = resolveFormatScopeRange(source, options.formatHeadings);
+  const startBlockIndex = formatScope?.startBlockIndex ?? (formatHeading?.bodyBlockIndex ?? -1);
+  const endBlockIndex = formatScope?.endBlockIndex ?? (inspection.bodyBlockIds.length - 1);
+  const scopeFound = Boolean(formatHeading && formatScope && startBlockIndex >= 0 && endBlockIndex >= startBlockIndex);
   const scope: DocxTemplateScope | undefined = scopeFound ? {
     sourceFileHash: inspection.sourceFileHash,
     startBlockId: inspection.bodyBlockIds[startBlockIndex],
@@ -2486,7 +2837,7 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
   } : undefined;
   const paragraphs = inspection.anchors
     .filter(anchor => anchor.kind === 'paragraph')
-    .filter(anchor => !scopeFound || anchor.bodyBlockIndex >= startBlockIndex)
+    .filter(anchor => !scopeFound || isBlockInFormatScope(anchor.bodyBlockIndex, startBlockIndex, endBlockIndex))
     .sort((a, b) => a.bodyBlockIndex - b.bodyBlockIndex);
   const insertableParagraphs = paragraphs.filter(anchor => anchor.canInsertAfter);
   const fixedAnchors = new Set(
@@ -2546,7 +2897,7 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
   // Fill short cover/form labels from known facts first, so generated chapter
   // prose cannot occupy the same official slot twice.
   const shortFieldFills = scopeFound
-    ? shortParagraphFieldFills(inspection, startBlockIndex, options.fixedFieldValues || {}, usedAnchors)
+    ? shortParagraphFieldFills(inspection, startBlockIndex, options.fixedFieldValues || {}, usedAnchors, endBlockIndex)
     : [];
   fills.push(...shortFieldFills);
 
@@ -2562,6 +2913,16 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
       if (!isShortOfficialLabel(item.title)) unmatchedTitles.push(item.title);
       continue;
     }
+    const officialLayout = findOfficialSectionLayout(templateXml, templateBlocks, heading.bodyBlockIndex, heading.text || item.title);
+    const visualTitle = officialLayout.visualTitleIndex != null
+      ? paragraphs.find((anchor) => anchor.bodyBlockIndex === officialLayout.visualTitleIndex)
+      : undefined;
+    const leftoverAnchors = officialLayout.leftoverIndexes
+      .map((index) => paragraphs.find((anchor) => anchor.bodyBlockIndex === index))
+      .filter((anchor): anchor is DocxTemplateAnchorCandidate => Boolean(anchor));
+    const instructionAnchors = officialLayout.instructionIndexes
+      .map((index) => paragraphs.find((anchor) => anchor.bodyBlockIndex === index))
+      .filter((anchor): anchor is DocxTemplateAnchorCandidate => Boolean(anchor));
     if (isShortOfficialLabel(item.title) || isShortOfficialLabel(heading.text)) {
       // Official short fields take a bare fact only, never generated commentary.
       const fact = extractBareFact(item.title, item.content)
@@ -2590,60 +2951,131 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
     const proseSource = indexLike ? stripIndexTableDumpLines(stripped) : stripped;
     const prose = normalizeGeneratedText(proseSource);
 
-    if (headingFollowedByTable(heading) || indexLike || itemTables.length) {
-      // Official format/index tables are filled as real tables later. Keep
-      // surrounding prose, but never dump HTML/markdown/semicolon table rows
-      // as loose paragraphs.
-      if (prose) {
-        const blank = insertableParagraphs.find(anchor => !usedAnchors.has(anchor.id)
-          && anchor.bodyBlockIndex === heading.bodyBlockIndex + 1
-          && !String(anchor.text || '').trim());
-        if (blank) {
-          markUsed(heading, blank);
-          fills.push({ anchor: blank, value: prose });
-        } else if (heading.canInsertAfter && !usedAnchors.has(heading.id)) {
-          markUsed(heading);
-          fills.push({ anchor: { ...heading, mode: 'after' as const }, value: prose });
-        } else {
-          markUsed(heading);
-        }
+    const placeGeneratedAfterOfficialTitle = (value: string) => {
+      const body = value || normalizeGeneratedText(item.content);
+      if (!body) {
+        markUsed(heading, visualTitle, ...leftoverAnchors);
+        return true;
+      }
+      const leftover = leftoverAnchors.find((anchor) => !usedAnchors.has(anchor.id));
+      if (leftover) {
+        markUsed(heading, visualTitle, leftover, ...leftoverAnchors);
+        fills.push({ anchor: { ...leftover, mode: 'replace', allowNonBlank: true, expectedText: leftover.text }, value: body });
+        return true;
+      }
+      const insertionAnchor = visualTitle || heading;
+      const blankAfterTitle = insertableParagraphs.find((anchor) => !usedAnchors.has(anchor.id)
+        && anchor.bodyBlockIndex === (visualTitle || heading).bodyBlockIndex + 1
+        && !String(anchor.text || '').trim());
+      if (blankAfterTitle) {
+        markUsed(heading, visualTitle, blankAfterTitle);
+        fills.push({ anchor: blankAfterTitle, value: body });
+        return true;
+      }
+      if (insertionAnchor.canInsertAfter && !usedAnchors.has(insertionAnchor.id)) {
+        markUsed(heading, visualTitle, insertionAnchor);
+        fills.push({ anchor: { ...insertionAnchor, mode: 'after' as const }, value: body });
+        return true;
+      }
+      return false;
+    };
+
+    if (officialLayout.kind === 'form') {
+      // Official letters and forms are filled in place later. Never prepend a
+      // second generated copy before the official visual title.
+      markUsed(heading, visualTitle, ...leftoverAnchors);
+      continue;
+    }
+    if (officialLayout.kind === 'table' || headingFollowedByTable(heading) || indexLike || itemTables.length) {
+      // Official tables are filled later. Keep leftover-free surrounding prose
+      // after the official visual title, but never dump a second unofficial table
+      // or a duplicated copy of official instructions.
+      if (prose && !generatedProseDuplicatesOfficial(prose, officialLayout.officialBodyTexts)) {
+        if (!placeGeneratedAfterOfficialTitle(prose)) markUsed(heading, visualTitle, ...leftoverAnchors);
       } else {
-        markUsed(heading);
+        markUsed(heading, visualTitle, ...leftoverAnchors);
       }
       continue;
     }
 
-    // Prefer the blank paragraph immediately after the matched heading. This
-    // preserves the template's normal-body style instead of inheriting a
-    // heading's bold/numbering properties. Official placeholders such as ×××
-    // are not chapter-body slots.
+    if (officialLayout.kind === 'self-draft' || officialLayout.kind === 'empty') {
+      if (placeGeneratedAfterOfficialTitle(prose || normalizeGeneratedText(item.content))) continue;
+      unmatchedTitles.push(item.title);
+      continue;
+    }
+
+    if (officialLayout.kind === 'instructions') {
+      const body = prose || normalizeGeneratedText(item.content);
+      if (!body || generatedProseDuplicatesOfficial(body, officialLayout.officialBodyTexts)) {
+        markUsed(heading, visualTitle, ...instructionAnchors);
+        continue;
+      }
+      const lastInstruction = [...instructionAnchors].reverse().find((anchor) => anchor.canInsertAfter && !usedAnchors.has(anchor.id));
+      if (lastInstruction) {
+        markUsed(heading, visualTitle, lastInstruction, ...instructionAnchors);
+        fills.push({ anchor: { ...lastInstruction, mode: 'after' as const }, value: body });
+        continue;
+      }
+      if (placeGeneratedAfterOfficialTitle(body)) continue;
+      markUsed(heading, visualTitle, ...instructionAnchors);
+      continue;
+    }
+
+    // Prefer the blank paragraph immediately after the official visual title
+    // (or the heading when the section has no separate visual title).
+    const titleAnchor = visualTitle || heading;
     const blank = insertableParagraphs.find(anchor => !usedAnchors.has(anchor.id)
-      && anchor.bodyBlockIndex === heading.bodyBlockIndex + 1
+      && anchor.bodyBlockIndex === titleAnchor.bodyBlockIndex + 1
       && !String(anchor.text || '').trim());
     if (blank) {
-      markUsed(heading, blank);
+      markUsed(heading, visualTitle, blank);
       fills.push({ anchor: blank, value: prose || normalizeGeneratedText(item.content) });
       continue;
     }
-    if (heading.canInsertAfter && !usedAnchors.has(heading.id)) {
-      markUsed(heading);
-      fills.push({ anchor: { ...heading, mode: 'after' as const }, value: prose || normalizeGeneratedText(item.content) });
+    if (titleAnchor.canInsertAfter && !usedAnchors.has(titleAnchor.id)) {
+      markUsed(heading, visualTitle, titleAnchor);
+      fills.push({ anchor: { ...titleAnchor, mode: 'after' as const }, value: prose || normalizeGeneratedText(item.content) });
       continue;
     }
     unmatchedTitles.push(item.title);
   }
 
   const fixedFills = scopeFound
-    ? fixedFieldFills(inspection, startBlockIndex, options.fixedFieldValues || {}, usedAnchors)
+    ? fixedFieldFills(inspection, startBlockIndex, options.fixedFieldValues || {}, usedAnchors, endBlockIndex)
     : [];
   const tableFills = scopeFound
-    ? fixedTableFills(inspection, startBlockIndex, options.fixedTableSources || [])
+    ? fixedTableFills(inspection, startBlockIndex, options.fixedTableSources || [], endBlockIndex)
     : [];
   const generatedFillCount = fills.length - shortFieldFills.length;
   const unresolvedLabels = scopeFound
-    ? unresolvedFixedFieldLabels(inspection, startBlockIndex, options.fixedFieldValues || {})
+    ? unresolvedFixedFieldLabels(inspection, startBlockIndex, options.fixedFieldValues || {}, endBlockIndex)
     : [];
   fills.push(...fixedFills, ...tableFills);
+
+  if (scopeFound && options.instructionalFills?.length) {
+    const instructionalAnchors = inspection.anchors.filter((anchor) => {
+      if (anchor.bodyBlockIndex < startBlockIndex || anchor.bodyBlockIndex > endBlockIndex) return false;
+      if (classifyOfficialSlot(anchor.text) === 'instructional') return true;
+      if (anchor.kind !== 'table-cell') return false;
+      const tableMatch = /^tbl:(\d+):/.exec(anchor.id);
+      if (!tableMatch) return false;
+      const tableIndex = Number(tableMatch[1]);
+      const tableAnchors = inspection.anchors.filter((item) => item.id.startsWith(`tbl:${tableIndex}:`));
+      const headers = tableAnchors.filter((item) => /:r:0:c:/.test(item.id)).sort((a, b) => a.id.localeCompare(b.id)).map((item) => item.text);
+      const nearby = inspection.anchors
+        .filter((item) => item.kind === 'paragraph' && item.bodyBlockIndex < anchor.bodyBlockIndex)
+        .sort((a, b) => b.bodyBlockIndex - a.bodyBlockIndex)[0]?.text || '';
+      return tableRequiresJudgement(headers, nearby);
+    });
+    const eligible = new Set(instructionalAnchors.map((anchor) => anchor.id));
+    for (const fill of options.instructionalFills) {
+      const anchor = instructionalAnchors.find((item) => item.id === fill.anchorId);
+      const value = String(fill.value || '').trim();
+      if (!anchor || !eligible.has(anchor.id) || usedAnchors.has(anchor.id) || !value) continue;
+      usedAnchors.add(anchor.id);
+      fills.push({ anchor: { ...anchor, mode: 'replace', allowNonBlank: true, expectedText: anchor.text }, value });
+    }
+  }
 
   const typographyPalette = extractOfficialTypographyPalette(templateXml, templateBlocks, Math.max(0, startBlockIndex), stylesXml);
   let buffer = scope ? compileAnchoredDocx(source, fills, scope, { typography: typographyPalette }) : source;
@@ -2674,6 +3106,10 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
     filledFixedCount: fixedFills.length + shortFieldFills.length + patchedInlineCount,
     filledTableCellCount: tableFills.length + filledIndexRowCount,
     unresolvedFixedLabels: unresolvedLabels,
+    scopeStartBlockIndex: scopeFound ? startBlockIndex : undefined,
+    scopeEndBlockIndex: scopeFound ? endBlockIndex : undefined,
+    scopeEndReason: formatScope?.endReason,
+    scopeEndHeading: formatScope?.endHeadingText,
   };
 }
 
@@ -2737,7 +3173,14 @@ export function compileAnchoredDocx(
     }
     used.add(anchor.id);
     if (scope && (resolved.bodyBlockIndex < scope.startBlockIndex || resolved.bodyBlockIndex > scope.endBlockIndex)) throw new Error(`Filled anchor lies outside the confirmed output scope: ${anchor.id}`);
-    const typographyParagraph = pickTypographyParagraph(xml, blocks, resolved.paragraph, resolved.bodyBlockIndex, mode === 'after' ? 'after' : 'replace');
+    const typographyParagraph = pickTypographyParagraph(
+      xml,
+      blocks,
+      resolved.paragraph,
+      resolved.bodyBlockIndex,
+      mode === 'after' ? 'after' : 'replace',
+      headingStyleIdsFromPalette(typographyPalette),
+    );
     if (mode === 'after') {
       edits.push({ start: resolved.element.end, end: resolved.element.end, value: paragraphXmlWithText(xml, resolved.paragraph, value, typographyParagraph, true, typographyPalette) });
     } else {
@@ -2876,4 +3319,176 @@ export function buildEditableWordDocument(buffer: Buffer): EditableWordDocument 
 
 export function patchCompiledDocx(source: Buffer, fills: DocxTemplateFill[]): Buffer {
   return compileAnchoredDocx(source, fills, undefined, { allowReplaceNonBlank: true, allowEmptyValue: true });
+}
+
+export interface SectionMarkdownCompileOptions {
+  title?: string;
+  typography?: OfficialTypographyPalette;
+}
+
+type GeneratedContentBlock =
+  | { kind: 'prose'; text: string }
+  | { kind: 'table'; source: FixedTableSource };
+
+function defaultOfficialTypographyPalette(): OfficialTypographyPalette {
+  const body: OfficialRunTypography & { layout: OfficialParagraphLayout } = {
+    ascii: '宋体',
+    eastAsia: '宋体',
+    hAnsi: '宋体',
+    size: 24,
+    layout: {},
+  };
+  return {
+    body,
+    headings: [{
+      ascii: '黑体',
+      eastAsia: '黑体',
+      hAnsi: '黑体',
+      size: 32,
+      level: 1,
+      layout: {},
+    }],
+    tableHeader: { ascii: '黑体', eastAsia: '黑体', hAnsi: '黑体', size: 24 },
+    tableData: { ascii: '宋体', eastAsia: '宋体', hAnsi: '宋体', size: 24 },
+  };
+}
+
+function typographyParagraphXml(text: string, typo: OfficialRunTypography, layout: OfficialParagraphLayout = {}): string {
+  return `<w:p>${officialParagraphPropertiesXml(layout)}<w:r>${officialRunPropertiesXml(typo)}<w:t xml:space="preserve">${encodeXml(text)}</w:t></w:r></w:p>`;
+}
+
+function splitGeneratedContentBlocks(text: string, title = ''): GeneratedContentBlock[] {
+  const raw = String(text || '').replace(/\r\n?/g, '\n');
+  const htmlRanges = collectHtmlTables(raw).map((table) => {
+    const parsed = parseHtmlTableMarkup(table.html);
+    const source = parsed && parsed.headers.length && parsed.rows.length
+      ? {
+        title: inferGeneratedTableTitle(raw, table.start, title),
+        headers: parsed.headers,
+        rows: parsed.rows,
+      } satisfies FixedTableSource
+      : undefined;
+    return { start: table.start, end: table.end, source };
+  });
+  const occupied = htmlRanges.map((range) => ({ start: range.start, end: range.end }));
+  const isInsideHtml = (start: number, end: number) => occupied.some((range) => start >= range.start && end <= range.end);
+
+  const lines = raw.split('\n');
+  const lineStarts: number[] = [];
+  let cursor = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    lineStarts.push(cursor);
+    cursor += lines[index].length + (index === lines.length - 1 ? 0 : 1);
+  }
+  const lineEnd = (index: number) => lineStarts[index] + lines[index].length;
+
+  const pipeRanges: Array<{ start: number; end: number; source: FixedTableSource }> = [];
+  let index = 0;
+  while (index < lines.length) {
+    const pipe = readPipeTable(lines, index);
+    if (!pipe) {
+      index += 1;
+      continue;
+    }
+    const start = lineStarts[pipe.start];
+    const end = lineEnd(pipe.end - 1);
+    if (!isInsideHtml(start, end)) {
+      const already = htmlRanges.some((range) => range.source
+        && range.source.headers.map(normalizeTableLabel).join('|') === pipe.source.headers.map(normalizeTableLabel).join('|')
+        && range.source.rows.length === pipe.source.rows.length);
+      if (!already) {
+        pipeRanges.push({
+          start,
+          end,
+          source: { ...pipe.source, title: nearbyGeneratedTitle(lines, pipe.start, title) || title },
+        });
+      }
+    }
+    index = pipe.end;
+  }
+
+  const ranges = [
+    ...htmlRanges,
+    ...pipeRanges,
+  ].sort((left, right) => left.start - right.start);
+
+  const blocks: GeneratedContentBlock[] = [];
+  let offset = 0;
+  for (const range of ranges) {
+    if (range.start < offset) continue;
+    const prose = raw.slice(offset, range.start);
+    if (prose.trim()) blocks.push({ kind: 'prose', text: prose });
+    if (range.source) blocks.push({ kind: 'table', source: range.source });
+    offset = range.end;
+  }
+  const tail = raw.slice(offset);
+  if (tail.trim()) blocks.push({ kind: 'prose', text: tail });
+  return blocks;
+}
+
+function renderSectionBodyXml(markdown: string, options: SectionMarkdownCompileOptions, palette: OfficialTypographyPalette): string {
+  const title = String(options.title || '').trim();
+  const heading = palette.headings[0] || {
+    ascii: palette.body.ascii,
+    eastAsia: palette.body.eastAsia,
+    hAnsi: palette.body.hAnsi,
+    size: Math.max(palette.body.size, 32),
+    level: 1,
+    layout: {},
+  };
+  const parts: string[] = [];
+  if (title) {
+    parts.push(typographyParagraphXml(title, heading, heading.layout || {}));
+  }
+  const blocks = splitGeneratedContentBlocks(markdown, title);
+  for (const block of blocks) {
+    if (block.kind === 'table') {
+      parts.push(buildGeneratedTableXml(block.source, palette));
+      continue;
+    }
+    const prose = normalizeGeneratedText(block.text);
+    if (!prose) continue;
+    for (const line of prose.split('\n')) {
+      parts.push(typographyParagraphXml(line, palette.body, palette.body.layout || {}));
+    }
+  }
+  if (!parts.length) {
+    parts.push(typographyParagraphXml('', palette.body, palette.body.layout || {}));
+  }
+  return parts.join('');
+}
+
+function writeDocumentBodyXml(shell: Buffer, innerXml: string, palette: OfficialTypographyPalette): Buffer {
+  const zip = new AdmZip(shell);
+  const xml = documentXml(zip);
+  const { body } = bodyBlocks(xml);
+  const section = body.children.find((child) => child.name === 'w:sectPr');
+  const sectionXml = section
+    ? xml.slice(section.start, section.end)
+    : '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>';
+  let next = `${xml.slice(0, body.openEnd)}${innerXml}${sectionXml}${xml.slice(body.closeStart)}`;
+  const painted = bodyBlocks(next);
+  next = applyOfficialTypographyToXml(next, painted.blocks, 0, painted.blocks.length - 1, palette);
+  zip.updateFile('word/document.xml', Buffer.from(next, 'utf8'));
+  return zip.toBuffer();
+}
+
+/**
+ * Compile one section's Markdown into a standalone diagnostic Word document.
+ * Uses the official typography palette (when provided) and the same HTML/pipe
+ * table conversion as the official compiler. This does not fill the tender's
+ * 「投标文件格式」 template.
+ */
+export async function compileSectionMarkdownToDocx(
+  markdown: string,
+  options: SectionMarkdownCompileOptions = {},
+): Promise<Buffer> {
+  const palette = options.typography || defaultOfficialTypographyPalette();
+  const innerXml = renderSectionBodyXml(String(markdown || ''), options, palette);
+  const shell = await Packer.toBuffer(new Document({
+    sections: [{
+      children: [new Paragraph('')],
+    }],
+  }));
+  return writeDocumentBodyXml(shell, innerXml, palette);
 }

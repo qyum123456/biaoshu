@@ -596,3 +596,18 @@ test('locks official body font size and eastAsia instead of Normal/Garamond, and
   assert.match(headingChunk, /w:eastAsia="方正小标宋简体"/);
   assert.match(headingChunk, /w:sz w:val="32"/);
 });
+
+test('fills a known year on the cover and letter date blanks consistently, without inventing month or day', async () => {
+  const source = await officialFormatFixture();
+  const compiled = compileAutoDocxTemplate(source, [], {
+    formatHeadings: [{ heading: '投标文件格式', normalizedHeading: '投标文件格式', evidence: '投标文件格式' }],
+    fixedFieldValues: {
+      日期: '2025年××月××日',
+    },
+  });
+  const paragraphs = paragraphTexts(compiled.buffer);
+  const dates = paragraphs.filter((text) => /年.*月.*日/.test(text));
+  assert.ok(dates.some((text) => text.includes('2025年××月××日')), JSON.stringify(dates));
+  assert.equal(dates.some((text) => /20[×xX]{2}年/.test(text)), false, JSON.stringify(dates));
+  assert.equal(dates.some((text) => /2025年\d{1,2}月/.test(text) && !/2025年××月/.test(text)), false, 'must not invent a month');
+});

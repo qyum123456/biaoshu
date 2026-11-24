@@ -6,6 +6,7 @@ import { useConfirmAction } from '../hooks/useConfirmAction';
 import BidSectionSelectorDialog from '../components/BidSectionSelectorDialog';
 import type { BackgroundTaskState, BidAnalysisMode, BidAnalysisTasks, BidAnalysisTaskState, BidSectionExtractionStatus, BidSectionMode, DetectedBidSection, TechnicalPlanState } from '../types';
 import WorkflowRefreshButton from '../components/WorkflowRefreshButton';
+import { countVisibleAnalysisChars } from '../../../shared/utils/visibleTextCount';
 
 interface BidAnalysisPageProps {
   onRefresh: () => void;
@@ -750,7 +751,7 @@ function BidAnalysisPage({
                       >
                         <strong>{task.label}</strong>
                         {taskHelp[task.id] ? <span className="bid-analysis-task-help">{taskHelp[task.id]}</span> : null}
-                        <small>{content ? `${content.length} 字` : task.description}</small>
+                        <small>{content ? `${countVisibleAnalysisChars(content)} 字` : task.description}</small>
                         <em>{statusLabel[status]}</em>
                       </button>
                     );

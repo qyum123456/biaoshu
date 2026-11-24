@@ -15,6 +15,7 @@ export type SseChannel =
   | 'kb-document' // 知识库抽取流水线：{document}
   | 'ai-http-error' // AI 上游 HTML 类错误弹窗：AiHttpErrorPayload
   | 'export-progress' // 导出 Word 进度：WordExportProgressEvent
+  | 'instructional-slot-progress' // 用 Agent 填填写要求：进度与失败原因
   | 'agent-question'; // pi ask-user 挂起问题下发：AgentPendingQuestion（project_id 路由）
 
 export interface SseEvent {

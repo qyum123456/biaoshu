@@ -2,7 +2,7 @@
 //
 // 用 @microsoft/fetch-event-source（基于 fetch，可带 Authorization 头，不走 URL ?token=）。
 // 服务端 /api/events 每帧带 `event: <channel>`，本管理器按 channel 分发到对应监听器。
-// 一条连接服务 tasks / kb-document / ai-http-error / export-progress 全域。
+// 一条连接服务 tasks / kb-document / ai-http-error / export-progress / instructional-slot-progress 全域。
 //
 // 生命周期由 AuthProvider 驱动：login 后 start()，logout 时 stop()，boot 时若已登录也 start()。
 // 401（token 失效）：停止重连，等下一次 axios 401 触发 reload → 重新登录后重启。
@@ -11,7 +11,7 @@ import { TOKEN_KEY, getActiveProjectId } from './http';
 
 const BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
-export type SseChannel = 'tasks' | 'kb-document' | 'ai-http-error' | 'export-progress' | 'agent-question';
+export type SseChannel = 'tasks' | 'kb-document' | 'ai-http-error' | 'export-progress' | 'instructional-slot-progress' | 'agent-question';
 type Listener = (data: unknown) => void;
 
 // 401 时抛出以让 fetch-event-source 停止重连（默认它会无限退避重试）。

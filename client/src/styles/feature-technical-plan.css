@@ -5318,3 +5318,40 @@
   flex-shrink: 0;
   gap: 8px;
 }
+
+.content-diagnostic-export-popover {
+  z-index: 120;
+  display: grid;
+  gap: 8px;
+  width: max-content;
+  max-width: 320px;
+  padding: 12px;
+  background: #ffffff;
+  border: 1px solid rgba(33, 116, 253, 0.18);
+  border-radius: 14px;
+  box-shadow: 0 16px 36px rgba(23, 32, 51, 0.1);
+}
+
+.content-diagnostic-export-popover-arrow {
+  fill: #ffffff;
+  stroke: rgba(33, 116, 253, 0.18);
+  stroke-width: 1px;
+}
+
+.content-diagnostic-export-popover strong {
+  color: var(--yb-text);
+  font-size: 13px;
+}
+
+.content-diagnostic-export-popover span {
+  color: var(--yb-text-soft);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.content-diagnostic-export-popover button {
+  justify-content: center;
+  padding: 7px 10px;
+  font-size: 12px;
+}
+

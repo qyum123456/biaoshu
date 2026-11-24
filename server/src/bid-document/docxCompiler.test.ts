@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Document, Paragraph, Table, TableCell, TableRow, Packer } from 'docx';
+import { AlignmentType, Document, HeadingLevel, Paragraph, Table, TableCell, TableRow, Packer, TextRun } from 'docx';
 import AdmZip from 'adm-zip';
-import { compileAnchoredDocx, compileAutoDocxTemplate, detectFormatScopeCandidates, extractBareFact, inspectDocxTemplate, patchCompiledDocx, normalizeTemplateTitle, parseGeneratedTableSources, stripGeneratedTablesFromText, titlesEquivalent } from './docxCompiler';
+import { classifyOfficialSlot, compileAnchoredDocx, compileAutoDocxTemplate, detectFormatScopeCandidates, extractBareFact, inspectDocxTemplate, patchCompiledDocx, normalizeTemplateTitle, parseGeneratedTableSources, resolveFormatScopeRange, stripGeneratedTablesFromText, titlesEquivalent } from './docxCompiler';
 
 async function fixture(): Promise<Buffer> {
   const document = new Document({
@@ -215,6 +215,80 @@ test('inherits the following body style when inserting after a centered heading'
   const inserted = xml.slice(xml.indexOf('正文应使用相邻普通段落样式'));
   assert.doesNotMatch(inserted.slice(0, 300), /w:jc w:val="center"/);
   assert.match(xml, /正文应使用相邻普通段落样式/);
+});
+
+function paragraphSliceAround(xml: string, text: string): string {
+  const at = xml.indexOf(text);
+  assert.ok(at >= 0, `missing text: ${text}`);
+  const start = xml.lastIndexOf('<w:p', at);
+  const end = xml.indexOf('</w:p>', at);
+  assert.ok(start >= 0 && end > start, `paragraph bounds missing for: ${text}`);
+  return xml.slice(start, end);
+}
+
+function paragraphStyleVal(paragraphXml: string): string | undefined {
+  return paragraphXml.match(/<w:pStyle\b[^>]*w:val="([^"]+)"/)?.[1];
+}
+
+test('inserted body after Heading 3 does not inherit the heading style, while real titles stay', async () => {
+  const source = await Packer.toBuffer(new Document({
+    sections: [{
+      children: [
+        new Paragraph({ text: '投标文件格式', heading: HeadingLevel.HEADING_1 }),
+        new Paragraph({ text: '商务部分格式', heading: HeadingLevel.HEADING_2 }),
+        new Paragraph({
+          heading: HeadingLevel.HEADING_3,
+          children: [new TextRun({ text: '投标函', font: { hint: 'eastAsia' } })],
+        }),
+        new Paragraph({
+          children: [new TextRun({ text: '投标函', font: { ascii: '方正小标宋简体', eastAsia: '方正小标宋简体', hAnsi: '方正小标宋简体' }, size: 32 })],
+          alignment: AlignmentType.CENTER,
+          spacing: { after: 240 },
+        }),
+        new Paragraph({ text: '×××××××××××（招标人）：' }),
+        new Paragraph({ text: '技术部分格式', heading: HeadingLevel.HEADING_2 }),
+        new Paragraph({ text: '技术方案', heading: HeadingLevel.HEADING_3 }),
+        new Paragraph({
+          children: [new TextRun({ text: '技术方案', font: { ascii: '方正小标宋简体', eastAsia: '方正小标宋简体', hAnsi: '方正小标宋简体' }, size: 32 })],
+          alignment: AlignmentType.CENTER,
+        }),
+        new Paragraph({ text: '投标人应根据技术要求及技术评分标准提供相应方案及证明材料，格式自拟。' }),
+      ],
+    }],
+  }));
+  const before = getDocumentXml(source);
+  const heading3Ids = new Set(
+    [...before.matchAll(/<w:pStyle\b[^>]*w:val="([^"]+)"/g)].map((match) => match[1]),
+  );
+  const bidLetterHeadingStyle = paragraphStyleVal(paragraphSliceAround(before, '投标函'));
+  assert.ok(bidLetterHeadingStyle, 'fixture Heading 3 style missing');
+  const result = compileAutoDocxTemplate(source, [
+    { title: '投标函', content: '致：某部、东风国际招标有限公司：\n\n根据贵单位编号为DF25C1B1A0532的招标文件要求，中科思创提交投标文件参加投标。' },
+    { title: '技术方案', content: '中科思创将提供完整的设计方案与各项技术指标符合性说明，并明确设备部署与恢复流程。' },
+  ], {
+    formatHeadings: [{ heading: '投标文件格式', normalizedHeading: '投标文件格式', evidence: '投标文件格式' }],
+  });
+  const xml = getDocumentXml(result.buffer);
+  const visible = visibleDocumentText(xml);
+  assert.equal(visible.includes('致：某部、东风国际招标有限公司：'), false, 'must not prepend a second letter before the official title');
+  assert.match(visible, /×××××××××××（招标人）：/);
+  const insertedTech = paragraphSliceAround(xml, '中科思创将提供完整的设计方案与各项技术指标符合性说明');
+  assert.notEqual(paragraphStyleVal(insertedTech), bidLetterHeadingStyle, insertedTech);
+  assert.equal(/<w:pStyle\b[^>]*w:val="(?:Heading3|3|4)"/.test(insertedTech), false, insertedTech);
+  assert.doesNotMatch(insertedTech, /方正小标宋/);
+  assert.match(paragraphSliceAround(xml, '投标函'), new RegExp(`<w:pStyle\\b[^>]*w:val="${bidLetterHeadingStyle}"`));
+  assert.match(xml, /w:eastAsia="方正小标宋简体"/);
+  assert.match(xml, /投标函/);
+  assert.match(xml, /技术方案/);
+  assert.equal(visible.includes('格式自拟'), false, 'self-draft leftover should be replaced by generated body');
+  const techTitleAt = visible.indexOf('技术方案');
+  const techBodyAt = visible.indexOf('中科思创将提供完整的设计方案与各项技术指标符合性说明');
+  const secondTechTitleAt = visible.indexOf('技术方案', techTitleAt + 1);
+  assert.ok(secondTechTitleAt >= 0 && techBodyAt > secondTechTitleAt, 'generated body must follow the official visual title');
+  // Official visible titles must remain, and long generated body must not become a heading style.
+  const headingStyleCount = (xml.match(new RegExp(`<w:pStyle\\b[^>]*w:val="${bidLetterHeadingStyle}"`, 'g')) || []).length;
+  assert.ok(headingStyleCount <= 2, `Heading 3 count exploded to ${headingStyleCount}`);
+  void heading3Ids;
 });
 
 test('cleans markdown markers and converts pipe tables into real Word tables', async () => {
@@ -444,4 +518,222 @@ test('fills a following official empty format table after a caption and does not
   assert.equal(rows[9][0], '9');
   assert.equal(rows[9][1], '随机文件(说明书、用户手册、质量保修卡、质检合格证等)');
   assert.equal(rows[9][2], '【待补充】');
+});
+
+
+test('cuts the official format scope before the next same-level chapter, not at end of document', async () => {
+  const original = await Packer.toBuffer(new Document({
+    sections: [{ children: [
+      new Paragraph({ text: '第六章 招标要求' }),
+      new Paragraph({ text: '第七章 投标文件格式' }),
+      new Paragraph({ text: '投标函' }),
+      new Paragraph({ text: '' }),
+      new Paragraph({ text: '此处应该写价格' }),
+      new Paragraph({ text: '第八章 附件' }),
+      new Paragraph({ text: '这份附件不应进入投标文件格式套版。' }),
+    ] }],
+  }));
+  const scope = resolveFormatScopeRange(original);
+  assert.equal(scope?.endReason, 'next-same-level-heading');
+  assert.match(String(scope?.endHeadingText || ''), /第八章/);
+  const result = compileAutoDocxTemplate(original, [{
+    title: '投标函',
+    content: '函件正文只应出现在格式专章内。',
+  }]);
+  const xml = getDocumentXml(result.buffer);
+  assert.equal(result.scopeFound, true);
+  assert.equal(result.scopeEndReason, 'next-same-level-heading');
+  assert.doesNotMatch(xml, /招标要求/);
+  assert.match(xml, /投标函/);
+  assert.doesNotMatch(xml, /这份附件不应进入投标文件格式套版/);
+  assert.doesNotMatch(xml, /第八章/);
+});
+
+test('cuts the format scope before the next heading of the same Word style level', async () => {
+  const original = await Packer.toBuffer(new Document({
+    sections: [{ children: [
+      new Paragraph({ heading: HeadingLevel.HEADING_1, text: '投标文件格式' }),
+      new Paragraph({ text: '授权委托书' }),
+      new Paragraph({ heading: HeadingLevel.HEADING_1, text: '合同条款' }),
+      new Paragraph({ text: '合同正文不应套进格式专章。' }),
+    ] }],
+  }));
+  const scope = resolveFormatScopeRange(original);
+  assert.equal(scope?.endReason, 'next-same-level-heading');
+  assert.match(String(scope?.endHeadingText || ''), /合同条款/);
+  const xml = getDocumentXml((await compileAutoDocxTemplate(original, [])).buffer);
+  assert.match(xml, /授权委托书/);
+  assert.doesNotMatch(xml, /合同正文不应套进格式专章/);
+});
+
+test('keeps cutting to the end when the format chapter is already the last chapter', async () => {
+  const original = await fixture();
+  const scope = resolveFormatScopeRange(original);
+  assert.equal(scope?.endReason, 'end-of-document');
+  const xml = getDocumentXml((await compileAutoDocxTemplate(original, [])).buffer);
+  assert.match(xml, /原有签章说明/);
+  assert.doesNotMatch(xml, /招标文件要求/);
+});
+
+test('classifies instructional requirements separately from blank official slots', () => {
+  assert.equal(classifyOfficialSlot('××××'), 'blank');
+  assert.equal(classifyOfficialSlot(''), 'blank');
+  assert.equal(classifyOfficialSlot('投标人名称：××'), 'blank');
+  assert.equal(classifyOfficialSlot('（填写项目名称）'), 'blank');
+  assert.equal(classifyOfficialSlot('此处应该写价格'), 'instructional');
+  assert.equal(classifyOfficialSlot('按招标要求填写偏离'), 'instructional');
+  assert.equal(classifyOfficialSlot('报价：此处应该写价格'), 'instructional');
+  assert.equal(classifyOfficialSlot('投标函'), 'none');
+});
+
+
+test('does not stack generated letters or instructions before the official visual title', async () => {
+  const source = await Packer.toBuffer(new Document({
+    sections: [{
+      children: [
+        new Paragraph({ text: '投标文件格式', heading: HeadingLevel.HEADING_1 }),
+        new Paragraph({ text: '投标函', heading: HeadingLevel.HEADING_3 }),
+        new Paragraph({
+          children: [new TextRun({ text: '投标函', font: { ascii: '方正小标宋简体', eastAsia: '方正小标宋简体', hAnsi: '方正小标宋简体' }, size: 32 })],
+          alignment: AlignmentType.CENTER,
+        }),
+        new Paragraph({ text: '×××××××××××（招标人）：' }),
+        new Paragraph({ text: '根据贵单位编号为（项目编号）的（项目名称）的招标文件要求，我单位（投标人名称）提交投标文件参加投标。' }),
+        new Paragraph({ text: '针对本项目完成时限要求，我单位响应为：××××××。' }),
+        new Paragraph({ text: '资格性和符合性审查索引表', heading: HeadingLevel.HEADING_3 }),
+        new Paragraph({
+          children: [new TextRun({ text: '资格性和符合性审查索引表', font: { ascii: '方正小标宋简体', eastAsia: '方正小标宋简体', hAnsi: '方正小标宋简体' }, size: 32 })],
+          alignment: AlignmentType.CENTER,
+        }),
+        new Paragraph({ text: '投标人务必在商务部分正文前制作本索引表。' }),
+        new Table({ rows: [
+          new TableRow({ children: [
+            new TableCell({ children: [new Paragraph('序号')] }),
+            new TableCell({ children: [new Paragraph('资格性和符合性审查项目')] }),
+            new TableCell({ children: [new Paragraph('页码')] }),
+          ] }),
+          new TableRow({ children: [
+            new TableCell({ children: [new Paragraph('1')] }),
+            new TableCell({ children: [new Paragraph('')] }),
+            new TableCell({ children: [new Paragraph('')] }),
+          ] }),
+        ] }),
+      ],
+    }],
+  }));
+  const compiled = compileAutoDocxTemplate(source, [
+    { title: '投标函', content: '×××××××××××（某部）：\n根据贵单位编号为待补充的招标文件要求，我单位提交投标文件参加投标。\n针对本项目完成时限要求，我单位响应为：待补充。' },
+    { title: '资格性和符合性审查索引表', content: '投标人务必在商务部分正文前制作本索引表。\n1；独立承担民事责任能力；【待补充】' },
+  ], {
+    formatHeadings: [{ heading: '投标文件格式', normalizedHeading: '投标文件格式', evidence: '投标文件格式' }],
+    fixedFieldValues: {
+      招标人: '某部',
+      项目编号: 'AB-001',
+      项目名称: '示例采购项目',
+      投标人名称: '甲公司',
+      完成时限: '2025年11月30日前完成系统交付及试运行',
+    },
+  });
+  const xml = getDocumentXml(compiled.buffer);
+  const visible = visibleDocumentText(xml);
+  assert.equal((visible.match(/根据贵单位编号为/g) || []).length, 1, visible);
+  assert.equal((visible.match(/投标人务必在商务部分正文前制作本索引表/g) || []).length, 1, visible);
+  assert.match(visible, /某部（招标人）：/);
+  assert.match(visible, /编号为AB-001/);
+  assert.match(visible, /响应为：2025年11月30日前完成系统交付及试运行/);
+  assert.equal(visible.includes('响应为：待补充'), false, visible);
+  const titleFontAt = xml.indexOf('方正小标宋简体');
+  const letterAt = visible.indexOf('某部（招标人）：');
+  assert.ok(titleFontAt >= 0 && letterAt >= 0);
+});
+
+test('outline Heading 3 is not restyled as body 宋体 when a 小标宋 visual title follows', async () => {
+  const source = await Packer.toBuffer(new Document({
+    sections: [{
+      children: [
+        new Paragraph({ text: '投标文件格式', heading: HeadingLevel.HEADING_1 }),
+        new Paragraph({ text: '投标函', heading: HeadingLevel.HEADING_3 }),
+        new Paragraph({
+          children: [new TextRun({ text: '投标函', font: { ascii: '方正小标宋简体', eastAsia: '方正小标宋简体', hAnsi: '方正小标宋简体' }, size: 32 })],
+          alignment: AlignmentType.CENTER,
+        }),
+        new Paragraph({
+          children: [new TextRun({ text: '×××××××××××（招标人）：', font: { ascii: '宋体', eastAsia: '宋体', hAnsi: '宋体' }, size: 24 })],
+        }),
+      ],
+    }],
+  }));
+  const compiled = compileAutoDocxTemplate(source, [], {
+    formatHeadings: [{ heading: '投标文件格式', normalizedHeading: '投标文件格式', evidence: '投标文件格式' }],
+  });
+  const xml = getDocumentXml(compiled.buffer);
+  const outline = paragraphSliceAround(xml, '投标函');
+  const visual = xml.slice(xml.indexOf('方正小标宋简体') - 80, xml.indexOf('方正小标宋简体') + 80);
+  assert.match(visual, /方正小标宋简体/);
+  // The first 投标函 is the outline heading: typography lock must not paint it as body 宋体 12pt.
+  assert.doesNotMatch(outline, /w:eastAsia="宋体"/);
+});
+
+test('body notes inserted after a 小标宋 title use body typography', async () => {
+  const source = await Packer.toBuffer(new Document({
+    sections: [{
+      children: [
+        new Paragraph({ text: '投标文件格式', heading: HeadingLevel.HEADING_1 }),
+        new Paragraph({ text: '财务状况', heading: HeadingLevel.HEADING_3 }),
+        new Paragraph({
+          children: [new TextRun({ text: '财务状况', font: { ascii: '方正小标宋简体', eastAsia: '方正小标宋简体', hAnsi: '方正小标宋简体' }, size: 32 })],
+          alignment: AlignmentType.CENTER,
+        }),
+        new Paragraph({ text: '投标人依据单位财务审计报告填写下表，格式自拟。' }),
+      ],
+    }],
+  }));
+  const compiled = compileAutoDocxTemplate(source, [
+    { title: '财务状况', content: '依据单位财务审计报告，本单位财务状况如下：' },
+  ], {
+    formatHeadings: [{ heading: '投标文件格式', normalizedHeading: '投标文件格式', evidence: '投标文件格式' }],
+  });
+  const xml = getDocumentXml(compiled.buffer);
+  const note = paragraphSliceAround(xml, '依据单位财务审计报告，本单位财务状况如下：');
+  assert.match(note, /w:eastAsia="宋体"/);
+  assert.match(note, /w:sz w:val="24"/);
+  assert.doesNotMatch(note, /方正小标宋/);
+  assert.doesNotMatch(note, /w:jc w:val="center"/);
+  assert.equal(visibleDocumentText(xml).includes('格式自拟'), false);
+});
+
+test('does not insert a second unofficial table when the official section already has one', async () => {
+  const source = await Packer.toBuffer(new Document({
+    sections: [{
+      children: [
+        new Paragraph({ text: '投标文件格式', heading: HeadingLevel.HEADING_1 }),
+        new Paragraph({ text: '产品构成/系统组成一览表', heading: HeadingLevel.HEADING_3 }),
+        new Paragraph({
+          children: [new TextRun({ text: '产品构成/系统组成一览表', font: { ascii: '方正小标宋简体', eastAsia: '方正小标宋简体', hAnsi: '方正小标宋简体' }, size: 32 })],
+          alignment: AlignmentType.CENTER,
+        }),
+        new Table({ rows: [
+          new TableRow({ children: [
+            new TableCell({ children: [new Paragraph('序号')] }),
+            new TableCell({ children: [new Paragraph('产品名称')] }),
+            new TableCell({ children: [new Paragraph('数量')] }),
+          ] }),
+          new TableRow({ children: [
+            new TableCell({ children: [new Paragraph('1')] }),
+            new TableCell({ children: [new Paragraph('')] }),
+            new TableCell({ children: [new Paragraph('')] }),
+          ] }),
+        ] }),
+      ],
+    }],
+  }));
+  const compiled = compileAutoDocxTemplate(source, [
+    { title: '产品构成/系统组成一览表', content: '| 序号 | 偏离项 | 响应 |\n| --- | --- | --- |\n| 1 | 示例偏离 | 满足 |' },
+  ], {
+    formatHeadings: [{ heading: '投标文件格式', normalizedHeading: '投标文件格式', evidence: '投标文件格式' }],
+  });
+  const xml = getDocumentXml(compiled.buffer);
+  const tableCount = (xml.match(/<w:tbl\b/g) || []).length;
+  assert.equal(tableCount, 1, 'should keep only the official table');
+  assert.equal(visibleDocumentText(xml).includes('示例偏离'), false);
 });

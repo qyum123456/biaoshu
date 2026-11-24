@@ -95,7 +95,7 @@ export async function exportWord(payload: ExportWordPayload): Promise<ExportWord
       warnings: [],
     };
   } catch (error) {
-    const message = await extractErrorMessage((error as { response?: { data?: unknown } })?.response?.data);
+    const message = await diagnosticExportErrorMessage(error);
     throw new Error(message);
   }
 }
@@ -203,5 +203,102 @@ export async function saveWordPreview(edits: WordPreviewEdit[]): Promise<WordPre
   } catch (error) {
     const parsed = await readPreviewError(error);
     throw new Error(parsed.message);
+  }
+}
+
+
+async function diagnosticExportErrorMessage(error: unknown): Promise<string> {
+  const data = (error as { response?: { data?: unknown } })?.response?.data;
+  if (data == null) {
+    const raw = error instanceof Error ? error.message : '';
+    if (!raw || /network error|econnreset|econnrefused|etimedout|timeout|abort/i.test(raw)) {
+      return '无法连接导出服务，请确认后端已启动后重试';
+    }
+  }
+  return extractErrorMessage(data);
+}
+
+export async function exportSectionDiagnosticMarkdown(sectionId: string): Promise<void> {
+  try {
+    const response = await http.get('/export/section-diagnostic/markdown', {
+      params: { sectionId },
+      responseType: 'blob',
+      timeout: 60000,
+    });
+    const blob = response.data as Blob;
+    const filename = parseFilenameFromDisposition(response.headers['content-disposition'] as string | undefined) || 'section.md';
+    triggerBlobDownload(blob, filename);
+  } catch (error) {
+    const message = await diagnosticExportErrorMessage(error);
+    throw new Error(message);
+  }
+}
+
+export async function exportSectionDiagnosticWord(sectionId: string): Promise<void> {
+  try {
+    const response = await http.get('/export/section-diagnostic/word', {
+      params: { sectionId },
+      responseType: 'blob',
+      timeout: 300000,
+    });
+    const blob = response.data as Blob;
+    const filename = parseFilenameFromDisposition(response.headers['content-disposition'] as string | undefined) || 'section.docx';
+    triggerBlobDownload(blob, filename);
+  } catch (error) {
+    const message = await diagnosticExportErrorMessage(error);
+    throw new Error(message);
+  }
+}
+
+export async function exportSectionDiagnosticBundle(): Promise<void> {
+  try {
+    const response = await http.get('/export/section-diagnostic/bundle', {
+      responseType: 'blob',
+      timeout: 300000,
+    });
+    const blob = response.data as Blob;
+    const filename = parseFilenameFromDisposition(response.headers['content-disposition'] as string | undefined) || '小节诊断导出.zip';
+    triggerBlobDownload(blob, filename);
+  } catch (error) {
+    const message = await diagnosticExportErrorMessage(error);
+    throw new Error(message);
+  }
+}
+
+
+export interface InstructionalSlotFillItem {
+  anchorId: string;
+  value: string;
+  status: 'filled' | 'insufficient_evidence';
+  evidence?: string;
+  reason?: string;
+}
+
+export interface InstructionalSlotFillResponse {
+  ok: boolean;
+  error?: string;
+  code?: string;
+  message?: string;
+  agentInvoked?: boolean;
+  skippedBlankCount?: number;
+  instructionalCount?: number;
+  judgementTableCellCount?: number;
+  filledCount?: number;
+  pendingCount?: number;
+  scopeEndReason?: string;
+  scopeEndHeading?: string;
+  fills?: InstructionalSlotFillItem[];
+  updatedAt?: string;
+}
+
+export async function getInstructionalSlotFills(): Promise<InstructionalSlotFillResponse | null> {
+  try {
+    const response = await http.get('/export/instructional-slots');
+    return (response.data || response) as InstructionalSlotFillResponse;
+  } catch (error) {
+    const status = Number((error as { response?: { status?: number } })?.response?.status || 0);
+    if (status === 404) return null;
+    const message = await diagnosticExportErrorMessage(error);
+    throw new Error(message);
   }
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildRetrievedFillContext, retrieveFillContext, splitTenderIntoFillChunks } from './contentFillRetrieval';
+import { buildRetrievedFillContext, extractProjectIdentifierLines, retrieveFillContext, splitTenderIntoFillChunks } from './contentFillRetrieval';
 
 const SAMPLE_TENDER = `目录
 7 投标文件格式....20
@@ -112,4 +112,29 @@ test('also works when the official format chapter is named 响应文件格式', 
   });
   assert.match(result.text, /RF-11/);
   assert.equal(splitTenderIntoFillChunks(markdown).find((chunk) => chunk.heading === '6.1 响应函')?.kind, 'format');
+});
+
+test('always attaches grounded project identifiers even when the section title does not overlap the announcement', () => {
+  const markdown = `项目名称：蓝海运维服务项目
+项目编号：ZH-2026-009
+项目名称：________
+
+# 3 采购需求
+服务期限二年。
+
+# 8 投标文件格式
+## 8.1 法定代表人资格证明书
+（填写法定代表人信息）
+`;
+  assert.deepEqual(extractProjectIdentifierLines(markdown), [
+    '项目名称：蓝海运维服务项目',
+    '项目编号：ZH-2026-009',
+  ]);
+  const result = retrieveFillContext({
+    item: { id: 'format-part-1-node-2', title: '法定代表人资格证明书', contentMode: 'template-fill' },
+    tenderMarkdown: markdown,
+  });
+  assert.match(result.text, /蓝海运维服务项目/);
+  assert.match(result.text, /ZH-2026-009/);
+  assert.doesNotMatch(result.text, /项目名称：________/);
 });

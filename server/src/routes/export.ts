@@ -11,9 +11,12 @@ import { BidDocumentRepository } from '../bid-document/repository';
 import { PrismaBidDocumentStorage } from '../bid-document/prismaStorage';
 import { compileBidDocumentTemplate } from '../bid-document/compile';
 import { buildEditableWordDocument, compileAutoDocxTemplate, detectFormatScopeCandidates, extractBareFact, extractOfficialFactsFromCorpus, inspectDocxTemplate, isShortOfficialLabel, normalizeTemplateTitle, parseOfficialIndexTableSources, patchCompiledDocx, type DocxTemplateFill, type FixedFieldValueMap, type FixedTableSource } from '../bid-document/docxCompiler';
+import { loadSavedInstructionalFills } from '../bid-document/instructionalSlotProjectService';
+import { registerInstructionalSlotRoutes } from './instructional-slots';
 import { createTechnicalPlanStore } from '../technical-plan/store';
 import { parseMarkdownBlocks } from '../document/parsedBlocks';
 import { mergeOutlineWithSectionContent, resolveGeneratedAllowedTitles } from '../export/outlineContent';
+import { buildSectionDiagnosticBundle, chooseOfficialTypographyPalette, collectLeafSections, compileDiagnosticSectionWord, findLeafSection, officialTemplateSourceCandidates, rawSectionMarkdownBytes, sectionExportBasename } from '../export/sectionDiagnostic';
 import { buildPreviewMetaFromStats, loadWordPreview, saveWordPreview } from '../export/wordPreviewStore';
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
@@ -555,6 +558,7 @@ export async function exportRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
           },
           fixedTableSources: [...generatedFills.tables, ...parseTenderTableSources(tenderMarkdownEvidence)],
           indexTableSources: collectIndexTableSources(tenderMarkdownEvidence, exportOutline, sectionMap),
+          instructionalFills: await loadSavedInstructionalFills(Number(projectId)),
         });
         if (!compiled.scopeFound) {
           throw new Error('未能在原始 Word 中可靠定位“投标文件格式”章节');
@@ -790,4 +794,110 @@ export async function exportRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
       return reply.code(409).send({ error: `无法保存预览修改：${message}`, code: 'preview_patch_conflict' });
     }
   });
+
+  const sendAttachment = (reply: FastifyReply, buffer: Buffer, filename: string, mime: string) => reply
+    .header('Content-Type', mime)
+    .header('Content-Disposition', buildContentDisposition(filename))
+    .header('Content-Length', String(buffer.length))
+    .send(buffer);
+
+  const outlineFromPlan = (technicalPlan: Record<string, any>): unknown[] => (
+    technicalPlan.outlineData && typeof technicalPlan.outlineData === 'object'
+      && Array.isArray((technicalPlan.outlineData as { outline?: unknown[] }).outline)
+      ? (technicalPlan.outlineData as { outline: unknown[] }).outline
+      : []
+  );
+
+  const loadSectionDiagnosticContext = async (req: FastifyRequest) => {
+    const projectId = Number(getProjectId(req));
+    const technicalPlan = await technicalPlanStore.loadTechnicalPlan(projectId);
+    const outline = outlineFromPlan(technicalPlan);
+    const sections = technicalPlan.contentGenerationSections as Record<string, { content?: string }> | undefined;
+    let typography: import('../bid-document/docxCompiler').OfficialTypographyPalette | undefined;
+    try {
+      typography = await chooseOfficialTypographyPalette(
+        officialTemplateSourceCandidates(technicalPlan),
+        (sourceId) => technicalPlanStore.readTenderSourceDocx(projectId, sourceId),
+      );
+    } catch (error) {
+      req.log.warn({ err: error, projectId }, '读取正式模板字体失败，小节 Word 将使用默认正文字体');
+    }
+    return { outline, sections, typography };
+  };
+
+  app.get('/export/section-diagnostic/markdown', async (req: FastifyRequest, reply: FastifyReply) => {
+    const sectionId = String((req.query as { sectionId?: string } | undefined)?.sectionId || '').trim();
+    if (!sectionId) return reply.code(400).send({ error: '请指定要导出的小节', code: 'section_id_required' });
+    let context: Awaited<ReturnType<typeof loadSectionDiagnosticContext>>;
+    try {
+      context = await loadSectionDiagnosticContext(req);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return reply.code(503).send({ error: message, code: 'technical_plan_unavailable' });
+    }
+    const section = findLeafSection(context.outline, context.sections, sectionId);
+    if (!section) return reply.code(404).send({ error: '未找到该叶子小节', code: 'section_not_found' });
+    if (!section.content.trim()) return reply.code(409).send({ error: '该小节尚无正文，无法导出', code: 'section_empty' });
+    return sendAttachment(
+      reply,
+      rawSectionMarkdownBytes(section.content),
+      `${sectionExportBasename(section.id, section.title)}.md`,
+      'text/markdown; charset=utf-8',
+    );
+  });
+
+  app.get('/export/section-diagnostic/word', async (req: FastifyRequest, reply: FastifyReply) => {
+    const sectionId = String((req.query as { sectionId?: string } | undefined)?.sectionId || '').trim();
+    if (!sectionId) return reply.code(400).send({ error: '请指定要导出的小节', code: 'section_id_required' });
+    let context: Awaited<ReturnType<typeof loadSectionDiagnosticContext>>;
+    try {
+      context = await loadSectionDiagnosticContext(req);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return reply.code(503).send({ error: message, code: 'technical_plan_unavailable' });
+    }
+    const section = findLeafSection(context.outline, context.sections, sectionId);
+    if (!section) return reply.code(404).send({ error: '未找到该叶子小节', code: 'section_not_found' });
+    if (!section.content.trim()) return reply.code(409).send({ error: '该小节尚无正文，无法导出', code: 'section_empty' });
+    let buffer: Buffer;
+    try {
+      buffer = await compileDiagnosticSectionWord(section, context.typography);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      req.log.error({ err: error, sectionId }, '小节 Word 诊断导出失败');
+      return reply.code(500).send({ error: `无法编译该小节 Word：${message}`, code: 'section_word_compile_failed' });
+    }
+    return sendAttachment(
+      reply,
+      buffer,
+      `${sectionExportBasename(section.id, section.title)}.docx`,
+      DOCX_MIME,
+    );
+  });
+
+  app.get('/export/section-diagnostic/bundle', async (req: FastifyRequest, reply: FastifyReply) => {
+    let context: Awaited<ReturnType<typeof loadSectionDiagnosticContext>>;
+    try {
+      context = await loadSectionDiagnosticContext(req);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return reply.code(503).send({ error: message, code: 'technical_plan_unavailable' });
+    }
+    const generated = collectLeafSections(context.outline, context.sections)
+      .filter((section) => section.content.trim());
+    if (!generated.length) {
+      return reply.code(409).send({ error: '当前没有已生成正文的小节可导出', code: 'no_generated_sections' });
+    }
+    let buffer: Buffer;
+    try {
+      buffer = await buildSectionDiagnosticBundle(generated, context.typography);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      req.log.error({ err: error }, '全部小节诊断导出失败');
+      return reply.code(500).send({ error: `无法打包已生成小节：${message}`, code: 'section_bundle_compile_failed' });
+    }
+    return sendAttachment(reply, buffer, '小节诊断导出.zip', 'application/zip');
+  });
+
+  await registerInstructionalSlotRoutes(app);
 }

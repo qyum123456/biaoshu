@@ -39,18 +39,18 @@ const REPLACEMENTS: SubjectReplacement[] = [
 console.log('\n[1] 正向：正常上下文应替换');
 assertEq(
   applySubjectReplacement('的中标人应当按照要求提供服务', REPLACEMENTS),
-  '的湖南金盾信息评估中心有限公司应当按照要求提供服务',
-  '的中标人 → 的<fullname>（前导"的"不阻止）',
+  '的中标人应当按照要求提供服务',
+  '评分/须知语气中的「中标人应当」不换',
 );
 assertEq(
   applySubjectReplacement('和采购人签订合同后，中标人将进场', REPLACEMENTS),
-  '和长沙市图书馆签订合同后，湖南金盾信息评估中心有限公司将进场',
-  '和采购人 / 中标人将 → 两者都换',
+  '和长沙市图书馆签订合同后，中标人将进场',
+  '采购人可换；模板行文里的「中标人将」不换',
 );
 assertEq(
   applySubjectReplacement('中标人，请确认', REPLACEMENTS),
-  '湖南金盾信息评估中心有限公司，请确认',
-  '中标人， → <fullname>，（标点边界）',
+  '中标人，请确认',
+  '模板提示里的「中标人」不换',
 );
 assertEq(
   applySubjectReplacement('我方承诺完成全部工作', REPLACEMENTS),
@@ -101,9 +101,9 @@ console.log('\n[3] 长同义词优先：长者先匹配，不被短者拆解');
     { fullname: '甲公司', synonyms: ['中标', '中标人'] },
   ];
   assertEq(
-    applySubjectReplacement('的中标人将进场', longFirst),
-    '的甲公司将进场',
-    '中标 + 中标人 并存：中标人 整体换，不被"中标"先拆',
+    applySubjectReplacement('我单位（中标人名称）将进场，通知已发', longFirst),
+    '我单位甲公司将进场，通知已发',
+    '中标 + 中标人 并存：可填空「中标人名称」整体换，不被"中标"先拆',
   );
 }
 
@@ -113,9 +113,9 @@ console.log('\n[4] 幂等：fullname 含某 synonym 时不在结果上二次替�
     { fullname: '中标人有限公司', synonyms: ['中标人'] },
   ];
   assertEq(
-    applySubjectReplacement('中标人应当按照要求，中标人有限公司负责', selfRef),
-    '中标人有限公司应当按照要求，中标人有限公司负责',
-    'fullname 自含 synonym：首次替换后不二次替换已替换片段',
+    applySubjectReplacement('我单位（中标人名称）应当按照要求，中标人有限公司负责', selfRef),
+    '我单位中标人有限公司应当按照要求，中标人有限公司负责',
+    'fullname 自含 synonym：可填空替换后不二次替换已存在全称',
   );
 }
 
@@ -128,8 +128,8 @@ assertEq(applySubjectReplacement('', REPLACEMENTS), '', '空 content → 空串'
 console.log('\n[6] 多组共存：我方组 + 采购人组同时生效');
 assertEq(
   applySubjectReplacement('甲方有权监督中标人，中标人对甲方负责', REPLACEMENTS),
-  '长沙市图书馆有权监督湖南金盾信息评估中心有限公司，湖南金盾信息评估中心有限公司对长沙市图书馆负责',
-  '甲方/中标人 交叉共存全换',
+  '长沙市图书馆有权监督中标人，中标人对长沙市图书馆负责',
+  '甲方可换；模板行文里的「中标人」不换',
 );
 
 console.log('\n[7] normalizeSubjectReplacements：JSON 字符串 → 数组（剔空/去重）');
@@ -201,8 +201,45 @@ assertEq(
 );
 assertEq(
   applySubjectReplacement('投标文件由投标人编制', REPLACEMENTS),
-  '投标文件由湖南金盾信息评估中心有限公司编制',
-  '由投标人编制 仍替换',
+  '投标文件由投标人编制',
+  '格式说明里的「由投标人编制」不换',
+);
+
+console.log('\n[8b] 可填写空位替换 / 须知与评分行文不替换');
+assertEq(
+  applySubjectReplacement('我单位（投标人名称）提交投标文件参加投标。', REPLACEMENTS),
+  '我单位湖南金盾信息评估中心有限公司提交投标文件参加投标。',
+  '（投标人名称）是可填写空位，应替换',
+);
+assertEq(
+  applySubjectReplacement('乙  方：×××××××××××（投标人）', REPLACEMENTS),
+  '乙  方：×××××××××××（湖南金盾信息评估中心有限公司）',
+  '括号中的投标人空位应替换',
+);
+assertEq(
+  applySubjectReplacement('投标人务必在商务部分正文前制作本索引表。', REPLACEMENTS),
+  '投标人务必在商务部分正文前制作本索引表。',
+  '「投标人务必」说明文字不换',
+);
+assertEq(
+  applySubjectReplacement('选择多个中标人的项目', REPLACEMENTS),
+  '选择多个中标人的项目',
+  '「多个中标人」评分规则不换',
+);
+assertEq(
+  applySubjectReplacement('确定中标人', REPLACEMENTS),
+  '确定中标人',
+  '「确定中标人」评审用语不换',
+);
+assertEq(
+  applySubjectReplacement('投标人应根据技术要求提供方案。', REPLACEMENTS),
+  '投标人应根据技术要求提供方案。',
+  '「投标人应根据」格式说明不换',
+);
+assertEq(
+  applySubjectReplacement('湖南金盾信息评估中心有限公司投标人根据技术要求编制方案', REPLACEMENTS),
+  '湖南金盾信息评估中心有限公司投标人根据技术要求编制方案',
+  '全称已在左侧时不把投标人再换成全称，避免叠字',
 );
 
 console.log('\n[9] serializeSubjectReplacements：数组 ↔ JSON 字符串（空→null）');

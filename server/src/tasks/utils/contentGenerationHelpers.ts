@@ -1328,7 +1328,7 @@ export function buildChapterContentMessages(ctx: ChapterContentContext): ChatMes
   if (templateFill) {
     messages.push({
       role: 'user',
-      content: `这是招标文件中已经锁定版式的填写节点。只能依据检索到的招标要求、全局事实、企业资料和参考知识库填写对应内容；填写格式说明只说明位置和格式，不能当作事实来源；不得新增、删除或改写章节结构。${simpleTemplateField ? '当前是单个字段，优先只返回可直接填入空白位置的短值或短句，不要扩写成技术方案，不要重复解释字段含义。' : '当前是表单、声明函或响应表节点，可按原文要求输出完整响应，但仍应贴合原始节点用途。'}缺少确定资料时请明确写出“【待补充：具体缺失项】”，不得虚构企业名称、证照、报价、人员、参数、日期或签章。`,
+      content: `这是招标文件中已经锁定版式的填写节点。只能依据检索到的招标要求、全局事实、企业资料和参考知识库填写对应内容；填写格式说明只说明位置和格式，不能当作事实来源；不得新增、删除或改写章节结构。${simpleTemplateField ? '当前是单个字段，优先只返回可直接填入空白位置的短值或短句，不要扩写成技术方案，不要重复解释字段含义。' : '当前是表单、声明函或响应表节点，可按原文要求输出完整响应，但仍应贴合原始节点用途。'}缺少确定资料时请明确写出“【待补充：具体缺失项】”，不得虚构企业名称、证照、报价、人员、参数、日期或签章。检索结果中没有的人员姓名、电话或邮箱一律写【待补充】，不得编造张三、李四、王五等示例姓名，也不得编造 400-XXX-XXXX 或 service@example.com 这类示例联系方式。`,
     });
   }
   if (fixedTable) {
@@ -2002,10 +2002,11 @@ export interface ContentExpansionContext {
   currentWords: number;
   targetWords: number;
   mode?: 'expand' | 'shrink';
+  evidenceText?: string;
 }
 
 export function buildContentExpansionMessages(ctx: ContentExpansionContext): ChatMessage[] {
-  const { outlineData, context, projectOverview, selectedFactsText, currentContent, currentWords, targetWords } = ctx;
+  const { outlineData, context, projectOverview, selectedFactsText, currentContent, currentWords, targetWords, evidenceText } = ctx;
   const mode = ctx.mode === 'shrink' ? 'shrink' : 'expand';
   const { item, parentChapters, siblingChapters } = context;
   const chapterPath = [...(parentChapters || []), item]
@@ -2032,8 +2033,9 @@ ${mode === 'shrink' ? '4. replace 表示重写并压缩某个完整 Markdown 原
 10. 加粗引导语禁止使用任何形式的编号。
 11. 只有步骤、流程、时间顺序、操作顺序等连续性非常强的内容，才可以使用有序列表；其他分段禁止使用任何形式的编号。
 12. 如果本章节需要使用的全局事实变量中包含相关内容，扩写必须优先使用变量值，不得新增前后不一致的时间、地点、人员、设备、标准或服务承诺。
-13. 使用 replace 时，如果目标块是 Markdown 列表、表格、引用、加粗引导块或连续多行结构，target_text 必须包含完整结构，不得只返回第一项、表头、关键句或摘要。
-14. 使用 replace 时，target_text 不得改写标点、空格、换行、列表符号、表格分隔线或 Markdown 标记，也不得选择图片 Markdown、Mermaid 或代码块作为替换目标。
+13. 只能依据已检索到的填写依据和当前小节已有正文改写，不得编造授权代表、地址、开户行、法人、金额、签署月日或其他没有依据的新事实；没有依据就保持原表述或写「待补充」。
+14. 使用 replace 时，如果目标块是 Markdown 列表、表格、引用、加粗引导块或连续多行结构，target_text 必须包含完整结构，不得只返回第一项、表头、关键句或摘要。
+15. 使用 replace 时，target_text 不得改写标点、空格、换行、列表符号、表格分隔线或 Markdown 标记，也不得选择图片 Markdown、Mermaid 或代码块作为替换目标。
 
 返回格式：
 {
@@ -2046,6 +2048,7 @@ ${mode === 'shrink' ? '4. replace 表示重写并压缩某个完整 Markdown 原
     { role: 'user', content: `项目概述：\n${projectOverview || '未提供'}` },
     { role: 'user', content: `完整目录：\n${formatOutlineForPrompt(outlineData.outline || [])}` },
     ...(String(selectedFactsText || '').trim() ? [{ role: 'user' as const, content: `本章节需要使用的全局事实变量（扩写涉及这些内容时必须参考）：\n${selectedFactsText}` }] : []),
+    ...(String(evidenceText || '').trim() ? [{ role: 'user' as const, content: `已检索到的填写依据（扩写或精简只能使用这里出现的事实，没有依据不得新增事实）：\n${evidenceText}` }] : []),
     { role: 'user', content: `当前章节路径：${chapterPath}\n当前章节描述：${item.description || ''}` },
     { role: 'user', content: `同级章节（扩写时避免重复）：\n${siblingLines || '无'}` },
     { role: 'user', content: `当前章节原正文：\n${currentContent}` },

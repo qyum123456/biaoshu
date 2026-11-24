@@ -298,3 +298,138 @@ test('locks the visible outline to official format headings and nests fields, su
   const priceAttachments = (result.outline[2].children as Array<Record<string, unknown>>).find((item) => String(item.title).includes('价格评审相关附件'));
   assert.ok(((priceAttachments?.children as Array<Record<string, unknown>>) || []).some((item) => item.title === '价格方案汇总表'));
 });
+
+const SAMPLE_CHINESE_CHAPTER_FORMAT = `目录
+第八章 投标文件格式....40
+
+## 第八章 投标文件格式
+
+# 服务类政府采购 投标文件
+
+项目名称：________
+
+## 一、投标函
+致：（采购人名称）
+一、我方授权代表处理本项目投标的有关事宜，该句是函件正文不是目录。
+
+## 二、开标一览表
+## 三、投标价格明细表
+## 四、评审因素和内容响应详情
+## （一）商务要求响应表
+## （二）技术要求响应表
+## 五、资格证明文件
+## （八）落实政府采购政策需满足的资格要求
+## 1、中小企业声明函（服务）
+
+## 第九章 合同条款
+`;
+
+test('extracts official headings from a 第X章 format chapter that uses 一、 and （一） entries', () => {
+  const headings = extractOfficialBidFormatHeadings(SAMPLE_CHINESE_CHAPTER_FORMAT);
+  assert.deepEqual(headings.map((item) => item.title), ['投标函', '开标一览表', '投标价格明细表', '评审因素和内容响应详情', '资格证明文件']);
+  assert.deepEqual(headings[3].children.map((item) => item.title), ['商务要求响应表', '技术要求响应表']);
+  assert.deepEqual(headings[4].children.map((item) => item.title), ['落实政府采购政策需满足的资格要求']);
+  assert.deepEqual(headings[4].children[0].children.map((item) => item.title), ['中小企业声明函（服务）']);
+  assert.equal(headings.some((item) => item.title.includes('服务类政府采购')), false);
+});
+
+const SAMPLE_LABELED_FORMAT = `目录
+第七章 投标文件格式....49
+
+## 第七章 投标文件格式
+
+## 投标人编制文件须知
+1、投标人按照本部分的顺序编制投标文件。
+
+## 格式一：投标函格式（实质性格式）
+## 投标函
+致：________（招标人）
+1. 所附投标价格表中规定的应提交和交付的货物投标总价如下。
+
+## 格式二：开标一览表格式（实质性格式）
+## 开标一览表
+格式五：授权委托书格式（实质性格式）
+## 授权委托书
+## (招标代理公司名称)：
+## 格式十六：中标服务费承诺书格式
+## 中标服务费承诺书
+
+## 第八章 评标办法
+`;
+
+test('extracts 格式X labeled official entries and drops inner form titles, notes and placeholders', () => {
+  const headings = extractOfficialBidFormatHeadings(SAMPLE_LABELED_FORMAT);
+  assert.deepEqual(headings.map((item) => item.title), [
+    '投标函格式',
+    '开标一览表格式',
+    '授权委托书格式',
+    '中标服务费承诺书格式',
+  ]);
+  assert.equal(headings.some((item) => item.title === '投标函' || item.title === '开标一览表' || item.title === '授权委托书' || item.title === '中标服务费承诺书'), false);
+  assert.equal(headings.some((item) => /须知|招标代理公司名称/.test(item.title)), false);
+});
+
+test('prefers the 第X章 format chapter over an earlier 须知 subsection also titled 投标文件格式', () => {
+  const markdown = `# 目录
+第八章 投标文件格式....40
+
+## 4.8 投标文件格式
+投标人应按本章第八章格式编制投标文件。
+
+## 5. 招标文件的澄清与修改
+采购人可对招标文件进行澄清。
+## 投标文件的编制
+## 投标文件的递交
+## 开标及评标
+## 确定中标
+## 合同及履约验收
+
+## 第八章 投标文件格式
+## 一、投标函
+## 二、开标一览表
+## 三、投标价格明细表
+
+## 第九章 合同条款
+`;
+  const headings = extractOfficialBidFormatHeadings(markdown);
+  assert.deepEqual(headings.map((item) => item.title), ['投标函', '开标一览表', '投标价格明细表']);
+  assert.equal(headings.some((item) => /澄清|编制|递交|开标及评标|确定中标|履约验收/.test(item.title)), false);
+});
+
+test('does not treat in-chapter form items or reference TOC lines as the next chapter', () => {
+  const markdown = `## 第七章 投标文件格式
+## 格式一：投标函格式（实质性格式）
+## 投标函
+## 格式七：资格证明文件格式
+# 8 投标人无关联关系书面声明函（格式）
+## 11 关联关系相关证明材料
+## 格式八：合同条款偏离表格式（实质性格式）
+## 格式十六：中标服务费承诺书格式
+
+## 第八章 评标办法
+`;
+  const headings = extractOfficialBidFormatHeadings(markdown);
+  assert.deepEqual(headings.map((item) => item.title), [
+    '投标函格式',
+    '资格证明文件格式',
+    '合同条款偏离表格式',
+    '中标服务费承诺书格式',
+  ]);
+  assert.ok(headings[1].children.some((item) => item.title.includes('无关联关系')));
+
+  const dotted = extractOfficialBidFormatHeadings(`## 7 投标文件格式
+## 7.1 商务部分格式
+## 7.2 技术部分格式
+## 目录 (参考格式)
+1. 技术评分标准索引表....X
+2. 技术方案....X
+## 7.2.1 技术评分标准索引表
+## 7.2.4 技术方案
+## 7.3 价格部分格式
+## 7.3.1 开标一览表
+## 8 合同条款
+`);
+  assert.deepEqual(dotted.map((item) => item.title), ['商务部分格式', '技术部分格式', '价格部分格式']);
+  assert.deepEqual(dotted[1].children.map((item) => item.title), ['技术评分标准索引表', '技术方案']);
+  assert.deepEqual(dotted[2].children.map((item) => item.title), ['开标一览表']);
+});

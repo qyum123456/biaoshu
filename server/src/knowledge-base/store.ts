@@ -289,7 +289,9 @@ export function createKnowledgeBaseStore(prisma: PrismaClient) {
       },
       update: {
         status,
-        resultJson: (patch.result ?? null) as never,
+        // A running step may update only its status. Preserve the section
+        // checkpoint so a retry can resume completed AI calls.
+        resultJson: (patch.result !== undefined ? patch.result : existing?.resultJson ?? null) as never,
         error: patch.error ?? null,
         startedAt,
         completedAt,

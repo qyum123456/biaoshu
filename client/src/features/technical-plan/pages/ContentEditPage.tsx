@@ -15,6 +15,8 @@ import WorkflowRefreshButton from '../components/WorkflowRefreshButton';
 import { collectContentGenerationLeaves, collectLeafItems as collectAllLeafItems, isOutlineDisplayTarget } from '../utils/contentGenerationTargets';
 import SubjectReplacementCard from './SubjectReplacementCard';
 import type { SubjectReplacement } from '../../../shared/api/projects';
+import { exportSectionDiagnosticBundle, exportSectionDiagnosticMarkdown, exportSectionDiagnosticWord } from '../../../shared/api/export';
+import { sseManager } from '../../../shared/api/sse';
 import {
   analyzeSubjectIdentity,
   buildSubjectIdentityReplacements,
@@ -366,11 +368,14 @@ function ContentEditPage({
   const [identitySaving, setIdentitySaving] = useState(false);
   const seedAttemptedRef = useRef(false);
   const [exportFormat, setExportFormat] = useState<ExportFormatConfig>(DEFAULT_EXPORT_FORMAT);
+  const [diagnosticExporting, setDiagnosticExporting] = useState<'markdown' | 'word' | 'bundle' | null>(null);
   const [developerMode, setDeveloperMode] = useState(false);
   const firstLeafId = leaves[0]?.id || '';
   const selectedItem = outlineData?.outline && selectedItemId ? findItem(outlineData.outline, selectedItemId) : null;
   const selectedIsLeaf = Boolean(selectedItem && !selectedItem.children?.length);
   const selectedContent = selectedItem && selectedIsLeaf ? getLeafContent(selectedItem, sections) : '';
+  const exportableLeafCount = useMemo(() => leaves.filter((item) => getLeafContent(item, sections).trim()).length, [leaves, sections]);
+  const canExportSelectedSection = Boolean(selectedItem && selectedIsLeaf && selectedContent.trim());
   const exportFormatPreviewStyle = useMemo<CSSProperties>(() => buildExportFormatCssVars(exportFormat), [exportFormat]);
   const running = task?.status === 'running';
   const pausing = task?.status === 'pausing' || pausePending;
@@ -529,10 +534,14 @@ function ContentEditPage({
             : `${completedCount}/${leaves.length}`;
   const progressPhaseLabel = planning ? '正文编排' : restoring ? '原方案还原' : outlineExpanding ? '正文补目录' : expanding ? '正文扩写' : contentCorrecting ? '内容矫正' : illustrationPlanning ? '全文图片编排' : illustrationGenerating ? '全文图片生成' : '正文生成';
   const progressTrackClass = `content-generation-progress-track${planning ? ' is-planning' : ''}${outlineExpanding ? ' is-outline-expanding' : ''}${contentCorrecting ? ' is-auditing' : ''}${illustrationPlanning || illustrationGenerating ? ' is-illustration-planning' : ''}${taskInFlight && (planning || outlineExpanding || expanding || contentCorrecting || illustrationPlanning || illustrationGenerating) ? ' is-active' : ''}`;
+  const generationIncomplete = completedCount < leaves.length
+    || /没有成功正文|正文生成未完成|已跳过字数扩写/.test(String(taskErrorMessage || ''));
   const progressDescription = taskFailed
-    ? minimumWordsUnmet
-      ? `正文扩写失败：当前 ${currentWords}/${minimumWords} 字。${taskErrorMessage}`
-      : taskErrorMessage
+    ? generationIncomplete
+      ? taskErrorMessage
+      : minimumWordsUnmet
+        ? `正文扩写失败：当前 ${currentWords}/${minimumWords} 字。${taskErrorMessage}`
+        : taskErrorMessage
     : planning
     ? paused ? `正文生成已暂停在编排阶段，已完成 ${planningCompleted}/${planningTotal} 个小节。` : `正在编排正文结构，已完成 ${planningCompleted}/${planningTotal} 个小节。`
     : outlineExpanding
@@ -1123,6 +1132,35 @@ function ContentEditPage({
     }
   };
 
+
+  const runDiagnosticExport = async (kind: 'markdown' | 'word' | 'bundle') => {
+    if (diagnosticExporting) return;
+    try {
+      setDiagnosticExporting(kind);
+      if (kind === 'bundle') {
+        await exportSectionDiagnosticBundle();
+        showToast('已下载全部已生成小节的 Markdown 和 Word', 'success');
+        return;
+      }
+      if (!selectedItem || !selectedIsLeaf || !selectedContent.trim()) {
+        showToast('请先选择一个已生成正文的叶子小节', 'info');
+        return;
+      }
+      if (kind === 'markdown') {
+        await exportSectionDiagnosticMarkdown(selectedItem.id);
+        showToast('已下载当前小节 Markdown', 'success');
+        return;
+      }
+      await exportSectionDiagnosticWord(selectedItem.id);
+      showToast('已下载当前小节 Word', 'success');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '诊断导出失败', 'error');
+    } finally {
+      setDiagnosticExporting(null);
+    }
+  };
+
+
   const startEditingContent = () => {
     if (taskBlocksGeneration) {
       showToast('请先完成当前正文生成任务，再编辑正文', 'info');
@@ -1389,6 +1427,42 @@ function ContentEditPage({
             </div>
             <div className="content-reader-actions">
               <span className={`content-status-badge is-${selectedStatus}`}>{statusLabels[selectedStatus]}</span>
+              <Popover.Root>
+                <Popover.Trigger asChild>
+                  <button
+                    type="button"
+                    className="secondary-action"
+                    disabled={Boolean(diagnosticExporting) || (!canExportSelectedSection && exportableLeafCount === 0)}
+                  >
+                    {diagnosticExporting ? '导出中...' : '诊断导出'}
+                  </button>
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Content className="content-diagnostic-export-popover" side="bottom" align="end" sideOffset={8}>
+                    <strong>诊断导出</strong>
+                    <span>对照已保存的小节 Markdown 和按同样规则编译的单节 Word，判断排版问题出在正文生成还是正式套版导出。</span>
+                    <button
+                      type="button"
+                      className="secondary-action"
+                      disabled={Boolean(diagnosticExporting) || !canExportSelectedSection}
+                      onClick={() => { void runDiagnosticExport('markdown'); }}
+                    >导出当前小节 Markdown</button>
+                    <button
+                      type="button"
+                      className="secondary-action"
+                      disabled={Boolean(diagnosticExporting) || !canExportSelectedSection}
+                      onClick={() => { void runDiagnosticExport('word'); }}
+                    >导出当前小节 Word</button>
+                    <button
+                      type="button"
+                      className="secondary-action"
+                      disabled={Boolean(diagnosticExporting) || exportableLeafCount === 0}
+                      onClick={() => { void runDiagnosticExport('bundle'); }}
+                    >导出全部已生成小节</button>
+                    <Popover.Arrow className="content-diagnostic-export-popover-arrow" />
+                  </Popover.Content>
+                </Popover.Portal>
+              </Popover.Root>
               {editing ? (
                 <>
                   <button type="button" className={isPreviewing ? 'secondary-action' : 'primary-action'} onClick={togglePreview}>

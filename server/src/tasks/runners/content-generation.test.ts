@@ -3,13 +3,13 @@ import test from 'node:test';
 import { runContentGenerationTask } from './content-generation';
 import { countContentWords } from '../utils/contentGenerationHelpers';
 
-async function generate(options: { count?: number; outline?: any[]; snapshot?: any; content?: string; outlineContent?: string; emptyFirst?: boolean; payload?: any; existing?: string; failChat?: boolean; failSectionIds?: string[]; oversizedShrink?: boolean; paused?: () => boolean; onChat?: () => void; onRequest?: (request: any) => void; noGlobalFacts?: boolean } = {}) {
+async function generate(options: { count?: number; outline?: any[]; snapshot?: any; content?: string; outlineContent?: string; emptyFirst?: boolean; payload?: any; existing?: string; failChat?: boolean; failSectionIds?: string[]; oversizedShrink?: boolean; paused?: () => boolean; onChat?: () => void; onRequest?: (request: any) => void; noGlobalFacts?: boolean; mode?: 'pi-agent' | 'legacy-llm'; agentService?: any; isModelConfigured?: () => boolean; tenderMarkdown?: string; } = {}) {
   let state: any = {
     outlineData: { outline: options.outline || Array.from({ length: options.count || 2 }, (_, i) => ({ id: `s${i}`, title: `服务${i}`, description: '服务安排', ...(options.outlineContent ? { content: options.outlineContent } : {}) })) },
     projectOverview: '招标项目概述：物业服务项目',
     ...(options.noGlobalFacts ? {} : { globalFacts: [{ title: '项目', content: '服务项目' }], globalFactsTask: { status: 'success' } }),
     outlineWordControlSnapshot: options.snapshot || {},
-    contentGenerationOptions: { enableConsistencyAudit: false, tableRequirement: 'heavy' },
+    contentGenerationOptions: { enableConsistencyAudit: false, tableRequirement: 'heavy', contentGenerationMode: options.mode || 'legacy-llm' },
     contentGenerationTask: { status: 'paused' },
   };
   if (options.existing !== undefined) state.contentGenerationSections = Object.fromEntries(state.outlineData.outline.map((item: any) => [item.id, {
@@ -62,7 +62,10 @@ async function generate(options: { count?: number; outline?: any[]; snapshot?: a
       loadTechnicalPlan: async () => state,
       updateTechnicalPlan: async (patch: any) => (state = { ...state, ...patch }),
       persistContentGenerationSnapshot: async () => {},
+      readTenderMarkdown: async () => options.tenderMarkdown || '',
     },
+    agentService: options.agentService,
+    isModelConfigured: options.isModelConfigured,
     taskControl: { isPauseRequested: options.paused || (() => false) },
     updateTask: async (patch: any) => {
       taskUpdates.push(JSON.parse(JSON.stringify(patch)));
@@ -215,4 +218,122 @@ test('全文精简重写整个小节，并持续报告真实精简进度', async
 
 test('模型只略微减少字数时不能冒充预算精简成功，保留原文并明确失败', async () => {
   await assert.rejects(generate({ count: 4, snapshot: { maxWords: 100 }, content: '文'.repeat(100), oversizedShrink: true }), /全文精简后仍为 400\/100 字/);
+});
+
+test('正文生成默认可由 Pi Agent 执行：先检索再把命中依据写入小节', async () => {
+  const agentPayloads: any[] = [];
+  const { state, task } = await generate({
+    count: 1,
+    snapshot: { minWords: 0 },
+    mode: 'pi-agent',
+    isModelConfigured: () => true,
+    tenderMarkdown: '# 投标人须知\n\n开标一览表应填写投标总价，控制价为 80 万元。\n',
+    outline: [{ id: 's0', title: '开标一览表', description: '按招标要求填写报价', templateFillKind: 'table' }],
+    agentService: {
+      runTask: async (payload: any) => {
+        agentPayloads.push(payload);
+        const evidence = String((payload.files || []).find((file: any) => file.path === 'evidence.md')?.content || '');
+        return {
+          success: true,
+          output_content: evidence.includes('80 万元') ? '投标总价：80 万元。' : '待补充',
+        };
+      },
+    },
+  });
+  assert.equal(task.status, 'success');
+  assert.equal(agentPayloads.length, 1);
+  const files = Object.fromEntries((agentPayloads[0].files || []).map((file: any) => [file.path, file.content]));
+  assert.match(String(files['section-requirement.md'] || ''), /开标一览表|投标总价/);
+  assert.match(String(files['evidence.md'] || ''), /80 万元/);
+  assert.equal(Boolean(files['tender.md'] || files['knowledge.md']), false);
+  assert.equal(state.contentGenerationSections.s0.content, '投标总价：80 万元。');
+});
+
+test('未配置 Pi Agent 文本模型时给出中文提示，并且不覆盖已有正文', async () => {
+  const result = await generate({
+    count: 1,
+    existing: '原有正文',
+    mode: 'pi-agent',
+    isModelConfigured: () => false,
+    snapshot: { minWords: 0 },
+  }).then(() => null, (error: any) => error);
+  assert.ok(result instanceof Error);
+  assert.match(result.message, /尚未配置 Pi Agent 可用的文本模型/);
+});
+
+test('未选择知识库时 Pi Agent 填写路径不检索知识库', async () => {
+  const agentPayloads: any[] = [];
+  const { state, task } = await generate({
+    count: 1,
+    snapshot: { minWords: 0 },
+    mode: 'pi-agent',
+    isModelConfigured: () => true,
+    tenderMarkdown: '# 技术要求\n\n投标人应提供服务质量保障措施。\n',
+    outline: [{ id: 's0', title: '服务质量保障', description: '说明巡检安排' }],
+    agentService: {
+      runTask: async (payload: any) => {
+        agentPayloads.push(payload);
+        return { success: true, output_content: '我方将提供服务质量保障措施。' };
+      },
+    },
+  });
+  assert.equal(task.status, 'success');
+  const evidence = String((agentPayloads[0].files || []).find((file: any) => file.path === 'evidence.md')?.content || '');
+  assert.match(evidence, /没有检索知识库/);
+  assert.doesNotMatch(evidence, /15 分钟内应急响应/);
+  assert.match(state.contentGenerationSections.s0.content, /服务质量保障/);
+});
+
+test('Pi Agent 并发时排队等待，不会把其余小节直接判为正在处理其他任务失败', async () => {
+  let inflight = 0;
+  let peak = 0;
+  let calls = 0;
+  const { state, task } = await generate({
+    count: 6,
+    snapshot: { minWords: 0 },
+    mode: 'pi-agent',
+    isModelConfigured: () => true,
+    tenderMarkdown: '# 技术要求\n\n投标人应提供服务质量保障措施。\n',
+    agentService: {
+      runTask: async () => {
+        calls += 1;
+        if (inflight > 0) {
+          return { status: 'busy', skipped: true, message: 'Agent 正在处理其他任务' };
+        }
+        inflight += 1;
+        peak = Math.max(peak, inflight);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        inflight -= 1;
+        return { success: true, output_content: '我方将提供服务质量保障措施。' };
+      },
+    },
+  });
+  assert.equal(task.status, 'success');
+  assert.equal(peak, 1);
+  assert.ok(calls >= 6, `Agent 调用次数过少：${calls}`);
+  const contents = Object.values(state.contentGenerationSections);
+  assert.equal(contents.length, 6);
+  assert.ok(contents.every((section: any) => section.status === 'success' && String(section.content || '').includes('服务质量保障')));
+  assert.equal(contents.some((section: any) => String(section.error || '').includes('正在处理其他任务')), false);
+});
+
+test('小节生成失败时要带出真实原因，不能只报扩写前检查失败', async () => {
+  const result = await generate({
+    count: 2,
+    snapshot: { minWords: 1000 },
+    mode: 'pi-agent',
+    isModelConfigured: () => true,
+    tenderMarkdown: '# 技术要求\n\n投标人应提供服务质量保障措施。\n',
+    agentService: {
+      runTask: async () => {
+        throw new Error('模拟模型拒绝生成本节');
+      },
+    },
+  }).then(() => null, (error: any) => error);
+  assert.ok(result instanceof Error);
+  assert.match(result.message, /仍有 2 个小节没有成功正文/);
+  assert.match(result.message, /模拟模型拒绝生成本节/);
+  assert.match(result.message, /已跳过字数扩写/);
+  assert.doesNotMatch(result.message, /字数扩写前检查失败/);
+  assert.doesNotMatch(result.message, /正文扩写失败/);
 });

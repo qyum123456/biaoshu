@@ -33,12 +33,47 @@ function rangesOverlap(a: [number, number], b: [number, number]): boolean {
   return a[0] < b[1] && b[0] < a[1];
 }
 
+/** Bidder-side role nouns that may only be replaced in fillable name blanks. */
+const BIDDER_ROLE_NOUNS = new Set(['投标人', '中标人', '供应商']);
+
+function isBidderRoleNoun(synonym: string): boolean {
+  return BIDDER_ROLE_NOUNS.has(String(synonym || '').trim());
+}
+
+/**
+ * Company names fill bidder-name blanks and signature slots, but must not
+ * replace 投标人/中标人 inside official instructions, scoring rules, or
+ * template prose.
+ */
+function isFillableBidderRoleContext(content: string, start: number, end: number, _synonym: string): boolean {
+  const before = content.slice(Math.max(0, start - 16), start);
+  const after = content.slice(end, end + 12);
+  if (/名称/.test(after.slice(0, 2))) {
+    // Keep the label "投标人名称：" itself; replace only parenthesized blanks
+    // such as "（投标人名称）".
+    if (/（\s*$/.test(before) || /\(\s*$/.test(before)) return true;
+    return false;
+  }
+  if (/（\s*$/.test(before) && /^\s*）/.test(after)) return true;
+  if (/\(\s*$/.test(before) && /^\s*\)/.test(after)) return true;
+  if (/我单位（\s*$/.test(before) || /我单位\(\s*$/.test(before)) return true;
+  return false;
+}
+
+function isAdjacentToFullname(content: string, start: number, end: number, fullname: string): boolean {
+  if (!fullname) return false;
+  if (content.slice(Math.max(0, start - fullname.length), start) === fullname) return true;
+  if (content.slice(end, end + fullname.length) === fullname) return true;
+  return false;
+}
+
 /**
  * 把代称替换表应用到正文。确定性、幂等：
  * - 入参为空 / content 为空 → 原样返回。
  * - synonym 按长度降序匹配，长同义词优先（避免短者拆解长者）。
  * - 文本中已存在的 fullname 区间受保护，不会被其中的 synonym 二次替换（幂等）。
  * - 前后缀黑名单边界，跳过「非中标人」「中标人员」「投标人须知」「各投标人」等。
+ * - 投标人/中标人/供应商只在可填写的名称空位中替换，不替换须知、评分或格式说明里的角色词。
  */
 export function applySubjectReplacement(
   content: string,
@@ -72,8 +107,23 @@ export function applySubjectReplacement(
     protectedRanges.push(...findRanges(text, fn));
   }
 
-  // Pass 2：收集有效 synonym 匹配（边界 OK、不重叠保护区间、不重叠已记录匹配）。
+  // Pass 2a：先替换可填写的括号空位，例如「（投标人名称）」「（中标人）」。
+  // 「名称」在后缀黑名单里，避免把标签「投标人名称：」换成公司名，所以这里单独处理空位。
   const recorded: Array<{ start: number; end: number; replacement: string }> = [];
+  for (const { synonym, fullname } of pairs) {
+    if (!isBidderRoleNoun(synonym)) continue;
+    const re = new RegExp(`（\\s*${escapeRegExp(synonym)}\\s*名称?\\s*）|\\(\\s*${escapeRegExp(synonym)}\\s*名称?\\s*\\)`, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const range: [number, number] = [m.index, m.index + m[0].length];
+      const conflict = protectedRanges.some((p) => rangesOverlap(range, p))
+        || recorded.some((r) => rangesOverlap(range, [r.start, r.end]));
+      if (!conflict) recorded.push({ start: range[0], end: range[1], replacement: fullname });
+      if (m.index === re.lastIndex) re.lastIndex += 1;
+    }
+  }
+
+  // Pass 2b：收集有效 synonym 匹配（边界 OK、不重叠保护区间、不重叠已记录匹配）。
   for (const { synonym, fullname } of pairs) {
     const re = new RegExp(
       `(?<!${REPLACEMENT_PREFIX_BLOCK})${escapeRegExp(synonym)}(?!${REPLACEMENT_SUFFIX_BLOCK})`,
@@ -83,9 +133,17 @@ export function applySubjectReplacement(
     while ((m = re.exec(text)) !== null) {
       const range: [number, number] = [m.index, m.index + synonym.length];
       const conflict = protectedRanges.some((p) => rangesOverlap(range, p))
-        || recorded.some((r) => rangesOverlap(range, [r.start, r.end]));
+        || recorded.some((r) => rangesOverlap(range, [r.start, r.end]))
+        || isAdjacentToFullname(text, range[0], range[1], fullname)
+        || (isBidderRoleNoun(synonym) && !isFillableBidderRoleContext(text, range[0], range[1], synonym));
       if (!conflict) {
-        recorded.push({ start: range[0], end: range[1], replacement: fullname });
+        let end = range[1];
+        const after = text.slice(range[1], range[1] + 2);
+        const before = text.slice(Math.max(0, range[0] - 8), range[0]);
+        if (isBidderRoleNoun(synonym) && after === '名称' && /[（(]\s*$/.test(before)) {
+          end += 2;
+        }
+        recorded.push({ start: range[0], end, replacement: fullname });
       }
       if (m.index === re.lastIndex) re.lastIndex += 1;
     }

@@ -372,6 +372,35 @@ function renderHitSection(title: string, hits: RetrievedFillHit[], note?: string
   return [heading, ...hits.map((hit) => `### ${hit.heading}\n${hit.quote}`)].join('\n\n');
 }
 
+const IDENTIFIER_LABEL = /^(项目名称|项目编号|招标编号|采购编号|政府采购计划编号|包号|标段(?:（包号）)?|招标人|采购人|采购单位)\s*[：:]\s*(.+)$/u;
+
+function isBlankIdentifierValue(value: string): boolean {
+  const text = String(value || '').trim();
+  if (!text) return true;
+  const compact = text.replace(/[\s_＿\-—．.\u3000]/g, '');
+  if (!compact) return true;
+  if (/^[xX×＊*ｘＸ]+$/.test(compact)) return true;
+  return /^(请填写|待填|待补充)/.test(text);
+}
+
+export function extractProjectIdentifierLines(tenderMarkdown: string): string[] {
+  const chunks = splitTenderIntoFillChunks(tenderMarkdown).filter((chunk) => chunk.kind !== 'format');
+  const lines: string[] = [];
+  const seen = new Set<string>();
+  for (const chunk of chunks) {
+    for (const raw of String(chunk.text || '').split(/\n/)) {
+      const line = raw.trim();
+      const match = IDENTIFIER_LABEL.exec(line);
+      if (!match || isBlankIdentifierValue(match[2])) continue;
+      const normalized = `${match[1]}：${String(match[2]).trim()}`;
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
+      lines.push(normalized);
+    }
+  }
+  return lines;
+}
+
 export function retrieveFillContext(options: RetrieveFillContextOptions): { text: string; hits: RetrievedFillHit[] } {
   const item = options.item || {};
   const parents = Array.isArray(options.parents) ? options.parents : [];
@@ -397,6 +426,22 @@ export function retrieveFillContext(options: RetrieveFillContextOptions): { text
     limit: templateFill ? 6 : 5,
     minScore: 5,
   });
+
+  const identifierLines = extractProjectIdentifierLines(options.tenderMarkdown || '');
+  if (identifierLines.length) {
+    const alreadyCovered = identifierLines.every((line) => requirementHits.some((hit) => hit.quote.includes(line) || hit.quote.includes(line.split('：')[1] || '')));
+    if (!alreadyCovered) {
+      requirementHits.unshift({
+        id: 'tender-project-identifiers',
+        heading: '项目基本信息',
+        kind: 'project-info',
+        role: 'requirement',
+        quote: identifierLines.join('\n'),
+        score: 100,
+      });
+      if (requirementHits.length > 7) requirementHits.pop();
+    }
+  }
 
   if (templateFill || /项目|投标人|编号|名称/u.test(queryText)) {
     const projectHit = pickHits(

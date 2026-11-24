@@ -14,6 +14,7 @@ import type { KnowledgeBaseStore } from './store';
 import type { DocumentDto } from './store';
 import { eventBus } from '../events/bus';
 import { registerActiveExtraction, unregisterActiveExtraction } from './registry';
+import { mapWithConcurrency } from './concurrentSections';
 import {
   buildSectionItemMessages,
   buildSectionSupplementMessages,
@@ -50,6 +51,13 @@ import {
 
 const RECOVERY_MAX_ATTEMPTS = 2;
 const DEFAULT_BATCH_SIZE = 20;
+const DEFAULT_SECTION_CONCURRENCY = 4;
+
+function normalizeSectionConcurrency(config: Record<string, unknown>): number {
+  const configured = Number(config.knowledge_extraction_concurrency ?? config.concurrency_limit ?? DEFAULT_SECTION_CONCURRENCY);
+  if (!Number.isFinite(configured)) return DEFAULT_SECTION_CONCURRENCY;
+  return Math.max(1, Math.min(6, Math.floor(configured)));
+}
 
 interface KnowledgeBlockRow {
   blockId: string;
@@ -78,6 +86,21 @@ function getStepItems(step: { result: unknown } | null): Array<CandidateItem & {
 
 function hasBlockCitations(items: Array<{ block_ids?: unknown }> | null): boolean {
   return Array.isArray(items) && items.every((item) => Array.isArray(item.block_ids));
+}
+
+function readSectionCheckpoint(value: unknown, sectionCount: number): Array<CitedItem[] | null> {
+  const sections = (value as { sections?: unknown } | null)?.sections;
+  const checkpoint = Array.from({ length: sectionCount }, () => null as CitedItem[] | null);
+  if (!Array.isArray(sections)) return checkpoint;
+  for (const entry of sections) {
+    if (!entry || typeof entry !== 'object') continue;
+    const row = entry as { index?: unknown; items?: unknown };
+    const index = Number(row.index);
+    if (Number.isInteger(index) && index >= 0 && index < sectionCount && Array.isArray(row.items)) {
+      checkpoint[index] = row.items as CitedItem[];
+    }
+  }
+  return checkpoint;
 }
 
 function citedRowsFromStep(step: { result: unknown } | null): Array<CandidateItemRow & { block_ids: string[] }> {
@@ -157,17 +180,42 @@ export async function runKnowledgeExtraction(params: RunKnowledgeExtractionParam
       label: string,
       progressStart: number,
       progressEnd: number,
+      stepKey: string,
+      checkpoint: Array<CitedItem[] | null>,
     ): Promise<CitedItem[]> => {
-      const collected: CitedItem[] = [];
-      for (let index = 0; index < sections.length; index += 1) {
-        const section = sections[index];
-        const progress = progressStart + Math.round(((index + 1) / sections.length) * (progressEnd - progressStart));
-        await emitProgress(store, projectId, documentId, {
-          status: 'extracting',
-          progress,
-          message: `${label} ${index + 1}/${sections.length}：${section.title}`,
-          error: null,
+      if (!sections.length) return [];
+      const pendingSections = sections.map((section, index) => ({ section, index })).filter(({ index }) => !checkpoint[index]);
+      const concurrency = Math.min(normalizeSectionConcurrency(config), pendingSections.length);
+      let completed = checkpoint.filter(Boolean).length;
+      let progressChain = Promise.resolve();
+      await emitProgress(store, projectId, documentId, {
+        status: 'extracting',
+        progress: progressStart + Math.round((completed / sections.length) * (progressEnd - progressStart)),
+        message: `${label} ${completed}/${sections.length}`,
+        error: null,
+      });
+
+      const reportCompletion = (section: DocumentSection, index: number, items: CitedItem[] | undefined) => {
+        if (items) checkpoint[index] = items;
+        completed += 1;
+        const completedCount = completed;
+        const progress = progressStart + Math.round((completedCount / sections.length) * (progressEnd - progressStart));
+        const sectionsResult = checkpoint
+          .map((result, checkpointIndex) => result ? { index: checkpointIndex, items: result } : null)
+          .filter((result): result is { index: number; items: CitedItem[] } => result !== null);
+        progressChain = progressChain.then(async () => {
+          await store.saveDocumentStep(documentId, stepKey, { status: 'running', result: { sections: sectionsResult } });
+          await emitProgress(store, projectId, documentId, {
+            status: 'extracting',
+            progress,
+            message: `${label} ${completedCount}/${sections.length}：${section.title}`,
+            error: null,
+          });
         });
+        return progressChain;
+      };
+
+      const results = await mapWithConcurrency(pendingSections, concurrency, async ({ section }) => {
         const allowed = new Set(section.blocks.map((block) => block.id));
         const parsed = await aiService.collectJsonResponse({ ...config, __sseProjectId: projectId }, {
           messages: buildMessages(section.title, renderBlocksForPrompt(section.blocks)),
@@ -179,50 +227,65 @@ export async function runKnowledgeExtraction(params: RunKnowledgeExtractionParam
           progressLabel: label,
           logTitle: `${label}-${document.file_name}-${section.title}`,
         });
-        collected.push(...(Array.isArray(parsed?.items) ? parsed.items as CitedItem[] : []));
-      }
-      return collected;
+        return Array.isArray(parsed?.items) ? parsed.items as CitedItem[] : [];
+      }, async ({ section, index }, _pendingIndex, result) => {
+        await reportCompletion(section, index, result);
+      });
+      await progressChain;
+      results.forEach((items, index) => { checkpoint[pendingSections[index].index] = items; });
+      return checkpoint.flatMap((items) => items || []);
     };
 
     // ---- 步骤 4: extract_first_items ----
-    let firstItems = getStepItems(await store.getDocumentStep(documentId, 'extract_first_items'));
     const firstStep = await store.getDocumentStep(documentId, 'extract_first_items');
+    const firstSections = groupBlocksBySection(blocks);
+    const firstCheckpoint = readSectionCheckpoint(firstStep?.result, firstSections.length);
+    let firstItems = firstCheckpoint.some(Boolean)
+      ? firstCheckpoint.flatMap((items) => items || [])
+      : getStepItems(firstStep);
     if (stepCanReuse(firstStep, hasBlockCitations(firstItems))) {
       if (!firstStep) {
         await store.saveDocumentStep(documentId, 'extract_first_items', { status: 'success', result: { items: firstItems } });
       }
     } else {
-      await store.clearDocumentProcessingFromStep(documentId, 'extract_first_items');
+      if (!firstCheckpoint.some(Boolean)) await store.clearDocumentProcessingFromStep(documentId, 'extract_first_items');
       const result = await runStep(store, documentId, 'extract_first_items', async () => ({
         items: await extractCitedSections(
-          groupBlocksBySection(blocks),
+          firstSections,
           (sectionTitle, text) => buildSectionItemMessages(document.file_name, sectionTitle, text),
           'AI 正在提取',
           35,
           50,
+          'extract_first_items',
+          firstCheckpoint,
         ),
       }));
       firstItems = result.items;
     }
 
     // ---- 步骤 5: extract_supplement_items ----
-    let supplementItems = getStepItems(await store.getDocumentStep(documentId, 'extract_supplement_items'));
     const supplementStep = await store.getDocumentStep(documentId, 'extract_supplement_items');
+    const supplementMissing = blocks.filter((block) => !(firstItems || []).some((item) => item.block_ids?.includes(block.id)));
+    const supplementSections = groupBlocksBySection(supplementMissing);
+    const supplementCheckpoint = readSectionCheckpoint(supplementStep?.result, supplementSections.length);
+    let supplementItems = supplementCheckpoint.some(Boolean)
+      ? supplementCheckpoint.flatMap((items) => items || [])
+      : getStepItems(supplementStep);
     if (stepCanReuse(supplementStep, hasBlockCitations(supplementItems))) {
       if (!supplementStep) {
         await store.saveDocumentStep(documentId, 'extract_supplement_items', { status: 'success', result: { items: supplementItems } });
       }
     } else {
-      await store.clearDocumentProcessingFromStep(documentId, 'extract_supplement_items');
-      const citedIds = new Set((firstItems || []).flatMap((item) => item.block_ids || []));
-      const missing = blocks.filter((block) => !citedIds.has(block.id));
+      if (!supplementCheckpoint.some(Boolean)) await store.clearDocumentProcessingFromStep(documentId, 'extract_supplement_items');
       const result = await runStep(store, documentId, 'extract_supplement_items', async () => ({
         items: await extractCitedSections(
-          groupBlocksBySection(missing),
+          supplementSections,
           (sectionTitle, text) => buildSectionSupplementMessages(document.file_name, sectionTitle, text),
           'AI 正在补充',
           51,
           62,
+          'extract_supplement_items',
+          supplementCheckpoint,
         ),
       }));
       supplementItems = result.items;

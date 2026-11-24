@@ -7,6 +7,7 @@ import {
   createInitialSections,
   normalizeOutlineWordControlSnapshot,
   stripRepeatedChapterTitle,
+  buildContentExpansionMessages,
 } from './contentGenerationHelpers';
 
 test('counts fixed-format fill nodes as generation targets but excludes protected structure nodes', () => {
@@ -83,4 +84,23 @@ test('adds STEP03 section word requirement to chapter prompt', () => {
   assert.match(joined, /本小节目标字数约/);
   assert.match(joined, /硬性上限 2400 字/);
   assert.match(joined, /绝对不得超过上限/);
+});
+
+test('字数扩写提示包含检索依据并禁止编造无依据事实', () => {
+  const messages = buildContentExpansionMessages({
+    outlineData: { outline: [{ id: 's1', title: '质量保证措施', description: '', children: [] }] },
+    context: {
+      item: { id: 's1', title: '质量保证措施', description: '响应质保要求' },
+      parentChapters: [],
+      siblingChapters: [],
+      content: '验收合格后提供质保。',
+    } as any,
+    currentContent: '验收合格后提供质保。',
+    currentWords: 10,
+    targetWords: 40,
+    evidenceText: '质量保证期为验收合格后 36 个月。',
+  });
+  const joined = messages.map((message) => message.content).join('\n');
+  assert.match(joined, /验收合格后 36 个月/);
+  assert.match(joined, /不得编造授权代表/);
 });

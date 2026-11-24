@@ -154,31 +154,70 @@ function stripHeadingMarks(line: string): string {
 }
 
 function isTocLine(line: string): boolean {
-  return /[\.．]{3,}|…{2,}/u.test(line) && /\d+\s*$/.test(line);
+  return /[\.．]{3,}|…{2,}/u.test(line) && /(?:\d+|[Xx×])\s*$/.test(line);
 }
 
-function isReasonableTitle(title: string): boolean {
+function looksLikeBidFormTitle(title: string): boolean {
+  return /格式|声明函|证明书|证明文件|一览表|偏离表|报价表|委托书|协议|承诺书|索引表|附件|投标函|身份证明/u.test(cleanString(title));
+}
+
+function isMarkdownHeadingLine(line: string): boolean {
+  return /^\s{0,3}#{1,6}\s+\S/.test(line);
+}
+
+function isInstructionalCompileNote(title: string): boolean {
   const text = cleanString(title);
-  if (!text || text.length > 40) return false;
+  return /^(?:投标人)?编制(?:文件)?须知$/.test(text)
+    || /^(?:填写|格式|使用)说明$/.test(text)
+    || /^编制要求$/.test(text);
+}
+
+function isPlaceholderHeading(title: string): boolean {
+  const text = cleanString(title);
+  if (/[：:]$/.test(text)) return true;
+  return /^[(（][^)）]{1,40}[)）]$/.test(text) && /名称|日期|地址|电话/.test(text);
+}
+
+function stripFormatQualifier(title: string): string {
+  return cleanString(title)
+    .replace(/[（(]实质性格式[)）]/gu, '')
+    .replace(/[（(]格式[)）]\s*$/u, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isReasonableTitle(title: string, options?: { allowLonger?: boolean }): boolean {
+  const text = cleanString(title);
+  const maxLength = options?.allowLonger ? 80 : 40;
+  if (!text || text.length > maxLength) return false;
   if (/[，。；;]/u.test(text)) return false;
   if (/应当|必须|不得|承诺将|及时上报/u.test(text)) return false;
   if (/^(公开|正本|副本|特别提示)/u.test(text)) return false;
+  if (isInstructionalCompileNote(text) || isPlaceholderHeading(text)) return false;
   return true;
 }
 
-function matchFormatSectionStart(line: string): { title: string; chapterParts: number[] } | null {
+type FormatNumberingStyle = 'dotted' | 'chinese' | 'plain';
+
+function matchFormatSectionStart(line: string): { title: string; chapterParts: number[]; numbering: FormatNumberingStyle } | null {
   if (isTocLine(line)) return null;
   const text = stripHeadingMarks(line);
   if (!FORMAT_SECTION_TITLE.test(text) || text.length > 40) return null;
   let chapterParts: number[] = [];
+  let numbering: FormatNumberingStyle = 'plain';
   const dotted = /^(\d+(?:\.\d+)*)\s+/u.exec(text);
   const cnChapter = /第([零〇一二三四五六七八九十百千\d]+)[章节篇]/u.exec(text);
-  if (dotted) chapterParts = dotted[1].split('.').map(Number);
-  else if (cnChapter) {
+  if (dotted) {
+    chapterParts = dotted[1].split('.').map(Number);
+    numbering = 'dotted';
+  } else if (cnChapter) {
     const chapter = chineseNumeralToNumber(cnChapter[1]);
-    if (chapter > 0) chapterParts = [chapter];
+    if (chapter > 0) {
+      chapterParts = [chapter];
+      numbering = 'chinese';
+    }
   }
-  return { title: text, chapterParts };
+  return { title: text, chapterParts, numbering };
 }
 
 function isNextChapter(line: string, formatChapter: number[]): boolean {
@@ -190,10 +229,16 @@ function isNextChapter(line: string, formatChapter: number[]): boolean {
     const value = chineseNumeralToNumber(cn[1]);
     return value > 0 && value !== formatChapter[0];
   }
-  const dotted = /^(?:#{1,6}\s+)?(\d+)(?:\.\d+)*\s+\S/u.exec(trimmed);
+  const dotted = /^(?:#{1,6}\s+)?(\d+)(?:\.\d+)*[、.．]?\s+(\S.*)$/u.exec(trimmed);
   if (!dotted) return false;
-  const parts = (dotted[0].match(/(\d+(?:\.\d+)*)/)?.[1] || '').split('.').map(Number);
-  return parts.length === 1 && parts[0] !== formatChapter[0] && isReasonableTitle(text.replace(/^\d+(?:\.\d+)*\s+/, ''));
+  const parts = (dotted[1] || '').split('.').map(Number);
+  const title = cleanString(dotted[2] || text);
+  // A later “1. 条目” inside the format chapter is not a new chapter.
+  // Form titles such as “8 投标人……声明函” are official entries, not chapter 8.
+  return parts.length === 1
+    && parts[0] === formatChapter[0] + 1
+    && isReasonableTitle(title, { allowLonger: isMarkdownHeadingLine(trimmed) })
+    && !looksLikeBidFormTitle(title);
 }
 
 interface RawHeading {
@@ -204,14 +249,21 @@ interface RawHeading {
   procedural: boolean;
 }
 
-function parseBodyHeading(line: string, chapterParts: number[]): RawHeading | null {
+function allowEnumeratedChinese(line: string, numbering: FormatNumberingStyle): boolean {
+  // In a dotted chapter such as “7 投标文件格式”, unhashed “六、…” is usually
+  // body text. Markdown headings and 第X章 / unnumbered chapters may use 一、.
+  return numbering !== 'dotted' || isMarkdownHeadingLine(line);
+}
+
+function parseBodyHeading(line: string, chapterParts: number[], numbering: FormatNumberingStyle = 'plain'): RawHeading | null {
   if (isTocLine(line)) return null;
   const trimmed = line.trim();
+  const allowLonger = isMarkdownHeadingLine(line);
   const dotted = /^(?:#{1,6}\s+)?(\d+(?:\.\d+)+)\s+(\S.*)$/u.exec(trimmed);
   if (dotted) {
     const numberParts = dotted[1].split('.').map(Number);
     const title = cleanString(dotted[2]);
-    if (!isReasonableTitle(title)) return null;
+    if (!isReasonableTitle(title, { allowLonger })) return null;
     if (chapterParts.length && numberParts[0] !== chapterParts[0]) return null;
     const depth = Math.max(1, numberParts.length - chapterParts.length);
     return {
@@ -222,12 +274,25 @@ function parseBodyHeading(line: string, chapterParts: number[]): RawHeading | nu
       procedural: isProceduralFormatTitle(title) || isProceduralFormatTitle(`${dotted[1]} ${title}`),
     };
   }
-  // Inside a dotted-number chapter such as “7 投标文件格式”, “六、…” is almost
-  // always body text (e.g. a confidentiality clause), not a directory entry.
-  const cnMajor = chapterParts.length ? null : /^(?:#{1,6}\s+)?([一二三四五六七八九十]+)、\s*(\S.*)$/u.exec(trimmed);
+  const formatLabel = /^(?:#{1,6}\s+)?格式\s*([一二三四五六七八九十百千\d]+)\s*[:：、.．]?\s*(\S.*)$/u.exec(trimmed);
+  if (formatLabel) {
+    const title = stripFormatQualifier(formatLabel[2]);
+    if (!isReasonableTitle(title, { allowLonger: true })) return null;
+    const index = chineseNumeralToNumber(formatLabel[1]);
+    return {
+      title,
+      number: `格式${formatLabel[1]}`,
+      numberParts: index > 0 ? [...chapterParts, index] : [...chapterParts],
+      depth: 1,
+      procedural: isProceduralFormatTitle(title),
+    };
+  }
+  const cnMajor = allowEnumeratedChinese(trimmed, numbering)
+    ? /^(?:#{1,6}\s+)?([一二三四五六七八九十]+)、\s*(\S.*)$/u.exec(trimmed)
+    : null;
   if (cnMajor) {
-    const title = cleanString(cnMajor[2]);
-    if (!isReasonableTitle(title)) return null;
+    const title = stripFormatQualifier(cnMajor[2]);
+    if (!isReasonableTitle(title, { allowLonger })) return null;
     const index = chineseNumeralToNumber(cnMajor[1]);
     return {
       title,
@@ -237,10 +302,12 @@ function parseBodyHeading(line: string, chapterParts: number[]): RawHeading | nu
       procedural: isProceduralFormatTitle(title),
     };
   }
-  const cnMinor = chapterParts.length ? null : /^(?:#{1,6}\s+)?[（(]([一二三四五六七八九十]+)[)）]\s*(\S.*)$/u.exec(trimmed);
+  const cnMinor = allowEnumeratedChinese(trimmed, numbering)
+    ? /^(?:#{1,6}\s+)?[（(]([一二三四五六七八九十]+)[)）]\s*(\S.*)$/u.exec(trimmed)
+    : null;
   if (cnMinor) {
-    const title = cleanString(cnMinor[2]);
-    if (!isReasonableTitle(title)) return null;
+    const title = stripFormatQualifier(cnMinor[2]);
+    if (!isReasonableTitle(title, { allowLonger })) return null;
     const index = chineseNumeralToNumber(cnMinor[1]);
     return {
       title,
@@ -250,10 +317,27 @@ function parseBodyHeading(line: string, chapterParts: number[]): RawHeading | nu
       procedural: isProceduralFormatTitle(title),
     };
   }
+  const numericItem = allowEnumeratedChinese(trimmed, numbering)
+    ? /^(?:#{1,6}\s+)?(\d+)\s*[、.．]\s*(\S.*)$/u.exec(trimmed)
+      || (isMarkdownHeadingLine(trimmed) ? /^(?:#{1,6}\s+)?(\d+)\s+(\S.*)$/u.exec(trimmed) : null)
+    : null;
+  if (numericItem) {
+    const title = stripFormatQualifier(numericItem[2]);
+    if (!isReasonableTitle(title, { allowLonger: true })) return null;
+    if (FORMAT_SECTION_TITLE.test(title)) return null;
+    const index = Number(numericItem[1]);
+    return {
+      title,
+      number: numericItem[1],
+      numberParts: [...chapterParts, 0, index],
+      depth: 3,
+      procedural: isProceduralFormatTitle(title),
+    };
+  }
   const namedAttachment = /^(?:#{1,6}\s+)?(.{1,20}附件)\s*(\d+)\s+(\S.*)$/u.exec(trimmed);
   if (namedAttachment) {
     const title = cleanString(namedAttachment[3]);
-    if (!isReasonableTitle(title)) return null;
+    if (!isReasonableTitle(title, { allowLonger })) return null;
     return {
       title,
       number: `${namedAttachment[1]}${namedAttachment[2]}`,
@@ -263,6 +347,26 @@ function parseBodyHeading(line: string, chapterParts: number[]): RawHeading | nu
     };
   }
   return null;
+}
+
+function isInnerFormTitleRepeat(previous: RawHeading, current: RawHeading): boolean {
+  const previousIsFormatLabel = previous.number.startsWith('格式') || /格式$/u.test(normalizeOutlineTitle(previous.title));
+  if (!previousIsFormatLabel) return false;
+  if (/^\d+(?:\.\d+)+$/.test(current.number) || current.number.startsWith('格式')) return false;
+  const previousCore = normalizeOutlineTitle(previous.title.replace(/格式$/u, ''));
+  const currentCore = normalizeOutlineTitle(current.title.replace(/格式$/u, ''));
+  if (!previousCore || !currentCore) return false;
+  return previousCore === currentCore || previousCore.includes(currentCore) || currentCore.includes(previousCore);
+}
+
+function dropInnerFormTitleRepeats(headings: RawHeading[]): RawHeading[] {
+  const output: RawHeading[] = [];
+  for (const heading of headings) {
+    const previous = output[output.length - 1];
+    if (previous && isInnerFormTitleRepeat(previous, heading)) continue;
+    output.push(heading);
+  }
+  return output;
 }
 
 function headingLooksLikeOtherBucket(title: string): boolean {
@@ -303,34 +407,43 @@ function buildHeadingTree(rawHeadings: RawHeading[]): OfficialFormatHeading[] {
   return filterProceduralTree(roots);
 }
 
-function countUsefulHeadings(markdownLines: string[], start: number, chapterParts: number[]): number {
+function countUsefulHeadings(markdownLines: string[], start: number, chapterParts: number[], numbering: FormatNumberingStyle = 'plain'): number {
   let count = 0;
   for (let index = start + 1; index < markdownLines.length; index += 1) {
     if (isNextChapter(markdownLines[index], chapterParts)) break;
-    if (parseBodyHeading(markdownLines[index], chapterParts)) count += 1;
+    if (parseBodyHeading(markdownLines[index], chapterParts, numbering)) count += 1;
   }
   return count;
 }
 
 export function extractOfficialBidFormatHeadings(tenderMarkdown: string): OfficialFormatHeading[] {
   const lines = String(tenderMarkdown || '').split(/\r?\n/);
-  const candidates: Array<{ lineIndex: number; chapterParts: number[]; score: number }> = [];
+  const candidates: Array<{ lineIndex: number; chapterParts: number[]; numbering: FormatNumberingStyle; score: number }> = [];
   lines.forEach((line, lineIndex) => {
     const start = matchFormatSectionStart(line);
     if (!start) return;
-    const score = countUsefulHeadings(lines, lineIndex, start.chapterParts);
-    if (score > 0) candidates.push({ lineIndex, chapterParts: start.chapterParts, score });
+    const score = countUsefulHeadings(lines, lineIndex, start.chapterParts, start.numbering);
+    if (score > 0) candidates.push({ lineIndex, chapterParts: start.chapterParts, numbering: start.numbering, score });
   });
   if (!candidates.length) return [];
-  candidates.sort((a, b) => b.score - a.score || b.lineIndex - a.lineIndex);
+  const isChapterLevel = (candidate: { numbering: FormatNumberingStyle; chapterParts: number[] }): boolean => (
+    candidate.numbering === 'chinese'
+    || candidate.numbering === 'plain'
+    || candidate.chapterParts.length === 1
+  );
+  candidates.sort((a, b) => {
+    const chapterDelta = Number(isChapterLevel(b)) - Number(isChapterLevel(a));
+    if (chapterDelta) return chapterDelta;
+    return b.score - a.score || b.lineIndex - a.lineIndex;
+  });
   const selected = candidates[0];
   const rawHeadings: RawHeading[] = [];
   for (let index = selected.lineIndex + 1; index < lines.length; index += 1) {
     if (isNextChapter(lines[index], selected.chapterParts)) break;
-    const heading = parseBodyHeading(lines[index], selected.chapterParts);
+    const heading = parseBodyHeading(lines[index], selected.chapterParts, selected.numbering);
     if (heading) rawHeadings.push(heading);
   }
-  return buildHeadingTree(rawHeadings);
+  return buildHeadingTree(dropInnerFormTitleRepeats(rawHeadings));
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
