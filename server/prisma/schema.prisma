@@ -314,6 +314,7 @@ model TechnicalPlanOutlineNode {
   contentMode            String @default("ai-generate")
   contentModeNote        String?
   hiddenFromOutline      Boolean @default(false)
+  formatMetadataJson     Json?
   createdAt              String
   updatedAt              String
 

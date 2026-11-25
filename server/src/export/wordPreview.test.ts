@@ -7,7 +7,7 @@ import { Document, Packer, Paragraph, Table, TableCell, TableRow } from 'docx';
 import AdmZip from 'adm-zip';
 import { compileAutoDocxTemplate, inspectDocxTemplate, patchCompiledDocx } from '../bid-document/docxCompiler';
 import { mergeOutlineWithSectionContent, resolveGeneratedAllowedTitles } from './outlineContent';
-import { loadWordPreview, resolveExportDocument, saveWordPreview } from './wordPreviewStore';
+import { isWordPreviewCurrent, loadWordPreview, resolveExportDocument, saveWordPreview } from './wordPreviewStore';
 
 async function officialTemplate(): Promise<Buffer> {
   return Packer.toBuffer(new Document({
@@ -60,11 +60,14 @@ test('preview compile+store, patch/save, and export uses the saved preview', asy
       filledFixedCount: compiled.filledFixedCount || 0,
       warnings: ['仍有栏位需手工补全'],
       usedOfficialTemplate: true,
+      sourceFingerprint: 'revision-a',
     }, dataDir);
     assert.equal(meta.hasEdits, false);
     const loaded = await loadWordPreview(9001, dataDir);
     assert.ok(loaded);
     assert.equal(loaded?.meta.filename, filename);
+    assert.equal(isWordPreviewCurrent(loaded, 'revision-a'), true);
+    assert.equal(isWordPreviewCurrent(loaded, 'revision-b'), false);
     assert.match(new AdmZip(loaded!.buffer).getEntry('word/document.xml')!.getData().toString('utf8'), /正文第一节内容/);
 
     const inspection = inspectDocxTemplate(loaded!.buffer);
@@ -93,6 +96,7 @@ test('preview compile+store, patch/save, and export uses the saved preview', asy
     assert.equal(exported.usedSavedPreview, true);
     assert.equal(exported.filename, filename);
     assert.equal(exported.buffer.compare(reloaded!.buffer), 0);
+    assert.equal(isWordPreviewCurrent(reloaded, 'revision-b'), false);
   } finally {
     await rm(dataDir, { recursive: true, force: true });
   }

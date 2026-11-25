@@ -1,6 +1,6 @@
 // 导出格式纯工具与类型（移植自 client/electron/services/exportService.cjs 的常量与无副作用函数）。
 import type { AlignmentType } from 'docx';
-import { isContentGenerationTarget as isGenerationTarget } from '../tasks/utils/contentGenerationHelpers';
+import { collectContentGenerationLeaves, collectLeafItems } from '../../../shared/outlineContract.mjs';
 // docx 耦合的常量（如 ORDERED_LIST_WORD_STYLES 引用 LevelFormat）放在 docxBuilder.ts。
 
 // ── 中文字号 → half-pt（docx size 单位是 half-point）────────────────────────
@@ -146,8 +146,10 @@ export interface OutlineItemLike {
   contentMode?: string;
   contentModeNote?: string;
   hiddenFromOutline?: boolean;
+  templateFillKind?: string;
+  sourceNumber?: string;
+  sourceTemplate?: { kind: 'extracted-markdown'; body: string };
   children?: OutlineItemLike[];
-  [key: string]: unknown;
 }
 
 export interface ExportContentSectionLike {
@@ -165,34 +167,16 @@ export interface ExportReadiness {
   incompleteIds: string[];
 }
 
-function isContentGenerationTarget(item: OutlineItemLike): boolean {
-  return isGenerationTarget(item);
-}
-
 export function checkExportReadiness(
   outline: OutlineItemLike[] | null | undefined,
   sections: ExportContentSections | null | undefined,
   taskStatus?: string,
 ): ExportReadiness {
-  const leaves: OutlineItemLike[] = [];
-  const visit = (items: OutlineItemLike[]) => {
-    for (const item of items) {
-      if (Array.isArray(item.children) && item.children.length) visit(item.children);
-      else leaves.push(item);
-    }
-  };
-  visit(Array.isArray(outline) ? outline : []);
+  const leaves = collectLeafItems(Array.isArray(outline) ? outline : []);
   if (!leaves.length) {
     return { allowed: false, reason: 'no_outline', generatedCount: 0, requiredCount: 0, incompleteIds: [] };
   }
-  const eligible = leaves.filter(isContentGenerationTarget);
-  // Keep exports from legacy projects aligned with the content-generation
-  // fallback when contentMode was not persisted on the outline.
-  const required = eligible.length
-    ? eligible
-    : leaves.some((item) => item.contentMode === undefined || item.contentMode === null)
-      ? leaves.filter((item) => item.hiddenFromOutline !== true && !/^format-part-\d+-(?:field|table)-\d+$/u.test(String(item.id || '').trim()))
-      : [];
+  const required = collectContentGenerationLeaves(outline || []);
   const incompleteIds = required
     .filter((item) => {
       const section = sections?.[item.id];

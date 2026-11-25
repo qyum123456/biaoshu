@@ -2,8 +2,131 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runContentGenerationTask } from './content-generation';
 import { countContentWords } from '../utils/contentGenerationHelpers';
+import fs from 'node:fs/promises';
+import AdmZip from 'adm-zip';
+import { load } from 'cheerio';
+import { runOutlineGenerationTask } from './outline-generation';
+import { collectVisibleOutlineTitles } from '../utils/outlineFormatLock';
+import { memoryStore } from '../../technical-plan/testSupport/memoryStore';
+import { buildDocxResult } from '../../export/docxBuilder';
+import { checkExportReadiness } from '../../export/format';
+import { outlineSignature } from '../../../../shared/outlineContract.mjs';
 
-async function generate(options: { count?: number; outline?: any[]; snapshot?: any; content?: string; outlineContent?: string; emptyFirst?: boolean; payload?: any; existing?: string; failChat?: boolean; failSectionIds?: string[]; oversizedShrink?: boolean; paused?: () => boolean; onChat?: () => void; onRequest?: (request: any) => void; noGlobalFacts?: boolean; mode?: 'pi-agent' | 'legacy-llm'; agentService?: any; isModelConfigured?: () => boolean; tenderMarkdown?: string; } = {}) {
+test('真实测试4原稿：目录生成→持久化→两种正文生成→重载→Word 的标题逐项一致', async () => {
+  const source = await fs.readFile(new URL('../../technical-plan/fixtures/test4-format.md', import.meta.url), 'utf8');
+  const expected = JSON.parse(await fs.readFile(new URL('../../technical-plan/fixtures/test4-outline.json', import.meta.url), 'utf8'));
+  let state: any = { workflowKind: 'technical-plan' };
+  await runOutlineGenerationTask({
+    projectId: 1, payload: {},
+    prisma: { bidDocument: { findMany: async () => [] } },
+    aiService: { collectJsonResponse: async () => { throw new Error('已有原稿目录不能再调用模型重建'); } },
+    workspaceStore: { loadTechnicalPlan: async () => state, readTenderMarkdown: async () => source,
+      updateTechnicalPlan: async (patch: any) => (state = { ...state, ...patch }) },
+    updateTask: async (patch: any) => patch,
+  } as any);
+  assert.equal(state.outlineMode, 'format-locked');
+  assert.deepEqual(collectVisibleOutlineTitles(state.outlineData.outline), expected);
+  const store = memoryStore();
+  const initial = await store.updateTechnicalPlan(1, { outlineMode: state.outlineMode, outlineData: state.outlineData });
+  assert.equal(initial.outlineMode, 'format-locked');
+  const signature = outlineSignature(initial.outlineData!.outline);
+  for (const mode of ['legacy-llm', 'pi-agent'] as const) {
+    // Simulate the model boundary only; use the real runner, persistence and compiler.
+    const generated = await generate({ outline: structuredClone(initial.outlineData!.outline), mode,
+      content: '正文内容。\n\n## 内部说明\n\n不得新增正式目录节点。',
+      isModelConfigured: () => true,
+      agentService: { runTask: async (payload: any) => ({ success: true, output_content: payload.output_file === 'form-values.json' || payload.files?.some((file: any) => file.path === 'form-values.json') ? '{"fills":[]}' : '正文内容。\n\n## 内部说明\n\n不得新增正式目录节点。' }) },
+    });
+    assert.equal(generated.task.status, 'success');
+    assert.match(generated.state.contentGenerationSections['format-part-1'].content, /七、一旦我方被确定为中标供应商/);
+    assert.match(generated.state.contentGenerationSections['format-part-2'].content, /rowspan="5"/);
+    await store.updateTechnicalPlan(1, { outlineData: generated.state.outlineData, contentGenerationSections: generated.state.contentGenerationSections });
+    const reloaded = await store.loadTechnicalPlan(1);
+    assert.equal(outlineSignature(reloaded.outlineData!.outline), signature);
+    assert.equal(checkExportReadiness(reloaded.outlineData!.outline, reloaded.contentGenerationSections, 'success').allowed, true);
+    const { buffer } = await buildDocxResult({ outline: reloaded.outlineData!.outline });
+    const $ = load(new AdmZip(buffer).readAsText('word/document.xml'), { xml: true });
+    const headings = $('w\\:p').toArray().flatMap(p => {
+      const style = $(p).find('w\\:pStyle').attr('w:val') || '';
+      const match = /^Heading(\d+)$/.exec(style);
+      return match ? [{ depth: Number(match[1]), title: $(p).find('w\\:t').toArray().map(t => $(t).text()).join('').replace(/^(?:\d+(?:\.\d+)*[、.．]?\s+|[一二三四五六七八九十]+、\s*|（[一二三四五六七八九十]+）\s*)/, '') }] : [];
+    });
+    assert.deepEqual(headings, expected);
+  }
+});
+
+test('Pi Agent honors selected knowledge items', async () => {
+  const payloads: any[] = [];
+  const result = await generate({
+    count: 1,
+    mode: 'pi-agent',
+    isModelConfigured: () => true,
+    payload: {
+      referenceKnowledgeDocumentIds: ['doc-a'],
+      referenceKnowledgeItemIds: ['doc-a::item-1'],
+    },
+    knowledgeBaseService: {
+      async getOutlineReferences() {
+        return { items: [
+          { id: 'doc-a::item-1', title: '\u9009\u4e2d\u8d44\u6599', resume: '\u9009\u4e2d\u8d44\u6599' },
+          { id: 'doc-a::item-2', title: '\u672a\u9009\u8d44\u6599', resume: '\u672a\u9009\u8d44\u6599' },
+        ] };
+      },
+      async readItems() {
+        return [
+          { id: 'item-1', title: '\u9009\u4e2d\u8d44\u6599', resume: '\u9009\u4e2d\u8d44\u6599', content: '\u9009\u4e2d\u8d44\u6599\u6b63\u6587' },
+          { id: 'item-2', title: '\u672a\u9009\u8d44\u6599', resume: '\u672a\u9009\u8d44\u6599', content: '\u672a\u9009\u8d44\u6599\u6b63\u6587' },
+        ];
+      },
+    },
+    agentService: {
+      async runTask(payload: any) {
+        payloads.push(payload);
+        const evidence = String((payload.files || []).find((file: any) => file.path === 'evidence.md')?.content || '');
+        assert.match(evidence, /\u9009\u4e2d\u8d44\u6599\u6b63\u6587/);
+        assert.doesNotMatch(evidence, /\u672a\u9009\u8d44\u6599\u6b63\u6587/);
+        return { success: true, output_content: '\u5df2\u6309\u9009\u4e2d\u8d44\u6599\u751f\u6210' };
+      },
+    },
+  });
+  assert.equal(result.task.status, 'success');
+  assert.equal(payloads.length, 1);
+});
+
+test('最终正文落库失败不能提前广播完成', async () => {
+  const updates: any[] = [];
+  await assert.rejects(generate({ count: 1, failFinalSave: true, onTaskUpdate: patch => updates.push(patch) }), /simulated final save failure/);
+  assert.ok(updates.every(update => update.status !== 'success'));
+});
+
+test('固定原稿作为一个完整表单生成，两种模式均引用所选知识库且不改写条款', async () => {
+  const source = '我方承担全部责任。\n投标人名称：____\n<table><tr><td>固定条款</td><td></td></tr></table>';
+  const fills = { fills: [{ slotId: 'fill-1', value: '示例公司', evidence: '投标人名称：示例公司' }] };
+  for (const mode of ['legacy-llm', 'pi-agent'] as const) {
+    let checkedEvidence = false;
+    const check = (text: string) => { assert.match(text, /示例公司/); assert.doesNotMatch(text, /未选择公司/); checkedEvidence = true; };
+    const result = await generate({ mode, formFills: fills, isModelConfigured: () => true,
+      outline: [{ id: 'form', title: '投标函', contentMode: 'template-fill', sourceTemplate: { kind: 'extracted-markdown', body: source }, children: [
+        { id: 'hidden-field', title: '公司', hiddenFromOutline: true, contentMode: 'template-fill' },
+      ] }],
+      payload: { referenceKnowledgeDocumentIds: ['doc-a'], referenceKnowledgeItemIds: ['doc-a::selected'] },
+      knowledgeBaseService: {
+        getOutlineReferences: async () => ({ items: [{ id: 'doc-a::selected', title: '投标函 投标人名称', resume: '投标人名称：示例公司' }, { id: 'doc-a::other', title: '投标函', resume: '未选择公司' }] }),
+        readItems: async () => [{ id: 'selected', title: '投标函 投标人名称', content: '投标人名称：示例公司' }, { id: 'other', title: '投标函', content: '未选择公司' }],
+      },
+      onRequest: request => { if (request.logTitle.startsWith('固定表单填写')) check(JSON.stringify(request.messages)); },
+      agentService: { runTask: async (payload: any) => { check(payload.files.find((file: any) => file.path === 'evidence.md').content); return { success: true, output_content: JSON.stringify(fills) }; } },
+    });
+    assert.equal(result.task.status, 'success');
+    assert.equal(checkedEvidence, true);
+    assert.equal(result.state.contentGenerationSections.form.content, source.replace('____', '示例公司').replace('<td></td>', '<td>待补充</td>'));
+    assert.equal(result.state.contentGenerationSections['hidden-field'], undefined);
+    assert.ok(result.sectionEvents.some(event => event.id === 'form' && event.status === 'running'));
+    assert.equal(result.task.stats.content.current_words, 0);
+  }
+});
+
+async function generate(options: { formFills?: unknown; failFinalSave?: boolean; onTaskUpdate?: (patch: any) => void; count?: number; outline?: any[]; snapshot?: any; content?: string; outlineContent?: string; emptyFirst?: boolean; payload?: any; existing?: string; failChat?: boolean; failSectionIds?: string[]; oversizedShrink?: boolean; paused?: () => boolean; onChat?: () => void; onRequest?: (request: any) => void; noGlobalFacts?: boolean; mode?: 'pi-agent' | 'legacy-llm'; agentService?: any; knowledgeBaseService?: any; isModelConfigured?: () => boolean; tenderMarkdown?: string; expansionPatch?: (target: number, current: string, attempt: number) => any; tableCleanupReplacements?: Array<{ table_id: string; replacement_text: string }>; } = {}) {
   let state: any = {
     outlineData: { outline: options.outline || Array.from({ length: options.count || 2 }, (_, i) => ({ id: `s${i}`, title: `服务${i}`, description: '服务安排', ...(options.outlineContent ? { content: options.outlineContent } : {}) })) },
     projectOverview: '招标项目概述：物业服务项目',
@@ -20,7 +143,10 @@ async function generate(options: { count?: number; outline?: any[]; snapshot?: a
   let chatCalls = 0;
   let activeAdjustments = 0;
   let peakAdjustments = 0;
+  let expansionAttempts = 0;
   const taskUpdates: any[] = [];
+  const outlineSnapshots: any[] = [];
+  const sectionEvents: any[] = [];
   await runContentGenerationTask({
     projectId: 1, payload: options.payload || {}, previousState: state,
     prisma: { project: { findUnique: async () => ({}) } },
@@ -45,35 +171,113 @@ async function generate(options: { count?: number; outline?: any[]; snapshot?: a
         requests.push(request);
         options.onRequest?.(request);
         if (request.logTitle.includes('编排')) return request.normalizer({});
-        if (request.logTitle.includes('精简') || request.logTitle.startsWith('正文扩写')) {
+        if (request.logTitle.startsWith('固定表单填写-')) return request.normalizer(options.formFills || { fills: [] });
+        if (request.logTitle.includes('去表格')) {
+          if (!options.tableCleanupReplacements) throw new Error(`unexpected request: ${request.logTitle}`);
+          return request.normalizer({ replacements: options.tableCleanupReplacements });
+        }
+        if (request.logTitle.includes('精简') || request.logTitle.includes('扩写')) {
           activeAdjustments++;
           peakAdjustments = Math.max(peakAdjustments, activeAdjustments);
           await new Promise<void>((resolve) => setImmediate(resolve));
           activeAdjustments--;
           const text = request.messages.map((m: any) => m.content).join('\n');
           const current = request.messages.find((m: any) => m.content.startsWith('当前章节原正文：')).content.split('\n').slice(1).join('\n');
-          const target = Number(text.match(/(?:接近或不超过：|目标及硬性上限：)(\d+)/)?.[1] || 1);
-          return { operation: 'replace', target_text: current, content: '文'.repeat(Math.max(1, target)) };
+          const target = Number(text.match(/(?:接近或不超过：|建议目标：)(\d+)/)?.[1] || 1);
+          expansionAttempts++;
+          const patch = options.expansionPatch?.(target, current, expansionAttempts) || {
+            operation: 'insert', anchor: 'end', target_text: '',
+            content: String.fromCharCode(0x4f00 + expansionAttempts).repeat(Math.max(1, target - countContentWords(current))),
+          };
+          request.validator(patch);
+          return patch;
         }
         throw new Error(`unexpected request: ${request.logTitle}`);
       },
     },
     workspaceStore: {
       loadTechnicalPlan: async () => state,
-      updateTechnicalPlan: async (patch: any) => (state = { ...state, ...patch }),
+      updateTechnicalPlan: async (patch: any) => {
+        if (options.failFinalSave && patch.contentGenerationTask?.status === 'success') throw new Error('simulated final save failure');
+        if (patch.outlineData) outlineSnapshots.push(structuredClone(patch.outlineData.outline));
+        return (state = { ...state, ...patch });
+      },
       persistContentGenerationSnapshot: async () => {},
       readTenderMarkdown: async () => options.tenderMarkdown || '',
     },
+    knowledgeBaseService: options.knowledgeBaseService,
     agentService: options.agentService,
     isModelConfigured: options.isModelConfigured,
     taskControl: { isPauseRequested: options.paused || (() => false) },
-    updateTask: async (patch: any) => {
+    updateTask: async (patch: any, _state?: any, event?: any) => {
+      if (event?.outlineData) outlineSnapshots.push(structuredClone(event.outlineData.outline));
+      if (event?.contentSection) sectionEvents.push(structuredClone(event.contentSection));
+      options.onTaskUpdate?.(patch);
       taskUpdates.push(JSON.parse(JSON.stringify(patch)));
       return (task = { ...task, ...patch });
     },
   } as any);
-  return { state, task, requests, chatCalls, peakAdjustments, taskUpdates };
+  return { state, task, requests, chatCalls, peakAdjustments, taskUpdates, outlineSnapshots, sectionEvents };
 }
+
+test('generation and regeneration preserve the saved outline in every progress snapshot', async () => {
+  const outline = [{ id: 'format-part-1', title: '技术文件', contentMode: 'other', children: [
+    { id: 'format-part-1-node-1', title: '实施方案', contentMode: 'ai-generate', children: [
+      { id: 'format-part-1-node-1-node-1', title: '人员安排', contentMode: 'ai-generate' },
+    ] },
+    { id: 'format-part-1-node-2', title: '应急预案', contentMode: 'ai-generate' },
+    { id: 'format-part-1-field-1', title: '企业名称', contentMode: 'template-fill', hiddenFromOutline: true },
+  ] }];
+  const shape = (items: any[]): any[] => items.map(({ id, title, children, hiddenFromOutline, contentMode }) => ({
+    id, title, contentMode, hiddenFromOutline: hiddenFromOutline === true, children: shape(children || []),
+  }));
+  for (const mode of ['legacy-llm', 'pi-agent'] as const) {
+    for (const regenerate of [false, true]) {
+      const { state, task, outlineSnapshots, sectionEvents } = await generate({
+        outline: structuredClone(outline), mode, payload: { regenerate },
+        isModelConfigured: () => true,
+        agentService: { runTask: async () => ({ success: true, output_content: '我方落实服务安排。' }) },
+      });
+      assert.equal(task.status, 'success');
+      assert.ok(outlineSnapshots.length > 0);
+      for (const snapshot of [...outlineSnapshots, state.outlineData.outline]) {
+        assert.deepEqual(shape(snapshot), shape(outline));
+      }
+      for (const id of ['format-part-1-node-1-node-1', 'format-part-1-node-2', 'format-part-1-field-1']) {
+        assert.equal(state.contentGenerationSections[id]?.status, 'success');
+        assert.ok(sectionEvents.some(event => event.id === id && event.status === 'running'), `${id} must report running`);
+      }
+      assert.equal(state.contentGenerationSections['format-part-1-node-1'], undefined);
+    }
+  }
+});
+
+test('full generation completes every eligible leaf and persists its running-to-success lifecycle', async () => {
+  const outline = [{ id: 'format-part-1', title: '技术方案', contentMode: 'other', children: [
+    { id: 'format-part-1-node-1', title: '实施安排', contentMode: 'ai-generate' },
+    { id: 'format-part-1-node-2', title: '质量保障', contentMode: 'ai-generate' },
+    { id: 'format-part-1-field-1', title: '项目名称', contentMode: 'template-fill', hiddenFromOutline: true },
+  ] }];
+  for (const mode of ['legacy-llm', 'pi-agent'] as const) {
+    const { state, task, requests, sectionEvents } = await generate({
+      outline: structuredClone(outline), mode, snapshot: { minWords: 0 },
+      isModelConfigured: () => true,
+      agentService: { runTask: async () => ({ success: true, output_content: '我方按招标要求落实实施与质量保障。' }) },
+    });
+    assert.equal(task.status, 'success', `${mode} task should complete`);
+    assert.equal(task.progress, 100, `${mode} task should report completion`);
+    for (const id of ['format-part-1-node-1', 'format-part-1-node-2', 'format-part-1-field-1']) {
+      assert.equal(state.contentGenerationSections[id]?.status, 'success', `${mode} ${id} should persist success`);
+      assert.ok(state.contentGenerationSections[id]?.content.trim(), `${mode} ${id} should persist content`);
+      assert.ok(sectionEvents.some(event => event.id === id && event.status === 'running'), `${mode} ${id} should report running`);
+      assert.ok(sectionEvents.some(event => event.id === id && event.status === 'success'), `${mode} ${id} should report success`);
+    }
+    assert.equal(state.contentGenerationSections['format-part-1']?.status, undefined, 'parent headings are not generation targets');
+    if (mode === 'legacy-llm') assert.ok(requests.some(request => request.logTitle?.startsWith('正文生成')));
+    assert.ok(state.outlineData.outline[0].children[0].content?.trim());
+    assert.equal(state.outlineData.outline[0].children[0].children, undefined);
+  }
+});
 
 test('全文上限在未开启小节强控时仍分配到每节提示词', async () => {
   const { requests } = await generate({ snapshot: { minWords: 0, maxWords: 100, wordsPerSection: 50, forceSectionWords: false } });
@@ -95,6 +299,13 @@ test('单节重新生成替换旧正文，不累加重复内容', async () => {
   assert.equal(state.contentGenerationSections.s0.content, '全新正文');
 });
 
+test('single-section success is not reported as task failure because other sections are idle', async () => {
+  const { task, state } = await generate({ count: 2, payload: { targetItemId: 's0', regenerate: true } });
+  assert.equal(state.contentGenerationSections.s0.status, 'success');
+  assert.equal(state.contentGenerationSections.s1.status, 'idle');
+  assert.equal(task.status, 'success');
+});
+
 test('请求失败保留已有正文，认证错误不重复请求', async () => {
   const { state, task, chatCalls } = await generate({ count: 1, existing: '原有正文', failChat: true, payload: { targetItemId: 's0' } });
   assert.equal(task.status, 'error');
@@ -110,6 +321,93 @@ test('并发扩写预留全文剩余预算，达标后停止调度', async () =>
   const total = Object.values(state.contentGenerationSections).reduce((sum: number, section: any) => sum + countContentWords(section.content), 0);
   assert.equal(total, 3000);
   assert.ok(peakAdjustments > 1 && peakAdjustments <= 3, `实际并发 ${peakAdjustments}`);
+});
+
+test('Pi generation uses concurrent incremental expansion with selected knowledge and preserves the outline', async () => {
+  const previous = process.env.CONTENT_EXPANSION_CONCURRENCY;
+  process.env.CONTENT_EXPANSION_CONCURRENCY = '2';
+  try {
+    const outline = Array.from({ length: 4 }, (_, i) => ({ id: `s${i}`, title: `服务${i}`, description: '服务安排' }));
+    const result = await generate({
+      outline, existing: '原'.repeat(100), mode: 'pi-agent', isModelConfigured: () => true,
+      snapshot: { minWords: 3000, maxWords: 3200 },
+      payload: { resume: true, referenceKnowledgeDocumentIds: ['doc-a'], referenceKnowledgeItemIds: ['doc-a::item-1'] },
+      knowledgeBaseService: {
+        getOutlineReferences: async () => ({ items: [{ id: 'doc-a::item-1', title: '服务安排', resume: '服务安排' }, { id: 'doc-a::item-2', title: '服务安排', resume: '服务安排' }] }),
+        readItems: async () => [
+          { id: 'item-1', title: '服务安排', content: '服务安排依据：人员交接应建立记录。' },
+          { id: 'item-2', title: '服务安排', content: '不应引用的未选资料。' },
+        ],
+      },
+      agentService: { runTask: async () => { throw new Error('扩写不应调用串行 Agent'); } },
+    });
+    assert.equal(result.task.status, 'success');
+    assert.equal(result.peakAdjustments, 2);
+    const requests = result.requests.filter(request => request.logTitle?.includes('扩写'));
+    assert.ok(requests.length > 1);
+    for (const request of requests) {
+      const prompt = request.messages.map((message: any) => message.content).join('\n');
+      assert.match(prompt, /人员交接应建立记录/);
+      assert.doesNotMatch(prompt, /不应引用的未选资料/);
+      assert.match(prompt, /只能是 "insert"/);
+    }
+    assert.deepEqual(result.state.outlineData.outline.map(({ id, title, children }: any) => ({ id, title, children })),
+      outline.map(({ id, title }) => ({ id, title, children: undefined })));
+    for (const section of Object.values(result.state.contentGenerationSections) as any[]) {
+      assert.ok(section.content.startsWith('原'.repeat(100)));
+    }
+  } finally {
+    if (previous === undefined) delete process.env.CONTENT_EXPANSION_CONCURRENCY;
+    else process.env.CONTENT_EXPANSION_CONCURRENCY = previous;
+  }
+});
+
+test('expansion keeps an overshoot of the suggested target when hard limits allow it', async () => {
+  const result = await generate({ count: 1, existing: '原'.repeat(100), payload: { resume: true },
+    snapshot: { minWords: 150, maxWords: 180, wordsPerSection: 150, forceSectionWords: true },
+    expansionPatch: () => ({ operation: 'insert', anchor: 'end', content: '补'.repeat(60) }),
+  });
+  assert.equal(result.task.status, 'success');
+  assert.equal(countContentWords(result.state.contentGenerationSections.s0.content), 160);
+});
+
+test('concurrent expansion never persists more than the live total budget', async () => {
+  const result = await generate({ count: 4, existing: '原'.repeat(100), outlineContent: '原'.repeat(100), payload: { resume: true },
+    snapshot: { minWords: 3000, maxWords: 3050 },
+    expansionPatch: (target, current, attempt) => ({ operation: 'insert', anchor: 'end',
+      content: String.fromCharCode(0x5000 + attempt).repeat(target - countContentWords(current) + (attempt <= 3 ? 30 : 0)),
+    }),
+  });
+  assert.equal(result.task.status, 'success');
+  const total = (items: any[]): number => items.reduce((sum, item) => sum + countContentWords(item.content || '') + total(item.children || []), 0);
+  for (const snapshot of result.outlineSnapshots) assert.ok(total(snapshot) <= 3050);
+  assert.ok(total(result.state.outlineData.outline) >= 3000);
+  assert.ok(result.task.logs.some((line: string) => line.includes('超过最多字数')), JSON.stringify(result.task.logs));
+});
+
+test('pause before incremental writeback preserves the existing section and can resume', async () => {
+  let paused = false;
+  const result = await generate({ count: 1, existing: '原'.repeat(100), payload: { resume: true },
+    snapshot: { minWords: 150 }, paused: () => paused,
+    expansionPatch: () => {
+      paused = true;
+      return { operation: 'insert', anchor: 'end', content: '补'.repeat(50) };
+    },
+  });
+  assert.equal(result.task.status, 'paused');
+  assert.equal(result.state.contentGenerationSections.s0.content, '原'.repeat(100));
+  const resumed = await generate({ count: 1, existing: result.state.contentGenerationSections.s0.content,
+    payload: { resume: true }, snapshot: { minWords: 150 } });
+  assert.equal(resumed.task.status, 'success');
+});
+
+test('a section hard-limit violation keeps its original text', async () => {
+  const result = await generate({ count: 1, existing: '原'.repeat(100), payload: { resume: true },
+    snapshot: { wordsPerSection: 150, forceSectionWords: true },
+    expansionPatch: () => ({ operation: 'insert', anchor: 'end', content: '补'.repeat(81) }),
+  });
+  assert.equal(result.state.contentGenerationSections.s0.content, '原'.repeat(100));
+  assert.ok(result.task.logs.some((line: string) => line.includes('超过强控字数上限')));
 });
 
 test('有小节未生成成功时停止，不进入最低字数扩写', async () => {
@@ -190,6 +488,21 @@ test('连续空输出标记小节失败并保留旧正文', async () => {
 test('全文和小节字数配置冲突时直接提示，避免无效生成', async () => {
   await assert.rejects(generate({ snapshot: { minWords: 600, maxWords: 500 } }), /最少字数不能大于/);
   await assert.rejects(generate({ snapshot: { maxWords: 500, wordsPerSection: 400, forceSectionWords: true } }), /小节强控最低字数之和/);
+});
+
+test('旧目录中标记为 other 的固定承诺书不能参与补足全文字数', async () => {
+  const { state, requests, task } = await generate({
+    outline: [
+      { id: 'format-part-5-node-3', title: '财务会计制度承诺书', contentMode: 'other' },
+      { id: 'format-part-4-node-5', title: '服务方案', contentMode: 'ai-generate' },
+    ],
+    existing: '原有正文', payload: { resume: true }, snapshot: { minWords: 1200 },
+  });
+  assert.equal(task.status, 'success');
+  assert.equal(state.contentGenerationSections['format-part-5-node-3'].content, '原有正文');
+  const expansion = requests.filter(r => r.logTitle?.includes('扩写'));
+  assert.ok(expansion.length > 0);
+  assert.ok(expansion.every(r => !r.logTitle.includes('format-part-5-node-3')));
 });
 
 test('全文超过上限时能处理超过18个小节，不受旧的三轮六节限制', async () => {
@@ -336,4 +649,68 @@ test('小节生成失败时要带出真实原因，不能只报扩写前检查�
   assert.match(result.message, /已跳过字数扩写/);
   assert.doesNotMatch(result.message, /字数扩写前检查失败/);
   assert.doesNotMatch(result.message, /正文扩写失败/);
+});
+
+test('扩写过程按字数上报进度，未达标时不会停在 5% 占位或 100% 小节完成度', async () => {
+  const result = await generate({
+    count: 2,
+    existing: '文'.repeat(100),
+    payload: { resume: true },
+    snapshot: { minWords: 3000, maxWords: 4000 },
+  });
+  assert.equal(result.task.status, 'success');
+  const expandingUpdates = result.taskUpdates.filter((update) => update?.stats?.content?.phase === 'expanding');
+  assert.ok(expandingUpdates.length > 0, '应该上报扩写阶段进度');
+  for (const update of expandingUpdates) {
+    const words = Number(update.stats.content.current_words || 0);
+    const minimum = Number(update.stats.content.minimum_words || 0);
+    assert.ok(minimum > 0);
+    const expected = words >= minimum
+      ? (update.status === 'running' ? 99 : Math.min(100, Math.round((words / minimum) * 100)))
+      : Math.max(0, Math.min(100, Math.round((words / minimum) * 100)));
+    assert.equal(update.progress, expected, `当前 ${words}/${minimum} 字时进度应为 ${expected}，实际 ${update.progress}`);
+    if (words < minimum) {
+      assert.ok(update.progress < 100, '未达最低字数时不应把小节完成度 100% 当作扩写进度');
+    }
+  }
+});
+
+test('内容矫正开始后不再重新进入扩写，去表格后即使低于最低字数也直接结束', async () => {
+  const tableCell = '项'.repeat(80);
+  const existing = `${'服'.repeat(40)}\n\n<table><tr><td>${tableCell}</td></tr></table>`;
+  const startingWords = countContentWords(existing);
+  const replacement = '简述。';
+  const result = await generate({
+    count: 1,
+    existing,
+    payload: {
+      resume: true,
+      generationOptions: { tableRequirement: 'none', enableConsistencyAudit: false, contentGenerationMode: 'legacy-llm' },
+    },
+    snapshot: { minWords: startingWords, maxWords: startingWords + 20 },
+    tableCleanupReplacements: [{ table_id: 'T001', replacement_text: replacement }],
+  });
+  assert.equal(result.task.status, 'success');
+  assert.ok(result.requests.some((request) => String(request.logTitle || '').includes('去表格')), '应该执行内容矫正中的去表格');
+  const phases = result.taskUpdates
+    .map((update) => update?.stats?.content?.phase)
+    .filter((phase: string | undefined): phase is string => Boolean(phase));
+  const compact = phases.filter((phase: string, index: number) => index === 0 || phase !== phases[index - 1]);
+  const firstCorrection = compact.findIndex((phase: string) => ['original-auditing', 'auditing', 'table-cleaning'].includes(phase));
+  assert.ok(firstCorrection >= 0, `应该进入内容矫正，实际阶段顺序：${compact.join(' -> ')}`);
+  assert.equal(
+    compact.slice(firstCorrection).includes('expanding'),
+    false,
+    `矫正开始后不应再进入扩写，实际阶段顺序：${compact.join(' -> ')}`,
+  );
+  const firstTableClean = result.taskUpdates.findIndex((update) => update?.stats?.content?.phase === 'table-cleaning');
+  assert.ok(firstTableClean >= 0, '应该进入去表格阶段');
+  assert.equal(
+    result.taskUpdates.slice(firstTableClean).some((update) => update?.stats?.content?.phase === 'expanding'),
+    false,
+    '去表格开始后不应再把阶段切回扩写',
+  );
+  const finalWords = countContentWords(result.state.contentGenerationSections.s0.content);
+  assert.ok(finalWords < startingWords, `去表格后字数应下降，当前 ${finalWords}/${startingWords}`);
+  assert.ok(!result.state.contentGenerationSections.s0.content.includes('<table>'));
 });

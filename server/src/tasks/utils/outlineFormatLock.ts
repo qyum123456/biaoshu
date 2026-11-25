@@ -1,4 +1,6 @@
 import type { BidAnalysisStructureHint } from '../../bid-document/extraction/bidAnalysisAdapter';
+import { visibleOutlineItems } from '../../../../shared/outlineContract.mjs';
+import { sourceFormSlots } from '../../technical-plan/sourceForm';
 
 type OutlineContentMode = 'ai-generate' | 'template-fill' | 'other';
 
@@ -9,6 +11,7 @@ export interface OfficialFormatHeading {
   depth: number;
   procedural: boolean;
   children: OfficialFormatHeading[];
+  sourceMarkdown?: string;
 }
 
 interface FormatRef {
@@ -28,6 +31,7 @@ interface HintPart {
   nodes?: unknown[];
 }
 
+const FORMAT_SECTION_CORE = /^(?:投标文件格式|响应文件格式|响应文件组成及格式|投标文件组成及格式)(?:\s*[（(][^)）]{0,20}[）)])?(?:\s*(?:及附件|部分))?$/u;
 const FORMAT_SECTION_TITLE = /(?:第[零〇一二三四五六七八九十百千\d]+[章节篇]\s*)?(?:投标文件格式|响应文件格式|响应文件组成及格式|投标文件组成及格式)/u;
 const LAYOUT_NODE_KINDS = new Set(['cover', 'toc', 'signature', 'seal', 'page_break', 'section_break']);
 
@@ -37,6 +41,7 @@ function cleanString(value: unknown): string {
 
 export function normalizeOutlineTitle(value: unknown): string {
   return cleanString(value)
+    .replace(/^[（(\[]\s*[零〇一二三四五六七八九十百千万\d]+\s*[）)\]]\s*/u, '')
     .replace(/^第?\s*[零〇一二三四五六七八九十百千万\d]+\s*(?:章|节|部分)?\s*[、.．:：)）]?\s*/u, '')
     .replace(/[\s\p{P}\p{S}]+/gu, '')
     .toLocaleLowerCase();
@@ -47,6 +52,29 @@ function titlesMatch(left: unknown, right: unknown): boolean {
   const b = normalizeOutlineTitle(right);
   if (!a || !b) return false;
   return a === b || a.startsWith(b) || b.startsWith(a);
+}
+
+function normalizeSiblingTitle(value: unknown): string {
+  return normalizeOutlineTitle(value);
+}
+
+function deduplicateSiblingOutlineItems(items: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  const unique: Array<Record<string, unknown>> = [];
+  const byTitle = new Map<string, Record<string, unknown>>();
+  for (const item of items) {
+    const key = normalizeSiblingTitle(item.title);
+    const existing = key ? byTitle.get(key) : undefined;
+    const children = Array.isArray(item.children) ? item.children as Array<Record<string, unknown>> : [];
+    if (!existing) {
+      if (key) byTitle.set(key, item);
+      item.children = deduplicateSiblingOutlineItems(children);
+      unique.push(item);
+      continue;
+    }
+    const existingChildren = Array.isArray(existing.children) ? existing.children as Array<Record<string, unknown>> : [];
+    existing.children = deduplicateSiblingOutlineItems([...existingChildren, ...children]);
+  }
+  return unique;
 }
 
 export function chineseNumeralToNumber(value: string): number {
@@ -77,7 +105,7 @@ function isLayoutOnlyKind(kind: unknown): boolean {
 function formatNodeKind(kind: string, title = ''): OutlineContentMode {
   const normalized = `${kind} ${title}`;
   if (/generated_content|技术方案|实施方案|服务方案|响应方案/u.test(normalized)) return 'ai-generate';
-  if (/fixed_form|fixed_table|response_table|attachment|投标函|偏离表|响应表|报价表|索引表|一览表|证明书|委托书|声明函|协议/u.test(normalized)) {
+  if (/fixed_form|fixed_table|response_table|attachment|投标函|偏离表|响应表|报价表|索引表|一览表|证明书|委托书|声明函|承诺书|协议/u.test(normalized)) {
     return 'template-fill';
   }
   return 'other';
@@ -133,6 +161,20 @@ export function parseFormatRef(value: unknown): FormatRef | null {
   return { parts, remainder };
 }
 
+export function officialSourceNumberFromHint(value: unknown): string | undefined {
+  const text = cleanString(value);
+  if (!text) return undefined;
+  const dotted = /^(\d+(?:\.\d+)*)(?:\s+|$)/u.exec(text);
+  if (dotted) return dotted[1];
+  const cnMajor = /^([一二三四五六七八九十]+、)/u.exec(text);
+  if (cnMajor) return cnMajor[1];
+  const cnMinor = /^([（(][一二三四五六七八九十]+[)）])/u.exec(text);
+  if (cnMinor) return cnMinor[1];
+  const formatLabel = /^(格式\s*[一二三四五六七八九十百千\d]+)/u.exec(text);
+  if (formatLabel) return formatLabel[1].replace(/\s+/gu, '');
+  return undefined;
+}
+
 function isCrossReferenceRemainder(remainder: string): boolean {
   return /^\d+(?:\.\d+)*$/.test(cleanString(remainder));
 }
@@ -154,7 +196,16 @@ function stripHeadingMarks(line: string): string {
 }
 
 function isTocLine(line: string): boolean {
-  return /[\.．]{3,}|…{2,}/u.test(line) && /(?:\d+|[Xx×])\s*$/.test(line);
+  const text = stripHeadingMarks(line);
+  if (!text || /[，。；;]/u.test(text)) return false;
+  // Leadered reference TOC: 投标函........X / 投标函……12
+  if (/(?:[\.．]{3,}|…{2,})\s*(?:\d+|[Xx×])\s*$/u.test(text)) return true;
+  // Leaderless reference TOC: 投标函 + tab + X or 投标函    12
+  if (/(?:\t|[\u3000 ]{2,})(?:\d+|[Xx×])\s*$/u.test(text)) return true;
+  // Compact markdown reference: "1. 技术方案 X" / "一、投标函 X"
+  if (/^(?:[（(]?[一二三四五六七八九十百千\d]+[)）]?[、.．.]?\s+)?\S(?:.*\S)?\s+[Xx×]\s*$/u.test(text)
+    && !/^格式/u.test(text)) return true;
+  return false;
 }
 
 function looksLikeBidFormTitle(title: string): boolean {
@@ -202,33 +253,43 @@ type FormatNumberingStyle = 'dotted' | 'chinese' | 'plain';
 function matchFormatSectionStart(line: string): { title: string; chapterParts: number[]; numbering: FormatNumberingStyle } | null {
   if (isTocLine(line)) return null;
   const text = stripHeadingMarks(line);
-  if (!FORMAT_SECTION_TITLE.test(text) || text.length > 40) return null;
+  if (!text || text.length > 40) return null;
+  let remainder = text;
   let chapterParts: number[] = [];
   let numbering: FormatNumberingStyle = 'plain';
-  const dotted = /^(\d+(?:\.\d+)*)\s+/u.exec(text);
-  const cnChapter = /第([零〇一二三四五六七八九十百千\d]+)[章节篇]/u.exec(text);
+  const dotted = /^(\d+(?:\.\d+)*)\s+(\S.*)$/u.exec(text);
+  const cnChapter = /^第([零〇一二三四五六七八九十百千\d]+)[章节篇]\s*(\S.*)$/u.exec(text);
   if (dotted) {
     chapterParts = dotted[1].split('.').map(Number);
     numbering = 'dotted';
+    remainder = dotted[2].trim();
+    const cnAfterDotted = /^第([零〇一二三四五六七八九十百千\d]+)[章节篇]\s*(\S.*)$/u.exec(remainder);
+    if (cnAfterDotted) remainder = cnAfterDotted[2].trim();
   } else if (cnChapter) {
     const chapter = chineseNumeralToNumber(cnChapter[1]);
     if (chapter > 0) {
       chapterParts = [chapter];
       numbering = 'chinese';
+      remainder = cnChapter[2].trim();
     }
   }
+  if (!FORMAT_SECTION_CORE.test(remainder)) return null;
   return { title: text, chapterParts, numbering };
 }
 
 function isNextChapter(line: string, formatChapter: number[]): boolean {
-  if (!formatChapter.length || isTocLine(line)) return false;
+  if (isTocLine(line)) return false;
   const trimmed = line.trim();
   const text = stripHeadingMarks(line);
   const cn = /^(?:#{1,6}\s+)?第([零〇一二三四五六七八九十百千\d]+)[章节篇]/u.exec(trimmed);
   if (cn) {
     const value = chineseNumeralToNumber(cn[1]);
-    return value > 0 && value !== formatChapter[0];
+    if (!value) return false;
+    // An unnumbered official format chapter still ends at the next 第X章.
+    if (!formatChapter.length) return true;
+    return value !== formatChapter[0];
   }
+  if (!formatChapter.length) return false;
   const dotted = /^(?:#{1,6}\s+)?(\d+)(?:\.\d+)*[、.．]?\s+(\S.*)$/u.exec(trimmed);
   if (!dotted) return false;
   const parts = (dotted[1] || '').split('.').map(Number);
@@ -247,12 +308,15 @@ interface RawHeading {
   numberParts: number[];
   depth: number;
   procedural: boolean;
+  lineIndex?: number;
+  sourceMarkdown?: string;
 }
 
-function allowEnumeratedChinese(line: string, numbering: FormatNumberingStyle): boolean {
-  // In a dotted chapter such as “7 投标文件格式”, unhashed “六、…” is usually
-  // body text. Markdown headings and 第X章 / unnumbered chapters may use 一、.
-  return numbering !== 'dotted' || isMarkdownHeadingLine(line);
+function allowEnumeratedChinese(_line: string, _numbering: FormatNumberingStyle): boolean {
+  // Formal 一、 / （一） entries may appear with or without markdown hashes,
+  // including inside a dotted “7 投标文件格式” chapter. Body sentences are
+  // rejected later by isReasonableTitle.
+  return true;
 }
 
 function parseBodyHeading(line: string, chapterParts: number[], numbering: FormatNumberingStyle = 'plain'): RawHeading | null {
@@ -296,7 +360,7 @@ function parseBodyHeading(line: string, chapterParts: number[], numbering: Forma
     const index = chineseNumeralToNumber(cnMajor[1]);
     return {
       title,
-      number: cnMajor[1],
+      number: `${cnMajor[1]}、`,
       numberParts: [...chapterParts, index],
       depth: 1,
       procedural: isProceduralFormatTitle(title),
@@ -311,7 +375,7 @@ function parseBodyHeading(line: string, chapterParts: number[], numbering: Forma
     const index = chineseNumeralToNumber(cnMinor[1]);
     return {
       title,
-      number: cnMinor[1],
+      number: `（${cnMinor[1]}）`,
       numberParts: [...chapterParts, 0, index],
       depth: 2,
       procedural: isProceduralFormatTitle(title),
@@ -328,7 +392,7 @@ function parseBodyHeading(line: string, chapterParts: number[], numbering: Forma
     const index = Number(numericItem[1]);
     return {
       title,
-      number: numericItem[1],
+      number: /^(?:#{1,6}\s+)?(\d+\s*[、.．]|\d+)/u.exec(trimmed)![1].replace(/\s+/gu, ''),
       numberParts: [...chapterParts, 0, index],
       depth: 3,
       procedural: isProceduralFormatTitle(title),
@@ -390,16 +454,23 @@ function buildHeadingTree(rawHeadings: RawHeading[]): OfficialFormatHeading[] {
       depth: raw.depth,
       procedural: raw.procedural,
       children: [],
+      sourceMarkdown: raw.sourceMarkdown,
     };
-    if (raw.depth >= 3 && raw.numberParts.length === 0) {
+    if (raw.depth >= 3 && raw.numberParts.length === 0 && raw.number) {
       const parent = [...stack].reverse().find((item) => /附件/u.test(item.title)) || stack[stack.length - 1];
       if (parent) {
-        if (parent.numberParts.length) node.numberParts = [...parent.numberParts, 0];
+        if (parent.numberParts.length) node.numberParts = [...parent.numberParts, parent.children.length + 1];
         parent.children.push(node);
         continue;
       }
     }
     while (stack.length && stack[stack.length - 1].depth >= raw.depth) stack.pop();
+    const parent = stack[stack.length - 1];
+    // Chinese sub-numbering is relative to its enclosing item. [8,0,2]
+    // must resolve to [8,5,2], not collide with every other chapter's （二）.
+    if (parent && (raw.numberParts.includes(0) || !raw.numberParts.length)) {
+      node.numberParts = [...parent.numberParts, raw.numberParts.at(-1) || parent.children.length + 1];
+    }
     if (!stack.length) roots.push(node);
     else stack[stack.length - 1].children.push(node);
     stack.push(node);
@@ -417,7 +488,13 @@ function countUsefulHeadings(markdownLines: string[], start: number, chapterPart
 }
 
 export function extractOfficialBidFormatHeadings(tenderMarkdown: string): OfficialFormatHeading[] {
-  const lines = String(tenderMarkdown || '').split(/\r?\n/);
+  // PDF extraction can put a short form-title suffix on a separate line.
+  // Join only a numbered heading ending in 的 with a standalone form suffix;
+  // arbitrary following body paragraphs must never become part of a title.
+  const lines = String(tenderMarkdown || '').replace(
+    /^((?:#{1,6}\s+)?[（(][一二三四五六七八九十]+[）)][^\r\n]+的)[ \t]*\r?\n(?:[ \t]*\r?\n)*(?:#{1,6}\s+)?(承诺书|声明函|证明材料)[ \t]*(?=\r?\n|$)/gm,
+    '$1$2',
+  ).split(/\r?\n/);
   const candidates: Array<{ lineIndex: number; chapterParts: number[]; numbering: FormatNumberingStyle; score: number }> = [];
   lines.forEach((line, lineIndex) => {
     const start = matchFormatSectionStart(line);
@@ -426,24 +503,45 @@ export function extractOfficialBidFormatHeadings(tenderMarkdown: string): Offici
     if (score > 0) candidates.push({ lineIndex, chapterParts: start.chapterParts, numbering: start.numbering, score });
   });
   if (!candidates.length) return [];
-  const isChapterLevel = (candidate: { numbering: FormatNumberingStyle; chapterParts: number[] }): boolean => (
-    candidate.numbering === 'chinese'
-    || candidate.numbering === 'plain'
-    || candidate.chapterParts.length === 1
-  );
+  const formatChapterRank = (candidate: { numbering: FormatNumberingStyle; chapterParts: number[] }): number => {
+    if (candidate.numbering === 'chinese') return 3;
+    if (candidate.numbering === 'dotted' && candidate.chapterParts.length === 1) return 3;
+    // A bare “投标文件格式” heading can be the official chapter, but a numbered
+    // 第X章 / “7 投标文件格式” title always wins over it and over 须知 subsections.
+    if (candidate.numbering === 'plain') return 1;
+    return 0;
+  };
   candidates.sort((a, b) => {
-    const chapterDelta = Number(isChapterLevel(b)) - Number(isChapterLevel(a));
+    const chapterDelta = formatChapterRank(b) - formatChapterRank(a);
     if (chapterDelta) return chapterDelta;
     return b.score - a.score || b.lineIndex - a.lineIndex;
   });
   const selected = candidates[0];
   const rawHeadings: RawHeading[] = [];
+  let lastNumbered: RawHeading | undefined;
+  let endLine = lines.length;
   for (let index = selected.lineIndex + 1; index < lines.length; index += 1) {
-    if (isNextChapter(lines[index], selected.chapterParts)) break;
+    if (isNextChapter(lines[index], selected.chapterParts)) { endLine = index; break; }
     const heading = parseBodyHeading(lines[index], selected.chapterParts, selected.numbering);
-    if (heading) rawHeadings.push(heading);
+    if (heading) {
+      heading.lineIndex = index;
+      rawHeadings.push(heading);
+      lastNumbered = heading;
+    } else if (lastNumbered && isMarkdownHeadingLine(lines[index])) {
+      const title = stripHeadingMarks(lines[index]);
+      const previousIsFormatLabel = lastNumbered.number.startsWith('格式') || /格式$/u.test(lastNumbered.title);
+      if (!previousIsFormatLabel && isReasonableTitle(title, { allowLonger: true })
+        && /(?:身份证明|授权委托书|声明函|承诺书|证明书|一览表|明细表)$/u.test(title)
+        && normalizeOutlineTitle(title) !== normalizeOutlineTitle(lastNumbered.title)) {
+        rawHeadings.push({ title, number: '', numberParts: [], depth: lastNumbered.depth + 1, procedural: false, lineIndex: index });
+      }
+    }
   }
-  return buildHeadingTree(dropInnerFormTitleRepeats(rawHeadings));
+  const kept = dropInnerFormTitleRepeats(rawHeadings);
+  kept.forEach((heading, index) => {
+    heading.sourceMarkdown = lines.slice((heading.lineIndex ?? 0) + 1, kept[index + 1]?.lineIndex ?? endLine).join('\n').trim();
+  });
+  return buildHeadingTree(kept);
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -638,10 +736,12 @@ function classifyTables(part: HintPart): { official: unknown[]; nested: unknown[
 function assembleHintPart(part: HintPart, partIndex: number): Record<string, unknown> {
   const partId = `format-part-${partIndex + 1}`;
   const partRef = sourceRefFromPart(part);
+  const sourceNumber = officialSourceNumberFromHint(part.sourceHint);
   const partItem = outlineItem(part.title, part.kind || 'composite', part.instructions || part.title, partId, {
     contentMode: 'other',
     contentModeNote: '该部分顺序和节点来自招标文件固定投标文件格式。',
     numberParts: partRef?.parts || [],
+    ...(sourceNumber !== undefined ? { sourceNumber } : {}),
   });
   partItem.contentMode = 'other';
   partItem.contentModeNote = '该部分顺序和节点来自招标文件固定投标文件格式。';
@@ -659,6 +759,9 @@ function assembleHintPart(part: HintPart, partIndex: number): Record<string, unk
       templateFillKind: 'table',
       hiddenFromOutline: false,
       numberParts: ref?.parts || [],
+      ...(officialSourceNumberFromHint(tableSource(table)) !== undefined
+        ? { sourceNumber: officialSourceNumberFromHint(tableSource(table)) }
+        : {}),
     });
     officialItems.push({ item, sortParts: ref?.parts || [Number.MAX_SAFE_INTEGER, tableIndex], index: tableIndex });
     existingTitles.add(normalizeOutlineTitle(title));
@@ -767,6 +870,8 @@ function attachHintAttachments(
 }
 
 function headingKind(heading: OfficialFormatHeading, hintNode?: Record<string, unknown>, hintTable?: unknown): string {
+  const inferred = inferKindFromTitle(heading.title);
+  if (inferred !== 'composite') return inferred;
   if (hintNode) return cleanString(hintNode.kind) || inferKindFromTitle(heading.title);
   if (hintTable) return 'fixed_table';
   return inferKindFromTitle(heading.title);
@@ -847,18 +952,27 @@ function assembleFromOfficialHeadings(
     const item = outlineItem(heading.title, kind, instructions, id, {
       hiddenFromOutline: false,
       numberParts: heading.numberParts,
+      sourceNumber: heading.number,
+      ...(!heading.children.length && ['fixed_form', 'fixed_table'].includes(kind) && heading.sourceMarkdown
+        && (sourceFormSlots(heading.sourceMarkdown).length || /我方|我单位|本公司|本单位|特此/u.test(heading.sourceMarkdown))
+        ? { sourceTemplate: { kind: 'extracted-markdown', body: heading.sourceMarkdown } } : {}),
+      templateFillKind: kind === 'fixed_form' ? 'form' : kind === 'fixed_table' ? 'table' : kind === 'attachment' ? 'attachment' : undefined,
     });
     heading.children.forEach((child, childIndex) => {
       const childPart = part;
       appendChild(item, bindHeading(child, `${id}-node-${childIndex + 1}`, partIndex, childPart));
     });
+    if (!heading.children.length && kind === 'composite') {
+      item.contentMode = 'ai-generate';
+      item.contentModeNote = contentModeNote('ai-generate');
+    }
     if (part && tableMatch && !titlesMatch(tableTitle(tableMatch.item), heading.title)) {
       const nestedTitle = tableTitle(tableMatch.item);
       if (nestedTitle && !findByTitle([item], nestedTitle)) {
         const originalIndex = tables.indexOf(tableMatch.item);
         appendChild(item, outlineItem(nestedTitle, 'fixed_table', tableRequirement(tableMatch.item), `format-part-${(partIndex || 0) + 1}-table-${originalIndex + 1}`, {
           templateFillKind: 'table',
-          hiddenFromOutline: false,
+          hiddenFromOutline: true,
         }));
       }
     }
@@ -871,8 +985,10 @@ function assembleFromOfficialHeadings(
     const part = matched?.item;
     const partId = `format-part-${headingIndex + 1}`;
     const item = bindHeading(heading, partId, partIndex, part);
-    item.contentMode = 'other';
-    item.contentModeNote = '该部分顺序和节点来自招标文件固定投标文件格式。';
+    if (heading.children.length) {
+      item.contentMode = 'other';
+      item.contentModeNote = '该部分顺序和节点来自招标文件固定投标文件格式。';
+    }
     if (part) hiddenFieldItems(part, partId).forEach((field) => appendChild(item, field));
     if (part) {
       const tables = Array.isArray(part.tables) ? part.tables : [];
@@ -882,27 +998,18 @@ function assembleFromOfficialHeadings(
         const title = tableTitle(table);
         if (!title || findByTitle([item], title)) return;
         const ref = parseFormatRef(tableSource(table));
+        if (!ref) return;
         const tableItem = outlineItem(title, 'fixed_table', tableRequirement(table), `${partId}-table-${tableIndex + 1}`, {
           templateFillKind: 'table',
-          hiddenFromOutline: false,
+          hiddenFromOutline: true,
         });
         const parent = (ref && findByNumber([item], ref.parts)) || (ref && findByTitle([item], ref.remainder.replace(/\d+$/u, ''))) || item;
         if (titlesMatch(parent.title, title) && parent !== item) return;
         used.add(tableIndex);
         appendChild(parent, tableItem);
       });
-      const nodes = Array.isArray(part.nodes) ? part.nodes : [];
-      const usedNodeSet = usedNodes.get(partIndex as number) || new Set();
-      nodes.forEach((node, nodeIndex) => {
-        if (usedNodeSet.has(nodeIndex)) return;
-        const title = nodeTitle(node);
-        if (!title || titlesMatch(title, heading.title) || findByTitle([item], title)) return;
-        const built = buildNode(node, `${partId}-extra-node-${nodeIndex + 1}`);
-        if (built) {
-          usedNodeSet.add(nodeIndex);
-          appendChild(item, built);
-        }
-      });
+      // Unmatched analysis nodes remain in the analysis result, rather than
+      // silently becoming additional headings in the source-locked outline.
     }
     return item;
   });
@@ -928,28 +1035,10 @@ function assembleFromOfficialHeadings(
       'attachment',
       attachment.fillInstructions || attachment.purpose || '',
       `format-part-${partIndex + 1}-attachment-${index + 1}`,
-      { templateFillKind: 'attachment', hiddenFromOutline: false },
+      { templateFillKind: 'attachment', hiddenFromOutline: true },
     ));
   });
 
-  const leftover = hint.attachments
-    .map((attachment, index) => ({ attachment, index }))
-    .filter(({ attachment, index }) => !usedAttachments.has(index) && attachmentTargetPartIndex(attachment, parts) < 0);
-  if (leftover.length) {
-    outline.push(outlineItem('附件', 'composite', '招标文件指定但无法归属到具体文件部分的附件顺序和填写说明。', 'format-attachments', {
-      contentMode: 'other',
-      contentModeNote: '附件的名称、顺序和版式来自招标文件固定格式，不由 AI 新增；对应说明和可由现有资料支持的填写内容由 AI 补充。',
-      children: leftover.map(({ attachment, index }) => outlineItem(
-        attachment.name,
-        'attachment',
-        attachment.fillInstructions || attachment.purpose || '',
-        `format-attachment-${index + 1}`,
-        { templateFillKind: 'attachment' },
-      )),
-    }));
-    const last = outline[outline.length - 1];
-    last.contentMode = 'other';
-  }
 
   return outline;
 }
@@ -964,22 +1053,31 @@ function assembleFromHintOnly(hint: BidAnalysisStructureHint): Array<Record<stri
   return outline;
 }
 
+export function hasLockableOfficialFormat(options: {
+  officialHeadingCount: number;
+  hintPartCount?: number;
+  hintAttachmentCount?: number;
+}): boolean {
+  return options.officialHeadingCount > 0
+    || (options.hintPartCount || 0) > 0
+    || (options.hintAttachmentCount || 0) > 0;
+}
+
 export function buildOutlineFromFixedFormatHint(
   hint: BidAnalysisStructureHint,
   options?: { tenderMarkdown?: string },
 ): { outline: Array<Record<string, unknown>> } {
   const official = options?.tenderMarkdown ? extractOfficialBidFormatHeadings(options.tenderMarkdown) : [];
-  if (official.length) return { outline: assembleFromOfficialHeadings(official, hint) };
-  return { outline: assembleFromHintOnly(hint) };
+  const outline = official.length
+    ? assembleFromOfficialHeadings(official, hint)
+    : assembleFromHintOnly(hint);
+  return { outline: deduplicateSiblingOutlineItems(outline) };
 }
 
 export function collectVisibleOutlineTitles(outline: Array<Record<string, unknown>>, depth = 1): Array<{ depth: number; title: string }> {
-  return outline.flatMap((item) => {
-    const hidden = item.hiddenFromOutline === true;
-    const children = Array.isArray(item.children) ? item.children as Array<Record<string, unknown>> : [];
-    return [
-      ...(hidden ? [] : [{ depth, title: String(item.title || '') }]),
-      ...collectVisibleOutlineTitles(children, depth + 1),
-    ];
-  });
+  const visit = (items: Array<Record<string, unknown>>, level: number): Array<{ depth: number; title: string }> => items.flatMap(item => [
+    { depth: level, title: String(item.title || '') },
+    ...visit((item.children || []) as Array<Record<string, unknown>>, level + 1),
+  ]);
+  return visit(visibleOutlineItems(outline), depth);
 }

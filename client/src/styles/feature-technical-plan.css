@@ -2003,6 +2003,21 @@
   transition: background var(--yb-duration-fast) ease, border-color var(--yb-duration-fast) ease, box-shadow var(--yb-duration-fast) ease, color var(--yb-duration-fast) ease, transform var(--yb-duration-fast) ease;
 }
 
+.content-outline-select {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  text-align: left;
+  background: transparent;
+  border: 0;
+}
+
+.content-outline-select:focus-visible,
+.content-outline-group-toggle:focus-visible {
+  outline: 2px solid var(--yb-primary);
+  outline-offset: 2px;
+}
+
 .content-outline-item:hover,
 .content-outline-item.is-active {
   background: #ffffff;
@@ -5352,6 +5367,15 @@
 .content-diagnostic-export-popover button {
   justify-content: center;
   padding: 7px 10px;
+  font-size: 12px;
+}
+
+.word-preview-segments {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
   font-size: 12px;
 }
 

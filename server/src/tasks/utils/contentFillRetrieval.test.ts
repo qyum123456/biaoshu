@@ -138,3 +138,52 @@ test('always attaches grounded project identifiers even when the section title d
   assert.match(result.text, /ZH-2026-009/);
   assert.doesNotMatch(result.text, /项目名称：________/);
 });
+
+test('does not let unmatched instruction chapters crowd out a differently worded service requirement', () => {
+  const tender = `# 1 招标公告
+项目名称：蓝海运维服务项目
+项目编号：ZH-2026-009
+
+# 2 投标人须知
+投标人应当在投标截止时间前递交投标文件。投标文件应当密封完好。投标保证金应当按前附表提交。开标程序按本章执行。投标文件应当装订成册并编制目录。
+
+# 3 采购需求
+系统应支持不少于 200 路并发接入。
+
+# 4 运维保障要求
+中标人应每月巡检不少于两次，故障响应不超过 30 分钟，并在 4 小时内恢复服务。
+
+# 8 投标文件格式
+## 8.1 售后服务方案
+（按运维保障要求编写）
+`;
+  const result = retrieveFillContext({
+    item: { id: 'format-part-2-node-9', title: '售后服务方案', contentMode: 'ai-generate' },
+    tenderMarkdown: tender,
+  });
+  assert.match(result.text, /每月巡检不少于两次/);
+  assert.match(result.text, /故障响应不超过 30 分钟/);
+});
+
+test('finds enterprise identity facts for an authorization letter even when the material title differs', () => {
+  const result = retrieveFillContext({
+    item: { id: 'format-part-1-node-4', title: '法定代表人授权委托书', contentMode: 'template-fill' },
+    tenderMarkdown: `# 1 招标公告
+项目名称：蓝海运维服务项目
+项目编号：ZH-2026-009
+
+# 8 投标文件格式
+## 8.1 法定代表人授权委托书
+（填写法定代表人和授权代表）
+`,
+    knowledgeItems: [
+      { id: 'kb-license', title: '营业执照及开户许可', content: '投标人名称：晨光信息技术有限公司。法定代表人：李明。住所：北京市海淀区示范路 1 号。开户行：华夏银行北京分行，账号：6223000000001。' },
+      { id: 'kb-unrelated', title: '年会节目单', content: '公司年会将在十二月举办，节目包括合唱和小品。' },
+    ],
+  });
+  assert.match(result.text, /【企业资料】/);
+  assert.match(result.text, /晨光信息技术有限公司/);
+  assert.match(result.text, /李明/);
+  assert.match(result.text, /华夏银行北京分行/);
+  assert.doesNotMatch(result.text, /公司年会将在十二月举办/);
+});

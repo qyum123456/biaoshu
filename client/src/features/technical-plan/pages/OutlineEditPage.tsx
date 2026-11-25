@@ -18,6 +18,7 @@ import type { ExportFormatConfig } from '../../../shared/types/exportFormat';
 import { DEFAULT_EXPORT_FORMAT } from '../../../shared/types/exportFormat';
 import WorkflowRefreshButton from '../components/WorkflowRefreshButton';
 import { formatOutlineTitle } from '../../../shared/utils/outlineNumbering';
+import { isOutlineDisplayTarget as isVisibleOutlineItem, visibleOutlineItems, outlineDisplayIds, sourceHeadingTitle } from '../utils/contentGenerationTargets';
 
 interface OutlineEditPageProps {
   onRefresh: () => void;
@@ -92,23 +93,6 @@ function collectOutlineIds(items: OutlineItem[], ids = new Set<string>()) {
     }
   });
   return ids;
-}
-
-function isVisibleOutlineItem(item: OutlineItem): boolean {
-  if (item.hiddenFromOutline !== true) return true;
-  // Keep the fixed-form container as a navigable directory item. Its
-  // individual fill fields stay out of the tree while remaining in data.
-  const id = String(item.id || '');
-  return /^format-part-\d+-node-\d+$/u.test(id) && Boolean(item.children?.length);
-}
-
-function visibleOutlineItems(items: OutlineItem[] | undefined): OutlineItem[] {
-  return (items || [])
-    .filter(isVisibleOutlineItem)
-    .map((item) => {
-      const children = visibleOutlineItems(item.children);
-      return children.length ? { ...item, children } : { ...item, children: undefined };
-    });
 }
 
 function collectVisibleOutlineIds(items: OutlineItem[], ids = new Set<string>()) {
@@ -342,7 +326,7 @@ function OutlineEditPage({
   onOutlineSaved,
   onSortGuardChange,
 }: OutlineEditPageProps) {
-  const [expandedItems, setExpandedItems] = useState<Set<string>>(new Set());
+  const [expandedItems, setExpandedItems] = useState<Set<string>>(() => collectRootIds(visibleOutlineItems(outlineData?.outline)));
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
@@ -380,6 +364,7 @@ function OutlineEditPage({
   const { showToast } = useToast();
   const { confirmAsync: confirmOutlineAction, dialogElement: outlineConfirmDialog } = useConfirmAction();
   const activeOutlineData = sorting ? draftOutlineData : outlineData;
+  const displayIds = useMemo(() => outlineDisplayIds(activeOutlineData?.outline), [activeOutlineData]);
   const selectedItem = activeOutlineData && selectedItemId ? findOutlineItem(activeOutlineData.outline, selectedItemId) : null;
   const proposalCoverage = task?.stats?.proposalStructureCoverage || null;
   const coverageByNodeId = useMemo(() => collectCoverageByNodeId(proposalCoverage), [proposalCoverage]);
@@ -1056,7 +1041,7 @@ function OutlineEditPage({
             onClick={() => setSelectedItemId(item.id)}
             onDoubleClick={() => hasChildren && toggleExpanded(item.id)}
           >
-            <strong>{formatOutlineTitle(item.id, item.title, exportFormat.headings[Math.min(item.id.split('.').length - 1, 5)])}</strong>
+            <strong>{sourceHeadingTitle(item) ?? formatOutlineTitle(displayIds.get(item.id) || item.id, item.title, exportFormat.headings[Math.min(level, 5)])}</strong>
             {nodeCoverageItems.length > 0 && (
               <span className="outline-tree-coverage-badges" aria-label="响应方案覆盖要求">
                 {nodeCoverageItems.slice(0, 2).map((coverageItem) => (

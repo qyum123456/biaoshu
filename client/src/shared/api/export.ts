@@ -171,25 +171,35 @@ async function readPreviewError(error: unknown): Promise<{ message: string; code
   return { message: error instanceof Error ? error.message : '预览请求失败' };
 }
 
-export async function getWordPreview(): Promise<WordPreviewPayload | null> {
+export async function getWordPreview(exportFormat?: unknown): Promise<WordPreviewPayload | null> {
   try {
-    const response = await http.get('/export/word/preview');
+    // Imported Word styles can exceed the HTTP request-line/header limit.
+    const response = await http.post('/export/word/preview/lookup', { export_format: exportFormat });
     return response.data as WordPreviewPayload;
   } catch (error) {
     const status = (error as { response?: { status?: number } })?.response?.status;
+    const code = (error as { response?: { data?: { code?: string } } })?.response?.data?.code;
     if (status === 404) return null;
+    if (code === 'preview_stale') {
+      const parsed = await readPreviewError(error);
+      if (parsed.meta?.hasEdits) throw new WordPreviewConflictError(parsed.message, code, parsed.meta);
+      return null;
+    }
     const parsed = await readPreviewError(error);
     throw new Error(parsed.message);
   }
 }
 
-export async function createWordPreview(options: { force?: boolean } = {}): Promise<WordPreviewPayload> {
+export async function createWordPreview(options: { force?: boolean; exportFormat?: unknown } = {}): Promise<WordPreviewPayload> {
   try {
-    const response = await http.post('/export/word/preview', { force: options.force === true }, { timeout: 300000 });
+    const response = await http.post('/export/word/preview', {
+      force: options.force === true,
+      export_format: options.exportFormat,
+    }, { timeout: 300000 });
     return response.data as WordPreviewPayload;
   } catch (error) {
     const parsed = await readPreviewError(error);
-    if (parsed.code === 'preview_has_edits') {
+    if (parsed.code === 'preview_has_edits' || parsed.code === 'preview_stale') {
       throw new WordPreviewConflictError(parsed.message, parsed.code, parsed.meta);
     }
     throw new Error(parsed.message);

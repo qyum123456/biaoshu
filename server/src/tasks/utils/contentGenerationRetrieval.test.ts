@@ -84,3 +84,80 @@ test('未选择知识库时即使传入材料也不查库', () => {
   assert.equal(result.hits.some((hit) => hit.source === 'knowledge'), false);
   assert.doesNotMatch(renderSectionEvidenceMarkdown(result), /15 分钟内应急响应/);
 });
+
+test('查询词使用官方槽位和别名，而不把填写套话当成检索词', () => {
+  const requirement = deriveSectionFillRequirements({
+    item: { id: 's-auth', title: '法定代表人授权委托书', templateFillKind: 'field' },
+  });
+  const queries = requirement.queries.join('\n');
+  assert.ok(queries.includes('法定代表人授权委托书') || queries.includes('授权委托书'));
+  assert.ok(queries.includes('法定代表人') || queries.includes('授权代表'));
+  assert.equal(queries.includes('只写有依据的内容'), false);
+  assert.equal(queries.includes('撰写小节'), false);
+});
+
+test('小节能检索到标题用词不同的招标要求，并附上已锁定目录', () => {
+  const requirement = deriveSectionFillRequirements({
+    item: { id: 's-service', title: '售后服务方案', description: '说明运维与应急安排' },
+  });
+  const result = retrieveSectionEvidence(requirement, {
+    tenderMarkdown: `# 2 投标人须知
+投标人应当在投标截止时间前递交投标文件。投标文件应当密封完好并装订成册。
+
+# 4 运维保障要求
+中标人应每月巡检不少于两次，故障响应不超过 30 分钟。
+
+# 8 投标文件格式
+## 8.1 售后服务方案
+`,
+    outlineItems: [
+      { id: 's-letter', title: '投标函' },
+      { id: 's-service', title: '售后服务方案' },
+      { id: 's-price', title: '开标一览表' },
+    ],
+    knowledgeSelected: false,
+  });
+  assert.ok(result.hits.some((hit) => hit.quote.includes('每月巡检不少于两次')));
+  assert.ok(result.hits.some((hit) => hit.source === 'outline' && hit.quote.includes('开标一览表') && hit.quote.includes('当前小节')));
+  const evidence = renderSectionEvidenceMarkdown(result);
+  assert.match(evidence, /每月巡检不少于两次/);
+  assert.match(evidence, /已锁定目录/);
+});
+
+test('选中的知识库即使标题不同也能作为证据，未选中的库不会进入依据', () => {
+  const requirement = deriveSectionFillRequirements({
+    item: { id: 's-auth', title: '法定代表人授权委托书', templateFillKind: 'field' },
+  });
+  const result = retrieveSectionEvidence(requirement, {
+    tenderMarkdown: `# 1 招标公告
+项目名称：蓝海运维服务项目
+项目编号：ZH-2026-009
+`,
+    knowledgeSelected: true,
+    knowledgeMaterials: [
+      { id: 'kb-license', title: '营业执照及开户许可', content: '投标人名称：晨光信息技术有限公司。法定代表人：李明。开户行：华夏银行北京分行。' },
+      { id: 'kb-party', title: '年会节目单', content: '公司年会将在十二月举办，节目包括合唱和小品。' },
+    ],
+  });
+  assert.equal(result.knowledgeQueried, true);
+  assert.ok(result.hits.some((hit) => hit.source === 'knowledge' && hit.quote.includes('华夏银行北京分行')));
+  assert.equal(result.hits.some((hit) => hit.quote.includes('公司年会将在十二月举办')), false);
+  assert.match(renderSectionEvidenceMarkdown(result), /华夏银行北京分行/);
+  assert.doesNotMatch(renderSectionEvidenceMarkdown(result), /公司年会将在十二月举办/);
+});
+
+test('用户明确勾选的知识库条目即使与标题用词不同也会进入依据', () => {
+  const requirement = deriveSectionFillRequirements({
+    item: { id: 's0', title: '服务0' },
+  });
+  const result = retrieveSectionEvidence(requirement, {
+    tenderMarkdown: '# 采购需求\n提供运维服务。\n',
+    knowledgeSelected: true,
+    knowledgeExplicitlySelected: true,
+    knowledgeMaterials: [
+      { id: 'doc-a::item-1', title: '选中资料', content: '选中资料正文' },
+    ],
+  });
+  assert.equal(result.knowledgeQueried, true);
+  assert.ok(result.hits.some((hit) => hit.source === 'knowledge' && hit.quote.includes('选中资料正文')));
+});

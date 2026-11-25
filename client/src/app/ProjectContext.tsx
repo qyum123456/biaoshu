@@ -12,6 +12,7 @@ import {
 import { setActiveProjectId } from '../shared/api/http';
 import { sseManager } from '../shared/api/sse';
 import { useConfig } from '../shared/api/config';
+import { PROJECT_LIST_SSE_DEBOUNCE_MS, projectListRefetchIntervalMs } from './projectListRefresh';
 
 interface ProjectContextValue {
   projects: Project[];
@@ -32,6 +33,8 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   const { data: projects, isLoading: projectsLoading } = useQuery({
     queryKey: ['projects'],
     queryFn: fetchProjects,
+    refetchInterval: (query) => projectListRefetchIntervalMs(query.state.data),
+    refetchIntervalInBackground: false,
   });
   const list = projects ?? [];
 
@@ -67,6 +70,26 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
     sseManager.reconnect();
     // Project-scoped pages load from the updated project header on mount.
   }, [activeId, qc]);
+
+  // 列表进度：当前项目的任务/导出 SSE 触发刷新；其余项目靠轮询兜底（SSE 按 projectId 隔离）。
+  useEffect(() => {
+    let timer: number | undefined;
+    const refresh = () => {
+      if (timer != null) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        void qc.invalidateQueries({ queryKey: ['projects'] });
+        void qc.invalidateQueries({ queryKey: ['projects', 'stats'] });
+      }, PROJECT_LIST_SSE_DEBOUNCE_MS);
+    };
+    const unsubTasks = sseManager.subscribe('tasks', refresh);
+    const unsubExport = sseManager.subscribe('export-progress', refresh);
+    return () => {
+      if (timer != null) window.clearTimeout(timer);
+      unsubTasks();
+      unsubExport();
+    };
+  }, [qc]);
 
   const switchTo = useCallback((id: number): Promise<void> => {
       setActiveProjectId(id);

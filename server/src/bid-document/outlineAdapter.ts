@@ -35,8 +35,8 @@ function contentModeForNode(node: BidDocumentNode): 'ai-generate' | 'template-fi
 }
 
 function hiddenFromOutline(node: BidDocumentNode): boolean {
-  return ['cover', 'toc', 'signature', 'seal', 'page_break', 'section_break'].includes(node.type)
-    || (['fixed_form', 'fixed_table', 'response_table'].includes(node.type) && !node.childIds?.length);
+  if (typeof node.metadata?.hiddenFromOutline === 'boolean') return node.metadata.hiddenFromOutline;
+  return ['cover', 'toc', 'signature', 'seal', 'page_break', 'section_break'].includes(node.type);
 }
 
 function normalizedTitle(value: string): string {

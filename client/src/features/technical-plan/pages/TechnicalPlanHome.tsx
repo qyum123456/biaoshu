@@ -854,13 +854,13 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
 
     if (hasOriginalWordTemplate) {
       showToast('已检测到原始 Word 文件，将直接沿用其格式导出', 'info');
-      await runExportWord(exportFormat);
+      await runExportWord(selectedExportFormat);
       return;
     }
 
     // 原始 DOCX 由服务端自动作为格式模板；没有 DOCX 时使用默认版式，
     // 导出不再要求用户先选择或创建系统模板。
-    await runExportWord(exportFormat);
+    await runExportWord(selectedExportFormat);
   };
 
   const openWordPreview = async () => {
@@ -1214,7 +1214,7 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
           task={state.outlineGenerationTask}
           contentTaskStatus={state.contentGenerationTask?.status}
           onOutlineConfigChange={({ referenceKnowledgeDocumentIds, referenceKnowledgeItemIds, outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions }) => {
-            setState((prev) => ({ ...prev, outlineMode: 'aligned', outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions, referenceKnowledgeDocumentIds, referenceKnowledgeItemIds }));
+            setState((prev) => ({ ...prev, outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions, referenceKnowledgeDocumentIds, referenceKnowledgeItemIds }));
             window.yibiao?.technicalPlan.saveOutlineConfig({ referenceKnowledgeDocumentIds, referenceKnowledgeItemIds, outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions }).then((saved) => {
               setState((prev) => ({ ...prev, ...saved }));
             }).catch((error) => {
@@ -1250,6 +1250,8 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
           onBidderNameChange={handleBidderNameChange}
           onSubjectReplacementsChange={handleSubjectReplacementsChange}
           onContentSaved={saveChapterContent}
+          outlineWordControlOptions={state.outlineWordControlOptions}
+          outlineWordControlSnapshot={state.outlineWordControlSnapshot}
         />
       )}
       {state.step === 'expand' && (
@@ -1317,9 +1319,10 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
         open={wordPreviewOpen}
         onOpenChange={setWordPreviewOpen}
         exporting={isExporting}
+        exportFormat={selectedExportFormat}
         onExport={async () => {
           setWordPreviewOpen(false);
-          await runExportWord(exportFormat);
+          await runExportWord(selectedExportFormat);
         }}
       />
 

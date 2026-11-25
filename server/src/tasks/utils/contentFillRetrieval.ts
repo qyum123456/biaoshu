@@ -79,6 +79,72 @@ function compactText(value: unknown): string {
   return String(value || '').replace(/[\s#*、：:（）()【】\[\]"'《》]/gu, '').toLocaleLowerCase();
 }
 
+/** Boilerplate tokens that should not decide whether a chunk is relevant. */
+const RETRIEVAL_STOP_TOKENS = new Set([
+  '填写', '本节', '本章', '小节', '正文', '内容', '依据', '要求', '格式', '官方',
+  '说明', '应当', '必须', '不得', '按照', '提供', '以及', '进行', '相关', '包括',
+  '对应', '空白', '固定', '撰写', '目录', '查询', '类型', '没有', '具体', '缺失',
+  '待补充', '只写', '完整', '输出', '返回', '当前', '节点', '位置', '字段', '列和',
+  '行列', '标书', '文件', '投标文件', '响应文件', '招标文件',
+]);
+
+export function isRetrievalStopToken(token: string): boolean {
+  const compact = compactText(token);
+  if (compact.length < 2) return true;
+  return RETRIEVAL_STOP_TOKENS.has(compact);
+}
+
+const QUERY_ALIAS_RULES: Array<{ pattern: RegExp; terms: string[] }> = [
+  { pattern: /投标函|响应函/u, terms: ['投标有效期', '项目名称', '项目编号', '投标总价', '交货期'] },
+  { pattern: /授权委托|授权书|委托书/u, terms: ['法定代表人', '授权代表', '委托代理人', '身份证', '授权'] },
+  { pattern: /法定代表人(?:资格)?证明|身份证明/u, terms: ['法定代表人', '职务', '身份证'] },
+  { pattern: /开标一览表|投标一览表/u, terms: ['投标总价', '交货期', '项目名称', '投标报价'] },
+  { pattern: /基本(?:情况|信息)(?:表)?/u, terms: ['投标人名称', '法定代表人', '地址', '统一社会信用代码', '成立日期', '注册资本'] },
+  { pattern: /分项报价|报价表/u, terms: ['单价', '合价', '投标总价', '数量'] },
+  { pattern: /技术方案|技术响应|技术规格|技术标/u, terms: ['采购需求', '技术要求', '规格', '性能', '指标', '系统'] },
+  { pattern: /质量保证|质保|售后服务/u, terms: ['质量保证期', '验收', '运维', '巡检', '响应时间', '故障', '服务'] },
+  { pattern: /服务方案|实施方案|运维/u, terms: ['人员', '计划', '进度', '培训', '运维', '巡检', '响应'] },
+  { pattern: /商务(?:偏差|响应|部分)/u, terms: ['投标人须知', '合同条款', '付款', '交货'] },
+  { pattern: /项目团队|项目人员|拟派/u, terms: ['项目经理', '职称', '类似业绩', '身份证'] },
+  { pattern: /业绩|类似项目/u, terms: ['合同金额', '完成时间', '采购人'] },
+];
+
+const IDENTITY_QUERY_TERMS = [
+  '投标人名称', '法定代表人', '授权代表', '委托代理人', '住所', '地址',
+  '开户行', '账号', '统一社会信用代码',
+];
+
+export function expandFillQueryTerms(text: string): string[] {
+  const source = String(text || '');
+  if (!source.trim()) return [];
+  const extra: string[] = [];
+  const seen = new Set<string>();
+  const add = (term: string) => {
+    const value = String(term || '').trim();
+    if (!value || seen.has(value)) return;
+    seen.add(value);
+    extra.push(value);
+  };
+  for (const rule of QUERY_ALIAS_RULES) {
+    if (rule.pattern.test(source)) rule.terms.forEach(add);
+  }
+  if (/授权|委托|法定代表人|基本情况|基本信息|投标函|响应函|资格证明|开户|保证金|一览表|投标人名称/u.test(source)) {
+    IDENTITY_QUERY_TERMS.forEach(add);
+  }
+  return extra;
+}
+
+function preferredRequirementKinds(queryText: string, templateFill: boolean): FillSourceKind[] {
+  const kinds: FillSourceKind[] = [];
+  if (/技术|方案|规格|产品|性能|系统|采购需求|指标/u.test(queryText)) kinds.push('requirements');
+  if (/合同|验收|质保|交付|付款|工期|售后|运维|服务/u.test(queryText)) kinds.push('contract');
+  if (/评分|偏离|资格|商务/u.test(queryText)) kinds.push('scoring');
+  if (templateFill || /投标函|响应函|授权|证明|基本情况|基本信息|一览表|报价/u.test(queryText)) {
+    kinds.push('project-info', 'instructions');
+  }
+  return [...new Set(kinds)];
+}
+
 function isProceduralBodyLine(title: string): boolean {
   const text = String(title || '').trim();
   if (text.length > 40) return true;
@@ -149,7 +215,7 @@ function classifyTitle(titlePath: string[], isFormat: boolean): FillSourceKind {
   if (/项目概况|项目简介|招标公告|采购公告|投标邀请|项目基本信息/u.test(text)) return 'project-info';
   if (/投标人须知|编制要求|递交|密封|封装|偏离/u.test(text)) return 'instructions';
   if (/技术要求|采购需求|规格|性能指标|技术规格|商务要求|资格要求|符合性/u.test(text)) return 'requirements';
-  if (/合同|验收|交付|质保|付款|工期/u.test(text)) return 'contract';
+  if (/合同|验收|交付|质保|付款|工期|运维|售后|巡检/u.test(text)) return 'contract';
   if (/评标|评分标准|废标|否决性/u.test(text)) return 'scoring';
   return 'other';
 }
@@ -269,12 +335,14 @@ function tokenize(value: unknown): string[] {
 }
 
 function buildQuery(item?: FillRetrievalQueryItem | null, parents: FillRetrievalParent[] = []): { text: string; tokens: string[] } {
-  const text = [
+  const base = [
     item?.title,
     item?.description,
     ...parents.map((parent) => parent?.title),
   ].filter(Boolean).join(' ');
-  return { text, tokens: tokenize(text) };
+  const text = [base, ...expandFillQueryTerms(base)].filter(Boolean).join(' ');
+  const tokens = tokenize(text).filter((token) => !isRetrievalStopToken(token) || compactText(token).length >= 4);
+  return { text, tokens };
 }
 
 function isTemplateFillItem(item?: FillRetrievalQueryItem | null): boolean {
@@ -297,20 +365,26 @@ function kindBoost(kind: FillSourceKind, queryText: string, templateFill: boolea
   return 2;
 }
 
-function scoreChunk(chunk: FillCorpusChunk, tokens: string[], queryText: string, templateFill: boolean): number {
+function overlapScore(chunk: FillCorpusChunk, tokens: string[], queryText: string): number {
   if (!chunk.text && !chunk.heading) return 0;
   const headingCompact = compactText(chunk.heading + chunk.titlePath.join(''));
   const bodyCompact = compactText(chunk.text);
-  let score = kindBoost(chunk.kind, queryText, templateFill);
+  let score = 0;
   for (const token of tokens) {
     const compact = compactText(token);
-    if (!compact) continue;
+    if (!compact || isRetrievalStopToken(token)) continue;
     if (headingCompact.includes(compact)) score += Math.min(12, compact.length * 3);
     else if (bodyCompact.includes(compact)) score += Math.min(6, compact.length);
   }
-  const titleCompact = compactText(stripHeadingNumber(queryText.split(/\s+/)[0] || ''));
-  if (titleCompact && headingCompact.includes(titleCompact)) score += 16;
+  const titleCompact = compactText(stripHeadingNumber(String(queryText || '').split(/\s+/)[0] || ''));
+  if (titleCompact && !isRetrievalStopToken(titleCompact) && headingCompact.includes(titleCompact)) score += 16;
   return score;
+}
+
+function scoreChunk(chunk: FillCorpusChunk, tokens: string[], queryText: string, templateFill: boolean): number {
+  const overlap = overlapScore(chunk, tokens, queryText);
+  if (overlap <= 0) return 0;
+  return overlap + kindBoost(chunk.kind, queryText, templateFill);
 }
 
 function materialToChunk(material: FillRetrievalMaterial, kind: FillSourceKind, index: number): FillCorpusChunk {
@@ -423,9 +497,37 @@ export function retrieveFillContext(options: RetrieveFillContextOptions): { text
     queryText,
     templateFill,
     role: 'requirement',
-    limit: templateFill ? 6 : 5,
+    limit: templateFill ? 8 : 7,
     minScore: 5,
   });
+
+  if (requirementHits.length < 3) {
+    const already = new Set(requirementHits.map((hit) => hit.id));
+    const preferredKinds = preferredRequirementKinds(queryText, templateFill);
+    const fallbackChunks = requirementChunks
+      .filter((chunk) => preferredKinds.includes(chunk.kind) && !already.has(chunk.id) && chunk.text.trim())
+      .map((chunk) => ({
+        chunk,
+        score: kindBoost(chunk.kind, queryText, true) + Math.min(8, Math.floor(chunk.text.length / 400)),
+      }))
+      .sort((left, right) => right.score - left.score || left.chunk.id.localeCompare(right.chunk.id));
+    let added = 0;
+    for (const entry of fallbackChunks) {
+      if (entry.score < 6) continue;
+      if (!compactText(entry.chunk.heading + entry.chunk.text.slice(0, 80))) continue;
+      requirementHits.push({
+        id: entry.chunk.id,
+        heading: entry.chunk.heading,
+        kind: entry.chunk.kind,
+        role: 'requirement',
+        quote: trimQuote(entry.chunk.text),
+        score: entry.score,
+      });
+      already.add(entry.chunk.id);
+      added += 1;
+      if (added >= 3 || requirementHits.length >= 8) break;
+    }
+  }
 
   const identifierLines = extractProjectIdentifierLines(options.tenderMarkdown || '');
   if (identifierLines.length) {
@@ -467,7 +569,7 @@ export function retrieveFillContext(options: RetrieveFillContextOptions): { text
     queryText,
     templateFill,
     role: 'enterprise',
-    limit: options.enterpriseLimit ?? 3,
+    limit: options.enterpriseLimit ?? 6,
     minScore: options.enterpriseMinScore ?? 5,
   });
   const generatedHits = pickHits(generatedChunks, {

@@ -12,6 +12,8 @@
 //     * createNoopDeveloperLogger → web 未提供 developerLog 模块，内联最小实现
 //   - 文本/AI 服务通过 ContentAiService 注入；不再 require electron services。
 import { createHash } from 'node:crypto';
+import { isWholeForm } from '../../../../shared/outlineContract.mjs';
+import { countVisibleAnalysisChars } from './visibleTextCount';
 import { splitUserTextByContextLimit } from '../../document/userTextSplitter';
 import { AI_QUEUE_SCOPE_PAUSED } from '../../ai/requestQueue';
 
@@ -83,6 +85,7 @@ export interface OutlineItem {
   description?: string;
   content?: string;
   hiddenFromOutline?: boolean;
+  sourceTemplate?: { kind: 'extracted-markdown'; body: string };
   knowledge_item_ids?: string[];
   children?: OutlineItem[];
   [key: string]: unknown;
@@ -851,7 +854,15 @@ export function createContentDeveloperLogger(aiService: ContentAiService | undef
 }
 
 export function countContentWords(content: unknown): number {
-  return countReadableWords(String(content || ''));
+  return countVisibleAnalysisChars(String(content || ''));
+}
+
+/** 扩写进度按当前字数 / 最低字数计算。运行中达到或超过 100% 时显示 99%，避免尚未结束时看起来已经完成。不做 5% 起步占位。 */
+export function expansionWordProgress(currentWords: number, minimumWords: number, options?: { running?: boolean }): number {
+  if (!(minimumWords > 0)) return 0;
+  const percent = Math.round((Math.max(0, Number(currentWords) || 0) / minimumWords) * 100);
+  if (options?.running && percent >= 100) return 99;
+  return Math.min(100, Math.max(0, percent));
 }
 
 // ---- 表格需求 / 计划清理（cjs:456-471） ----
@@ -2015,6 +2026,7 @@ export interface ContentExpansionContext {
   currentContent: string;
   currentWords: number;
   targetWords: number;
+  hardMaximumWords?: number;
   mode?: 'expand' | 'shrink';
   evidenceText?: string;
 }
@@ -2039,8 +2051,8 @@ export function buildContentExpansionMessages(ctx: ContentExpansionContext): Cha
 要求：
 1. 只返回 JSON，不要输出解释、总结或 Markdown 代码围栏。
 2. 不要返回完整正文，只返回一次局部${mode === 'shrink' ? '精简' : '扩写'}操作。
-3. operation ${mode === 'shrink' ? '必须' : '只能'}是 "replace"${mode === 'shrink' ? '，不得使用 insert。' : ' 或 "insert"。'}
-${mode === 'shrink' ? '4. replace 表示重写并压缩某个完整 Markdown 原文块，target_text 必须逐字复制当前章节原正文中的完整待替换块。\n5. content 只写压缩后的替换片段，不要删除关键承诺、参数、时间、人员、验收、售后、风险控制等实质信息。' : '4. insert 表示新增一个或多个段落，anchor 填写建议插入在哪个原段落之后；如果适合放末尾，anchor 写 "end"。\n5. replace 表示重写并扩写某个完整 Markdown 原文块，target_text 必须逐字复制当前章节原正文中的完整待替换块。\n6. content 只写新增或替换后的正文片段，不要包含章节标题。'}
+3. operation ${mode === 'shrink' ? '必须是 "replace"，不得使用 insert。' : '只能是 "insert"，不得替换或重新输出已有正文。anchor 必须是逐字复制的完整原段落或 "end"。'}
+${mode === 'shrink' ? '4. replace 表示重写并压缩某个完整 Markdown 原文块，target_text 必须逐字复制当前章节原正文中的完整待替换块。\n5. content 只写压缩后的替换片段，不要删除关键承诺、参数、时间、人员、验收、售后、风险控制等实质信息。' : '4. insert 表示新增一个或多个段落；如果适合放末尾，anchor 写 "end"。\n5. target_text 留空，content 只写新增内容，不要重复已有段落。\n6. 不得新增章节标题，不得修改原有表格、图片及承诺。'}
 7. 禁止输出图片 Markdown、Mermaid、代码块或其他图表代码。
 8. 扩写内容必须服务当前章节，不要写其他目录应承载的内容。
 9. 严禁使用 Markdown 标题语法（#、##、###、####、#####、######），也不要新增伪目录标题；需要分层时使用普通段落、无编号列表或无编号加粗引导语。
@@ -2067,7 +2079,7 @@ ${mode === 'shrink' ? '4. replace 表示重写并压缩某个完整 Markdown 原
     { role: 'user', content: `当前章节原正文：\n${currentContent}` },
     { role: 'user', content: mode === 'shrink'
       ? `当前章节统计字数：${currentWords}\n期望本章节精简后接近或不超过：${targetWords}\n请返回一次局部精简 JSON。`
-      : `当前章节统计字数：${currentWords}\n本章节扩写后目标及硬性上限：${targetWords} 字；最多净新增 ${Math.max(0, targetWords - currentWords)} 字。请贴近目标，绝对不要超过上限。\n请返回一次局部扩写 JSON。` },
+      : `当前章节统计字数：${currentWords}\n本章节扩写后建议目标：${targetWords} 字；建议净新增 ${Math.max(0, targetWords - currentWords)} 字。请贴近目标，避免重复凑字。${Number.isFinite(ctx.hardMaximumWords) ? `\n本小节扩写后硬性上限：${ctx.hardMaximumWords} 字，不得超过；并发生成时还会校验全文实时剩余空间。` : ''}\n请仅返回新增段落的 insert JSON，不要返回已有正文。` },
   ];
 }
 
@@ -2937,7 +2949,7 @@ export function collectLeafContexts(items: OutlineItem[] | null | undefined, par
   const results: LeafContext[] = [];
   for (const item of items || []) {
     const children = normalizeChildren(item);
-    if (!children.length) {
+    if (!children.length || isWholeForm(item)) {
       results.push({ item, parentChapters: parents, siblingChapters: items || [] });
       continue;
     }
@@ -2954,20 +2966,7 @@ export function collectLeafContexts(items: OutlineItem[] | null | undefined, par
  * The format-id fallback keeps projects created before template-fill was
  * introduced runnable without requiring a second outline extraction.
  */
-export function isContentGenerationTarget(item: OutlineItem | null | undefined, includeTemplateFill = true): boolean {
-  const id = String(item?.id || '').trim();
-  const mode = String(item?.contentMode || '').trim();
-  const modeNote = String(item?.contentModeNote || '');
-  const fixedFillTarget = /^format-part-\d+-(?:field|table)-\d+$/u.test(id)
-    || (mode === 'template-fill' && /^format-part-\d+-node-\d+(?:-node-\d+)*$/u.test(id))
-    || (/固定格式/u.test(modeNote) && /只填对应位置|仅填写对应空白项/u.test(modeNote));
-  if (item?.hiddenFromOutline === true && !fixedFillTarget) return false;
-  if (mode === 'ai-generate' || mode === 'point-to-point') return true;
-  if (mode === 'template-fill') return includeTemplateFill;
-  if (mode && mode !== 'other') return true;
-  if (/^format-part-\d+-(?:field|table|node)-\d+(?:-node-\d+)*$/u.test(id) || /^format-attachment-\d+$/u.test(id)) return includeTemplateFill;
-  return includeTemplateFill && /固定格式/u.test(modeNote) && /只填对应位置|仅填写对应空白项/u.test(modeNote);
-}
+export { isContentGenerationTarget } from '../../../../shared/outlineContract.mjs';
 
 export function normalizeCompositeKnowledgeItemId(documentId: string, itemId: string): string {
   const document = String(documentId || '').trim();

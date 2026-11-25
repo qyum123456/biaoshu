@@ -1,3 +1,4 @@
+import { isOutlineDisplayTarget as isExportHeading, outlineDisplayIds as buildOutlineDisplayIds, isWholeForm, sourceHeadingTitle } from '../../../shared/outlineContract.mjs';
 // docx 构造层（忠实移植自 client/electron/services/exportService.cjs 256-2111）。
 // 与桌面差异：
 //  - developerLogger → no-op stub（enabled=false，writeExportLog 全静默）。
@@ -100,6 +101,7 @@ interface NumberingReferenceConfig {
 }
 
 interface ExportContext {
+  outlineDisplayIds?: Map<string, string>;
   baseDir?: string;
   onProgress?: (p: BuildProgress) => void;
   warnings: string[];
@@ -229,13 +231,13 @@ function countOutlineStats(items: OutlineItemLike[] = []): { leafCount: number; 
   let leafCount = 0;
   let mermaidCount = 0;
   for (const item of items || []) {
+    mermaidCount += countMermaidBlocks(String(item.content || ''));
     if (item.children?.length) {
       const childStats = countOutlineStats(item.children);
       leafCount += childStats.leafCount;
       mermaidCount += childStats.mermaidCount;
     } else {
       leafCount += 1;
-      mermaidCount += countMermaidBlocks(String(item.content || ''));
     }
   }
   return { leafCount, mermaidCount };
@@ -244,10 +246,9 @@ function countOutlineStats(items: OutlineItemLike[] = []): { leafCount: number; 
 function collectOutlineContents(items: OutlineItemLike[] = []): string[] {
   const contents: string[] = [];
   for (const item of items || []) {
+    if (String(item.content || '').trim()) contents.push(String(item.content));
     if (item.children?.length) {
       contents.push(...collectOutlineContents(item.children));
-    } else {
-      contents.push(String(item.content || ''));
     }
   }
   return contents;
@@ -294,7 +295,7 @@ interface ParagraphOptions {
   pageBreakBefore?: boolean;
   alignment?: DocxAlignment;
   bullet?: { level: number };
-  numbering?: { reference: string; level: number };
+  numbering?: { reference: string; level: number } | false;
   before?: number;
   after?: number;
   line?: number;
@@ -459,7 +460,7 @@ function buildChapterHeadingRow(exportFormat: ExportFormatLike | null, headingPa
   });
 }
 
-function buildChapterContentRow(exportFormat: ExportFormatLike | null, bodyChildren: Paragraph[]): TableRow | undefined {
+function buildChapterContentRow(exportFormat: ExportFormatLike | null, bodyChildren: (Paragraph | Table)[]): TableRow | undefined {
   const frame = getChapterFrameConfig(exportFormat);
   if (!frame) return undefined;
   const border = { style: BorderStyle.SINGLE, size: 6, color: frame.color };
@@ -629,7 +630,7 @@ function tableCellWidth(columnSpan: number, totalColumns: number): number {
   return Math.round((DOCX_TABLE_WIDTH_TWIPS * safeSpan) / safeTotal);
 }
 
-function createTableCell(opts: { children: Paragraph[]; context: ExportContext; isHeader?: boolean; isFirstColumn?: boolean; columnSpan?: number; totalColumns?: number }): TableCell {
+function createTableCell(opts: { children: Paragraph[]; context: ExportContext; isHeader?: boolean; isFirstColumn?: boolean; columnSpan?: number; totalColumns?: number; verticalMerge?: 'restart' | 'continue' }): TableCell {
   const safeSpan = Math.max(1, opts.columnSpan || 1);
   const table = getTableStyle(opts.context);
   const cellStyle = getTableCellStyle(opts.context, { isHeader: opts.isHeader, isFirstColumn: opts.isFirstColumn });
@@ -642,6 +643,7 @@ function createTableCell(opts: { children: Paragraph[]; context: ExportContext; 
     shading: { type: ShadingType.CLEAR, fill: normalizeDocxColor(cellStyle?.background_color as string | undefined, 'FFFFFF') },
     margins: tableCellMargins(opts.context),
     columnSpan: safeSpan > 1 ? safeSpan : undefined,
+    verticalMerge: opts.verticalMerge,
     width: fullWidth ? { size: tableCellWidth(safeSpan, opts.totalColumns || 1), type: WidthType.DXA } : undefined,
     verticalAlign,
   });
@@ -1154,12 +1156,28 @@ async function htmlInlineRuns($: CheerioAPI, nodes: HtmlNode[], context: ExportC
 
 async function htmlTableToDocx($: CheerioAPI, tableNode: HtmlNode, context: ExportContext): Promise<Table[]> {
   const rows: TableRow[] = [];
+  type GridCell = { node: HtmlNode; columnSpan: number; column: number; verticalMerge?: 'restart' | 'continue' };
+  const pending = new Map<number, { cell: GridCell; remaining: number }>();
   const rowDescriptors = ($(tableNode as never).find('tr').toArray() as HtmlNode[]).map((rowNode) => {
-    const cells = ($(rowNode as never).children('th,td').toArray() as HtmlNode[]).map((cellNode) => ({
-      node: cellNode,
-      columnSpan: normalizeColumnSpan(($(cellNode as never).attr('colspan') as string)),
-    }));
-    return { cells, columnCount: cells.reduce((sum, cell) => sum + cell.columnSpan, 0) };
+    const cells: GridCell[] = [];
+    const occupied = new Set<number>();
+    for (const [column, span] of pending) {
+      cells.push({ ...span.cell, verticalMerge: 'continue' });
+      for (let offset = 0; offset < span.cell.columnSpan; offset++) occupied.add(column + offset);
+      if (--span.remaining === 0) pending.delete(column);
+    }
+    let column = 0;
+    for (const cellNode of ($(rowNode as never).children('th,td').toArray() as HtmlNode[])) {
+      const columnSpan = normalizeColumnSpan($(cellNode as never).attr('colspan') as string);
+      while (Array.from({ length: columnSpan }, (_, offset) => column + offset).some(c => occupied.has(c))) column++;
+      const rowSpan = Math.max(1, Math.min(1000, Number.parseInt($(cellNode as never).attr('rowspan') || '1', 10) || 1));
+      const cell: GridCell = { node: cellNode, columnSpan, column, ...(rowSpan > 1 ? { verticalMerge: 'restart' as const } : {}) };
+      cells.push(cell);
+      if (rowSpan > 1) pending.set(column, { cell, remaining: rowSpan - 1 });
+      column += columnSpan;
+    }
+    cells.sort((a, b) => a.column - b.column);
+    return { cells, columnCount: Math.max(0, ...cells.map(cell => cell.column + cell.columnSpan)) };
   }).filter((row) => row.cells.length);
   const maxColumns = Math.max(1, ...rowDescriptors.map((row) => row.columnCount));
   for (const [rowIndex, row] of rowDescriptors.entries()) {
@@ -1175,12 +1193,13 @@ async function htmlTableToDocx($: CheerioAPI, tableNode: HtmlNode, context: Expo
       const cellStyle = getTableCellStyle(context, { isHeader, isFirstColumn }) as Record<string, unknown>;
       const remainingSpan = cellIndex === row.cells.length - 1 ? maxColumns - row.columnCount : 0;
       cells.push(createTableCell({
-        children: [paragraph(await htmlInlineRuns($, ($(cellNode as never).contents().toArray() as HtmlNode[]), context, tableCellRunMarks(cellStyle)), tableCellParagraphOptions(cellStyle))],
+        children: [paragraph(cell.verticalMerge === 'continue' ? [] : await htmlInlineRuns($, ($(cellNode as never).contents().toArray() as HtmlNode[]), context, tableCellRunMarks(cellStyle)), tableCellParagraphOptions(cellStyle))],
         context,
         isHeader,
         isFirstColumn,
         columnSpan: cell.columnSpan + Math.max(0, remainingSpan),
         totalColumns: maxColumns,
+        verticalMerge: cell.verticalMerge,
       }));
     }
     rows.push(new TableRow({ children: cells }));
@@ -1318,7 +1337,8 @@ async function htmlHeadingToDocxBlocks($: CheerioAPI, node: HtmlNode, context: E
   const mdLevel = Math.min(Math.max(parseInt(htmlTagName(node).slice(1), 10) || 1, 1), 6);
   const style = getHeadingStyle(context.exportFormat, mdLevel);
   const headingOpts: ParagraphOptions = {
-    heading: headingLevel(mdLevel),
+    // Only saved outline nodes enter Word navigation/TOC. Body subheadings
+    // retain visual styling without becoming extra formal chapters.
     before: style ? (style.spacing_before_pt as number) * 20 : (mdLevel === 1 ? 280 : 180),
     after: style ? (style.spacing_after_pt as number) * 20 : 120,
     indent: { left: 0, right: 0, firstLine: 0, hanging: 0 },
@@ -1331,7 +1351,7 @@ async function htmlHeadingToDocxBlocks($: CheerioAPI, node: HtmlNode, context: E
   if (style) {
     runMarks.font = (style.font as string) || '黑体';
     runMarks.size = chineseSizeToHalfPt((style.size as string) || '小四');
-    runMarks.bold = false;
+    runMarks.bold = true;
   } else {
     runMarks.bold = true;
   }
@@ -1421,12 +1441,24 @@ async function addMarkdownContent(children: (Paragraph | Table)[], content: stri
 }
 
 // ── 大纲遍历 ────────────────────────────────────────────────────────────────
+async function appendHiddenFillContent(children: (Paragraph | Table)[], item: OutlineItemLike, context: ExportContext): Promise<void> {
+  const content = String(item.content || '').trim();
+  if (!content) return;
+  // A generic export has no original template slot. Keep the value readable
+  // under its owner, but never promote internal fields to Word headings.
+  children.push(paragraph([textRun(String(item.title || ''), { bold: true })]));
+  await addMarkdownContent(children, content.replace(/^\s{0,3}#{1,6}\s+(.+)$/gm, '**$1**'), context);
+}
+
 function buildOutlineHeadingParagraph(item: OutlineItemLike, context: ExportContext, level: number, options: { compact?: boolean; manualNumbering?: boolean; disablePageBreakBefore?: boolean; omitNumbering?: boolean; disableIndent?: boolean } = {}): Paragraph {
   const style = getHeadingStyle(context.exportFormat, level);
-  const nativeHeadingNumbering = levelUsesNativeNumbering(context.exportFormat, level) && !options.manualNumbering && !options.omitNumbering;
-  const displayTitle = options.omitNumbering
+  const originalTitle = sourceHeadingTitle(item);
+  const nativeHeadingNumbering = originalTitle === undefined && levelUsesNativeNumbering(context.exportFormat, level) && !options.manualNumbering && !options.omitNumbering;
+  const displayTitle = originalTitle ?? (options.omitNumbering
     ? String(item.title || '')
-    : (nativeHeadingNumbering ? String(item.title || '') : formatOutlineTitle(item.id, String(item.title || ''), style || { numbering_format: 'outline-decimal' }));
+    : (nativeHeadingNumbering ? String(item.title || '') : formatOutlineTitle(
+      context.outlineDisplayIds?.get(item.id) || item.id, String(item.title || ''), style || { numbering_format: 'outline-decimal' },
+    )));
   const runOptions: RunOptions = { bold: false };
   if (style) {
     runOptions.font = (style.font as string) || '黑体';
@@ -1445,6 +1477,7 @@ function buildOutlineHeadingParagraph(item: OutlineItemLike, context: ExportCont
     line: style ? 240 * ((style.line_spacing as number) || 1) : undefined,
   };
   paraOptions.indent = { left: 0, right: 0, firstLine: 0, hanging: 0 };
+  if (originalTitle !== undefined) paraOptions.numbering = false;
   if (nativeHeadingNumbering) {
     context.usesHeadingNumbering = true;
     paraOptions.numbering = { reference: HEADING_NUMBERING_REFERENCE, level: Math.min(level - 1, 5) };
@@ -1454,7 +1487,14 @@ function buildOutlineHeadingParagraph(item: OutlineItemLike, context: ExportCont
 
 async function addChapterFrameRows(rows: TableRow[], items: OutlineItemLike[], context: ExportContext, level = 1): Promise<void> {
   for (const item of items || []) {
-    const isLeaf = !item.children?.length;
+    if (!isExportHeading(item)) {
+      const body: (Paragraph | Table)[] = [];
+      await appendHiddenFillContent(body, item, context);
+      if (body.length) rows.push(buildChapterContentRow(context.exportFormat, body) as TableRow);
+      await addChapterFrameRows(rows, item.children || [], context, level);
+      continue;
+    }
+    const isLeaf = !item.children?.length || isWholeForm(item);
     const useLeafColumns = isLeaf && (context.exportFormat?.heading_border as Record<string, unknown> | undefined)?.min_heading_left_enabled === true;
     if (useLeafColumns) {
       const bodyChildren: Paragraph[] = [];
@@ -1474,12 +1514,12 @@ async function addChapterFrameRows(rows: TableRow[], items: OutlineItemLike[], c
       buildOutlineHeadingParagraph(item, context, level, { compact: true, disableIndent: true, manualNumbering: true, disablePageBreakBefore: true }),
       level,
     ) as TableRow);
+    if (String(item.content || '').trim()) {
+      const bodyChildren: (Paragraph | Table)[] = [];
+      await addMarkdownContent(bodyChildren, String(item.content), context);
+      rows.push(buildChapterContentRow(context.exportFormat, bodyChildren) as TableRow);
+    }
     if (isLeaf) {
-      if (String(item.content || '').trim()) {
-        const bodyChildren: Paragraph[] = [];
-        await addMarkdownContent(bodyChildren, String(item.content), context);
-        rows.push(buildChapterContentRow(context.exportFormat, bodyChildren) as TableRow);
-      }
       context.convertedLeafCount = (context.convertedLeafCount || 0) + 1;
       reportConversionProgress(context, `已处理 ${context.convertedLeafCount}/${context.stats?.leafCount || context.convertedLeafCount} 个正文小节。`);
       continue;
@@ -1490,6 +1530,11 @@ async function addChapterFrameRows(rows: TableRow[], items: OutlineItemLike[], c
 
 async function addOutlineItems(children: (Paragraph | Table)[], items: OutlineItemLike[], context: ExportContext, level = 1): Promise<void> {
   for (const item of items || []) {
+    if (!isExportHeading(item)) {
+      await appendHiddenFillContent(children, item, context);
+      await addOutlineItems(children, item.children || [], context, level);
+      continue;
+    }
     const useChapterFrame = level === 1 && getChapterFrameConfig(context.exportFormat);
     if (useChapterFrame) {
       const rows: TableRow[] = [];
@@ -1499,8 +1544,8 @@ async function addOutlineItems(children: (Paragraph | Table)[], items: OutlineIt
       continue;
     }
     children.push(buildOutlineHeadingParagraph(item, context, level));
-    if (!item.children?.length) {
-      if (String(item.content || '').trim()) await addMarkdownContent(children, String(item.content), context);
+    if (String(item.content || '').trim()) await addMarkdownContent(children, String(item.content), context);
+    if (!item.children?.length || isWholeForm(item)) {
       context.convertedLeafCount = (context.convertedLeafCount || 0) + 1;
       reportConversionProgress(context, `已处理 ${context.convertedLeafCount}/${context.stats?.leafCount || context.convertedLeafCount} 个正文小节。`);
       continue;
@@ -1645,6 +1690,7 @@ export async function buildDocxResult(
   const exportFormat = (payload && payload.export_format) || null;
   const stats = countOutlineStats(payload.outline || []);
   const context: ExportContext = {
+    outlineDisplayIds: buildOutlineDisplayIds(payload.outline || []),
     baseDir: payload?.base_dir || payload?.baseDir,
     onProgress: options.onProgress,
     warnings: options.warnings || [],
@@ -1655,7 +1701,7 @@ export async function buildDocxResult(
     imageSuccessCount: 0,
     numberingReferences: [],
     numberingIndex: 0,
-    usesHeadingNumbering: false,
+    usesHeadingNumbering: [1, 2, 3, 4, 5, 6].some(level => levelUsesNativeNumbering(exportFormat, level)),
     unsupportedHtmlTags: new Set(),
     developerLogger: NOOP_LOGGER,
     exportFormat,

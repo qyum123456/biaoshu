@@ -4,7 +4,76 @@ import { buildOutlineFromFixedFormatHint } from './outline-generation';
 import {
   collectVisibleOutlineTitles,
   extractOfficialBidFormatHeadings,
+  hasLockableOfficialFormat,
 } from '../utils/outlineFormatLock';
+import { isContentGenerationTarget } from '../utils/contentGenerationHelpers';
+
+test('原稿数字标题的标点随标题保存，不被转为另一套编号', () => {
+  const headings = extractOfficialBidFormatHeadings('# 第八章 投标文件格式\n## 一、资格证明文件\n## （一）资格材料\n## 1、声明函\n我方承诺。\n## 2．承诺书\n我方承诺。');
+  assert.deepEqual(headings[0].children[0].children.map(item => item.number), ['1、', '2．']);
+});
+
+test('原稿独立表单即使没有 AI 提取字段也必须是可填写节点', () => {
+  const result = buildOutlineFromFixedFormatHint({ documentParts: [], attachments: [], globalRequirements: [], unresolvedItems: [] }, {
+    tenderMarkdown: '# 第八章 投标文件格式\n## 一、投标函\n致采购人：\n我方承诺遵守全部条款。\n## 二、服务方案\n请编写服务方案。',
+  });
+  assert.equal(isContentGenerationTarget(result.outline[0]), true);
+  assert.equal(result.outline[0].contentMode, 'template-fill');
+  assert.equal(result.outline[1].contentMode, 'ai-generate');
+});
+
+test('没有原稿定位的 AI 表格与附件不会改变已锁定的可见目录', () => {
+  const result = buildOutlineFromFixedFormatHint({ documentParts: [{ order: 1, title: '技术文件', kind: 'technical', requiredness: 'required', fields: [], nodes: [], tables: [{ title: 'AI 额外表格' }] }], attachments: [{ order: 1, name: 'AI 额外附件', requiredness: 'required', fields: [] }], globalRequirements: [], unresolvedItems: [] }, {
+    tenderMarkdown: '# 第八章 投标文件格式\n## 一、技术文件\n## （一）服务方案',
+  });
+  assert.deepEqual(collectVisibleOutlineTitles(result.outline).map(n => n.title), ['技术文件', '服务方案']);
+});
+
+test('原稿未编号的身份证明和授权书归入所属资格项，不追加到资格文件末尾', () => {
+  const markdown = `# 第八章 投标文件格式
+## 五、资格证明文件
+## （一）能力证明
+## （二）法人/负责人身份证明及授权委托书
+## 法人/负责人/自然人身份证明
+致：采购人
+## 法定代表人授权委托书
+本授权书声明如下。
+## （三）财务会计制度承诺书
+## 六、符合性审查响应详情
+## （一）联合体投标声明函`;
+  const official = extractOfficialBidFormatHeadings(markdown);
+  assert.deepEqual(official[0].children[1].children.map(n => n.title), ['法人/负责人/自然人身份证明', '法定代表人授权委托书']);
+  assert.deepEqual(official[0].children[1].numberParts, [8, 5, 2]);
+  assert.deepEqual(official[1].children[0].numberParts, [8, 6, 1]);
+  const result = buildOutlineFromFixedFormatHint({
+    documentParts: [{ order: 5, title: '五、资格证明文件', kind: 'qualification', requiredness: 'required', fields: [],
+      tables: [{ title: '法定代表人授权委托书', source: '第八章 投标文件格式(二)' }], nodes: [] }],
+    attachments: [], globalRequirements: [], unresolvedItems: [],
+  }, { tenderMarkdown: markdown });
+  const qualification = result.outline[0];
+  const visible = collectVisibleOutlineTitles([qualification]);
+  assert.equal(visible.filter(n => n.title === '法定代表人授权委托书').length, 1);
+  assert.equal(visible.find(n => n.title === '法定代表人授权委托书')?.depth, 3);
+});
+
+test('已识别原稿目录时，没有来源位置的 AI 补充标题不能混入正式目录', () => {
+  const result = buildOutlineFromFixedFormatHint({
+    documentParts: [{ order: 1, title: '技术文件', kind: 'technical', requiredness: 'required', fields: [], tables: [],
+      nodes: [{ title: '模型额外发挥', kind: 'generated_content', fields: [], tables: [], children: [] }] }],
+    attachments: [], globalRequirements: [], unresolvedItems: [],
+  }, { tenderMarkdown: '# 第八章 投标文件格式\n## 一、技术文件\n## （一）服务方案' });
+  assert.deepEqual(collectVisibleOutlineTitles(result.outline).map(n => n.title), ['技术文件', '服务方案']);
+});
+
+test('跨行承诺书标题提取完整且按固定表单填写', () => {
+  const title = '参加政府采购活动前3年内在经营活动中没有重大违法记录的承诺书';
+  const markdown = '# 第八章 投标文件格式\n\n# 五、资格证明文件\n\n# （六）参加政府采购活动前3年内在经营活动中没有重大违法记录的\n\n承诺书\n\n我单位承诺如下。';
+  const headings = extractOfficialBidFormatHeadings(markdown);
+  assert.equal(headings[0].children[0].title, title);
+  const result = buildOutlineFromFixedFormatHint({ documentParts: [], attachments: [], globalRequirements: [], unresolvedItems: [] }, { tenderMarkdown: markdown });
+  const item = (result.outline[0].children as Array<Record<string, unknown>>)[0];
+  assert.equal(item.contentMode, 'template-fill');
+});
 
 test('locks outline skeleton to extracted fixed-format parts and attachments', () => {
   const result = buildOutlineFromFixedFormatHint({
@@ -59,6 +128,95 @@ test('keeps loose fields hidden while promoting official tables in the locked ou
   assert.deepEqual(children.map((item) => item.title), ['投标人名称', '分项报价表']);
   assert.deepEqual(children.map((item) => item.contentMode), ['template-fill', 'template-fill']);
   assert.deepEqual(children.map((item) => item.hiddenFromOutline), [true, false]);
+});
+
+test('deduplicates sibling headings when one copy includes a Chinese enumeration prefix', () => {
+  const title = '\u8d44\u683c\u8bc1\u660e\u6750\u6599';
+  const numberedTitle = '\uFF08\u4E00\uFF09' + title;
+  const result = buildOutlineFromFixedFormatHint({
+    documentParts: [{
+      order: 1,
+      title: '\u6280\u672f\u90e8\u5206\u683c\u5f0f',
+      kind: 'technical',
+      requiredness: 'required',
+      instructions: '',
+      fields: [],
+      tables: [],
+      nodes: [
+        { title, kind: 'generated_content', instructions: 'official heading', fields: [], tables: [], children: [] },
+        { title: numberedTitle, kind: 'generated_content', instructions: 'duplicate node', fields: [], tables: [], children: [] },
+      ],
+    }],
+    attachments: [],
+    globalRequirements: [],
+    unresolvedItems: [],
+  }, {
+    tenderMarkdown: [
+      '## 7 \u6295\u6807\u6587\u4ef6\u683c\u5f0f',
+      '## 7.1 \u6280\u672f\u90e8\u5206\u683c\u5f0f',
+      `## 7.1.1 ${title}`,
+    ].join('\n'),
+  });
+
+  const children = result.outline[0].children as Array<Record<string, unknown>>;
+  assert.deepEqual(children.map((item) => item.title), [title]);
+  assert.equal(children[0].description, 'official heading');
+});
+
+test('marks an unclassified official leaf heading as a body-generation target', () => {
+  const title = '\u98ce\u9669\u7ba1\u7406\u4e0e\u5e94\u6025\u9884\u6848';
+  const result = buildOutlineFromFixedFormatHint({
+    documentParts: [{
+      order: 1,
+      title: '\u6280\u672f\u90e8\u5206\u683c\u5f0f',
+      kind: 'technical',
+      requiredness: 'required',
+      instructions: '',
+      fields: [],
+      tables: [],
+      nodes: [],
+    }],
+    attachments: [],
+    globalRequirements: [],
+    unresolvedItems: [],
+  }, {
+    tenderMarkdown: [
+      '## 7 \u6295\u6807\u6587\u4ef6\u683c\u5f0f',
+      '## 7.1 \u6280\u672f\u90e8\u5206\u683c\u5f0f',
+      `## 7.1.1 ${title}`,
+    ].join('\n'),
+  });
+
+  const leaf = (result.outline[0].children as Array<Record<string, unknown>>)[0];
+  assert.equal(leaf.title, title);
+  assert.equal(leaf.contentMode, 'ai-generate');
+});
+
+test('numbered hint variants enrich existing official headings without appending duplicates', () => {
+  const result = buildOutlineFromFixedFormatHint({
+    documentParts: [{
+      order: 1, title: '符合性审查响应详情', kind: 'business', requiredness: 'required', instructions: '',
+      fields: [], tables: [], nodes: [
+        { title: '(二) 声明函(无关联企业情形)', kind: 'fixed_form', instructions: '无关联企业时填写', fields: [], tables: [], children: [] },
+        { title: '（六）参加政府采购活动前3年内没有重大违法记录的承诺书', kind: 'fixed_form', instructions: '按真实情况承诺', fields: [], tables: [], children: [] },
+      ],
+    }],
+    attachments: [], globalRequirements: [], unresolvedItems: [],
+  }, { tenderMarkdown: [
+    '# 第八章 投标文件格式',
+    '## 六、符合性审查响应详情',
+    '## （二）投标供应商关联性企业说明',
+    '## 1、与投标供应商存在关联企业明细表',
+    '## 2、声明函',
+    '## （六）参加政府采购活动前3年内没有重大违法记录的',
+  ].join('\n') });
+  assert.deepEqual(collectVisibleOutlineTitles(result.outline).map(({ depth, title }) => ({ depth, title })), [
+    { depth: 1, title: '符合性审查响应详情' },
+    { depth: 2, title: '投标供应商关联性企业说明' },
+    { depth: 3, title: '与投标供应商存在关联企业明细表' },
+    { depth: 3, title: '声明函' },
+    { depth: 2, title: '参加政府采购活动前3年内没有重大违法记录的' },
+  ]);
 });
 
 test('does not duplicate a fixed table described in both tables and nodes', () => {
@@ -291,7 +449,8 @@ test('locks the visible outline to official format headings and nests fields, su
   const attachmentChildren = (attachments?.children as Array<Record<string, unknown>> || []).map((item) => item.title);
   assert.ok(attachmentChildren.includes('进度计划安排'));
   assert.ok(attachmentChildren.includes('承担任务状况'));
-  assert.ok(((attachments?.children as Array<Record<string, unknown>>) || []).every((item) => item.hiddenFromOutline !== true || ['投标人名称', '项目编号'].includes(String(item.title))));
+  assert.equal(((attachments?.children as Array<Record<string, unknown>>) || []).find(item => item.title === '承担任务状况')?.hiddenFromOutline, true);
+  assert.ok(!visible.some(item => item.title === '承担任务状况' || item.title === '价格方案汇总表'));
   assert.ok(visible.some((item) => item.title === '分项报价表格式'));
   assert.ok(visible.some((item) => item.title === '装备采购质疑书'));
   assert.ok(!visible.some((item) => ['投标人名称', '项目编号', '密级与保密期限', '附件'].includes(item.title)));
@@ -432,4 +591,105 @@ test('does not treat in-chapter form items or reference TOC lines as the next ch
   assert.deepEqual(dotted.map((item) => item.title), ['商务部分格式', '技术部分格式', '价格部分格式']);
   assert.deepEqual(dotted[1].children.map((item) => item.title), ['技术评分标准索引表', '技术方案']);
   assert.deepEqual(dotted[2].children.map((item) => item.title), ['开标一览表']);
+});
+
+test('ignores 须知 mentions and unnumbered headings that only contain 投标文件格式', () => {
+  const markdown = `# 投标须知
+投标人必须按投标文件格式编制投标文件。
+## 投标文件格式
+投标人应按本章第八章格式编制投标文件。
+## 3 投标文件的递交
+递交地点见公告。
+
+## 第八章 投标文件格式
+## 一、投标函
+## 二、开标一览表
+## 三、投标价格明细表
+
+## 第九章 合同条款
+## 一、一般规定
+`;
+  const headings = extractOfficialBidFormatHeadings(markdown);
+  assert.deepEqual(headings.map((item) => item.title), ['投标函', '开标一览表', '投标价格明细表']);
+  assert.equal(headings.some((item) => /递交|一般规定/.test(item.title)), false);
+});
+
+test('stops an unnumbered official format chapter at the next 第X章', () => {
+  const headings = extractOfficialBidFormatHeadings(`## 投标文件格式
+## 一、投标函
+## 二、开标一览表
+## 第九章 评标办法
+## 一、评标方法
+## 二、评标程序
+`);
+  assert.deepEqual(headings.map((item) => item.title), ['投标函', '开标一览表']);
+  assert.equal(headings.some((item) => /评标/.test(item.title)), false);
+});
+
+test('extracts unhashed 一、 entries inside a dotted format chapter', () => {
+  const headings = extractOfficialBidFormatHeadings(`## 7 投标文件格式
+一、投标函
+二、开标一览表
+三、技术方案
+## 8 合同条款
+`);
+  assert.deepEqual(headings.map((item) => item.title), ['投标函', '开标一览表', '技术方案']);
+  assert.deepEqual(headings.map((item) => item.number), ['一、', '二、', '三、']);
+});
+
+test('ignores leaderless reference TOC lines ending in X', () => {
+  const dotted = extractOfficialBidFormatHeadings(`## 7 投标文件格式
+## 7.1 商务部分格式
+## 目录 (参考格式)
+1. 技术评分标准索引表	X
+2. 技术方案 X
+一、投标函    X
+## 7.2 技术部分格式
+## 7.2.1 技术评分标准索引表
+## 7.2.4 技术方案
+## 7.3 价格部分格式
+## 7.3.1 开标一览表
+## 8 合同条款
+`);
+  assert.deepEqual(dotted.map((item) => item.title), ['商务部分格式', '技术部分格式', '价格部分格式']);
+  assert.deepEqual(dotted[1].children.map((item) => item.title), ['技术评分标准索引表', '技术方案']);
+  assert.deepEqual(dotted[2].children.map((item) => item.title), ['开标一览表']);
+  assert.equal(dotted[0].children.some((item) => item.title === '投标函'), false);
+});
+
+test('keeps official source numbers on locked titles and hides fields', () => {
+  const result = buildOutlineFromFixedFormatHint({
+    documentParts: [{
+      order: 1,
+      title: '商务部分格式',
+      kind: 'business',
+      requiredness: 'required',
+      sourceHint: '7.1 商务部分格式',
+      fields: [{ name: '投标人名称', instruction: '填写企业全称' }],
+      tables: [],
+      nodes: [],
+    }],
+    attachments: [],
+    globalRequirements: [],
+    unresolvedItems: [],
+  }, {
+    tenderMarkdown: `## 7 投标文件格式
+## 7.1 商务部分格式
+## 7.1.3 投标函
+## 8 合同条款
+`,
+  });
+  const visible = result.outline;
+  assert.equal(visible[0].sourceNumber, '7.1');
+  assert.equal((visible[0].children as Array<Record<string, unknown>>)[0].sourceNumber, '7.1.3');
+  assert.deepEqual(collectVisibleOutlineTitles(visible).map((item) => item.title), ['商务部分格式', '投标函']);
+  const hidden = ((visible[0].children || []) as Array<Record<string, unknown>>).filter((item) => item.hiddenFromOutline === true);
+  assert.equal(hidden.some((item) => item.title === '投标人名称'), true);
+});
+
+test('hasLockableOfficialFormat is true only when official headings or hint parts exist', () => {
+  assert.equal(hasLockableOfficialFormat({ officialHeadingCount: 3 }), true);
+  assert.equal(hasLockableOfficialFormat({ officialHeadingCount: 0, hintPartCount: 2 }), true);
+  assert.equal(hasLockableOfficialFormat({ officialHeadingCount: 0, hintAttachmentCount: 1 }), true);
+  assert.equal(hasLockableOfficialFormat({ officialHeadingCount: 0, hintPartCount: 0, hintAttachmentCount: 0 }), false);
 });

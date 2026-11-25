@@ -1,3 +1,4 @@
+import { validateOutlineIdentity } from '../../../shared/outlineContract.mjs';
 // 技术方案状态持久化（按用户隔离）。忠实移植自 client/electron/services/technicalPlanStore.cjs
 // 的**纯状态部分**（loadTechnicalPlan 装配 + 12 个写入方法）。
 // better-sqlite3 同步 → Prisma 异步；snake_case 行 → 混合大小写 DTO（顶层标量 camelCase，
@@ -88,6 +89,10 @@ export interface OutlineItem {
   contentMode?: string;
   contentModeNote?: string;
   hiddenFromOutline?: boolean;
+  templateFillKind?: string;
+  numberParts?: number[];
+  sourceNumber?: string;
+  sourceTemplate?: { kind: 'extracted-markdown'; body: string };
   isMirror?: boolean;
   mirrorSourceText?: string;
   content?: string;
@@ -268,7 +273,7 @@ function normalizeBidSectionExtractionStatus(value: unknown): string {
 }
 
 function isValidOutlineMode(value: unknown): boolean {
-  return value === 'aligned';
+  return value === 'aligned' || value === 'format-locked';
 }
 
 function isValidOutlineExpansionMode(value: unknown): boolean {
@@ -500,6 +505,12 @@ function flattenOutlineItems(items: OutlineItem[] | undefined, parentNodeId: str
       content_mode: normalizeOutlineContentMode(item?.contentMode),
       content_mode_note: item?.contentModeNote ? String(item.contentModeNote) : null,
       hiddenFromOutline: item?.hiddenFromOutline === true,
+      format_metadata: {
+        ...(item.templateFillKind ? { templateFillKind: item.templateFillKind } : {}),
+        ...(Array.isArray(item.numberParts) ? { numberParts: item.numberParts } : {}),
+        ...(typeof item.sourceNumber === 'string' ? { sourceNumber: item.sourceNumber } : {}),
+        ...(item.sourceTemplate?.kind === 'extracted-markdown' && typeof item.sourceTemplate.body === 'string' ? { sourceTemplate: item.sourceTemplate } : {}),
+      },
     });
     if (item?.children?.length) {
       rows.push(...flattenOutlineItems(item.children, nodeId, level + 1));
@@ -687,10 +698,11 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     if (!rows.length) return null;
     const map = new Map<string, OutlineItem>();
     for (const row of rows) {
-      // Only field/table fill leaves are implicit TOC-hidden. Official nested
-      // format entries (attachments, numbered sub-items) keep their saved flag.
+      // An explicit visibility flag is authoritative, including false for
+      // official tables. ID-based defaults apply only to pre-flag snapshots.
       const fixedFormatChild = /^format-part-\d+-(?:field|table)-\d+$/u.test(String(row.nodeId || ''));
       map.set(row.nodeId, {
+        ...readJson<Pick<OutlineItem, 'templateFillKind' | 'numberParts' | 'sourceNumber' | 'sourceTemplate'>>(row.formatMetadataJson, {}),
         id: row.nodeId,
         title: row.title,
         description: row.description || '',
@@ -703,7 +715,7 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
         outlineAttribute: normalizeOutlineAttribute(row.outlineAttribute),
         contentMode: normalizeOutlineContentMode(row.contentMode),
         contentModeNote: row.contentModeNote || undefined,
-        hiddenFromOutline: fixedFormatChild || row.hiddenFromOutline === true,
+        hiddenFromOutline: typeof row.hiddenFromOutline === 'boolean' ? row.hiddenFromOutline : fixedFormatChild,
         children: [],
       });
     }
@@ -718,7 +730,7 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     // nodes visible.
     for (const row of rows) {
       const item = map.get(row.nodeId);
-      if (!item || item.hiddenFromOutline || !row.parentNodeId) continue;
+      if (!item || typeof row.hiddenFromOutline === 'boolean' || item.hiddenFromOutline || !row.parentNodeId) continue;
       if (!/^format-part-\d+-node-\d+(?:-node-\d+)*$/u.test(String(row.nodeId || ''))) continue;
       const parent = map.get(row.parentNodeId);
       if (!parent) continue;
@@ -1123,6 +1135,7 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
   }
 
   async function saveOutlineData(projectId: number, outlineData: OutlineData | null | undefined, client: Db): Promise<void> {
+    if (outlineData?.outline) validateOutlineIdentity(outlineData.outline);
     if (!outlineData?.outline?.length) {
       await client.technicalPlanOutlineNode.deleteMany({ where: { projectId } });
       await client.technicalPlanContentSection.deleteMany({ where: { projectId } });
@@ -1158,6 +1171,7 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
           contentMode: row.content_mode as string,
           contentModeNote: (row.content_mode_note as string | null) ?? null,
           hiddenFromOutline: row.hiddenFromOutline === true,
+          formatMetadataJson: row.format_metadata as Prisma.InputJsonValue,
           updatedAt: ts,
         })),
       });
@@ -1683,7 +1697,6 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
   ): Promise<TechnicalPlanState> {
     const { referenceKnowledgeDocumentIds, referenceKnowledgeItemIds, outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions } = payload || {};
     return updateTechnicalPlan(projectId, {
-      outlineMode: 'aligned',
       outlineExpansionMode: isValidOutlineExpansionMode(outlineExpansionMode) ? outlineExpansionMode : 'ai-complement',
       mirrorProcurementEnabled: mirrorProcurementEnabled !== false,
       outlineWordControlOptions: normalizeOutlineWordControlOptions(outlineWordControlOptions),

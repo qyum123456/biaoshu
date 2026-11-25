@@ -1,3 +1,5 @@
+import { isTemplateFillNode, isWholeForm } from '../../../../shared/outlineContract.mjs';
+import { fillSourceForm, sourceFormSlots, sourceFormMessages, normalizeFormFills, validateFormFills } from '../../technical-plan/sourceForm';
 // L4 runner: content-generation（技术方案正文生成）编排入口。
 // 移植自 client/electron/services/contentGenerationTask.cjs:2946-6515（runContentGenerationTask）。
 //
@@ -17,6 +19,7 @@
 //  - agentService 由 web engine 注入（M1-P7 sidecar）；不可用时各 agent 守卫据此降级，不崩主流程。
 
 import type { TaskRunner } from '../types';
+import { expansionConcurrency, validateIncrementalExpansion, insertExpansion, assertExpansionBounds } from '../utils/incrementalExpansion';
 import { getLiveAgentAiConfig } from '../../config/store';
 import { detectFormatScopeCandidates } from '../../bid-document/docxCompiler';
 import { collectOfficialSlots } from '../../bid-document/instructionalSlots';
@@ -25,13 +28,10 @@ import { buildInstructionalSlotContext, fillInstructionalSlotsForGeneratedConten
 import { composeKnowledgeMaterials } from '../utils/contentKnowledgeReference';
 import {
   CONTENT_GENERATION_AGENT_OUTPUT_FILE,
-  CONTENT_EXPANSION_AGENT_OUTPUT_FILE,
   CONTENT_GENERATION_AGENT_UNAVAILABLE_MESSAGE,
   CONTENT_GENERATION_MODEL_UNCONFIGURED_MESSAGE,
   buildContentGenerationAgentFiles,
   buildContentGenerationAgentPrompt,
-  buildContentExpansionAgentFiles,
-  buildContentExpansionAgentPrompt,
   formatContentAgentProgressMessage,
   createSerializedTaskQueue,
   formatIncompleteSectionsError,
@@ -56,6 +56,7 @@ import {
   now,
   withSection,
   progressFor,
+  expansionWordProgress,
   taskStatusFor,
   createInitialSections,
   collectLeafContexts,
@@ -473,17 +474,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
   }
   const fillFixedFormatNodes = true;
   const allOutlineLeaves = collectLeafContexts(outlineData.outline);
-  // Older projects persisted fixed-format leaves as `other`. Prefer the
-  // explicit mode, but keep those projects runnable using the stable format
-  // ids; if no mode survived at all, treat every leaf as a fill target rather
-  // than failing with a misleading "no AI sections" error.
-  const eligibleOutlineLeaves = allOutlineLeaves.filter(({ item }: any) => isContentGenerationTarget(item, fillFixedFormatNodes));
-  const hasLegacyUnclassifiedLeaves = allOutlineLeaves.some(({ item }: any) => item?.contentMode === undefined || item?.contentMode === null || (item?.contentMode === 'other' && isContentGenerationTarget(item, true)));
-  let leaves = eligibleOutlineLeaves.length ? eligibleOutlineLeaves : hasLegacyUnclassifiedLeaves ? allOutlineLeaves : [];
-  const isTemplateFillNode = (item: any): boolean => item?.contentMode === 'template-fill'
-    || ['field', 'form', 'table'].includes(String(item?.templateFillKind || ''))
-    || /^format-part-\d+-(?:field|table)-\d+$/u.test(String(item?.id || ''))
-    || (/固定格式/u.test(String(item?.contentModeNote || '')) && /只填对应位置|仅填写对应空白项/u.test(String(item?.contentModeNote || '')));
+  let leaves = allOutlineLeaves.filter(({ item }: any) => isContentGenerationTarget(item, fillFixedFormatNodes));
   const generationLeafCount = leaves.filter(({ item }: any) => !isTemplateFillNode(item)).length;
   if (!leaves.length) {
     throw new Error('当前目录没有需要 AI 编写的正文小节；固定表单、表格和附件位置需通过已确认资料填写。');
@@ -491,6 +482,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
   const regenerateRequirement = resume ? contentRuntime.regenerate_requirement : String(payload.requirement || '').trim();
   const aiConfig = aiService.getConfig ? aiService.getConfig() : {};
   const contentConcurrency = normalizeContentConcurrency(aiConfig.concurrency_limit);
+  const expansionLimit = expansionConcurrency(process.env.CONTENT_EXPANSION_CONCURRENCY, contentConcurrency);
   const imageConcurrency = normalizeImageConcurrency(aiConfig.image_model?.concurrency_limit);
   const developerModeEnabled = isDeveloperModeEnabled(aiService);
   const tableRequirement = normalizeTableRequirement(generationOptions.tableRequirement ?? generationOptions.table_requirement);
@@ -870,7 +862,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     }
 
     function updateContentAgentProgress(_step: number, _label: string): void {
-      void updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      void updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
     }
 
     const agentAbortController = new AbortController();
@@ -970,7 +962,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
             throw new Error('等待 Pi Agent 空闲超时，本节未能开始生成。请稍后重试。');
           }
           logs = [...logs, 'Pi Agent 正忙，本节已排队等待空闲后继续生成。'];
-          await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+          await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
           await sleepForAgentRetry(1000);
         }
       }
@@ -987,7 +979,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       return;
     }
     logs = [...logs, message];
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
   }
 
   const referenceKnowledgeItemIds = resolveReferenceItemIds(payload as Record<string, unknown>, storedPlan as Record<string, unknown>);
@@ -997,13 +989,11 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
   const loadedKnowledgeContentMap = await loadContentKnowledgeContentMap(knowledgeBaseService, referenceKnowledgeDocumentIds, (message: string) => {
     logs = [...logs, message];
   });
-  knowledgeItems = usePiAgent
-    ? loadedKnowledgeItems
-    : filterSelectedKnowledgeItems(loadedKnowledgeItems, referenceKnowledgeItemIds);
+  // Both generation engines must honor the same document/item selection. When
+  // no item is selected, the document-level pool remains intact.
+  knowledgeItems = filterSelectedKnowledgeItems(loadedKnowledgeItems, referenceKnowledgeItemIds);
   allowedKnowledgeItemIds = new Set(knowledgeItems.map((item: any) => item.id));
-  knowledgeContentMap = usePiAgent
-    ? loadedKnowledgeContentMap
-    : restrictKnowledgeContentMap(loadedKnowledgeContentMap, referenceKnowledgeItemIds);
+  knowledgeContentMap = restrictKnowledgeContentMap(loadedKnowledgeContentMap, referenceKnowledgeItemIds);
   if (referenceKnowledgeDocumentIds.length) {
     logs = [...logs, knowledgeContentMap.size
       ? `正文生成将从已选 ${referenceKnowledgeDocumentIds.length} 个知识库文档中按小节检索引用（可用正文 ${knowledgeContentMap.size} 条${referenceKnowledgeItemIds.length ? `，已限定 ${referenceKnowledgeItemIds.length} 个条目` : '，未选条目时使用文档内全部条目'}）。`
@@ -1019,6 +1009,13 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     return leaves.reduce((sum: number, { item }: any) => isTemplateFillNode(item)
       ? sum
       : sum + countContentWords(getLeafContentForWords(item)), 0);
+  }
+
+  function currentTaskProgress(): number {
+    if (contentStats.phase === 'expanding' && minimumWords > 0) {
+      return expansionWordProgress(countTotalContentWords(), minimumWords, { running: true });
+    }
+    return progressFor(leaves, sections);
   }
 
   function leafWordStats(): any[] {
@@ -1136,7 +1133,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     const runtime = syncRuntime();
     // Rule 8: 3-stage
     await drainPersist(); // 止住后台节流写，避免与本次全量写交错或事后覆盖
-    const task = await updateTask({ status: 'paused', progress: progressFor(leaves, sections), logs, stats: statsSnapshot(), pause_requested: false });
+    const task = await updateTask({ status: 'paused', progress: currentTaskProgress(), logs, stats: statsSnapshot(), pause_requested: false });
     if (taskControl?.isCurrent && !taskControl.isCurrent()) return;
     technicalPlan = await workspaceStore.updateTechnicalPlan({
       outlineData,
@@ -1146,7 +1143,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       contentGenerationTask: task,
     });
     if (taskControl?.isCurrent && !taskControl.isCurrent()) return;
-    await updateTask({ status: 'paused', progress: progressFor(leaves, sections), logs, stats: statsSnapshot(), pause_requested: false }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'paused', progress: currentTaskProgress(), logs, stats: statsSnapshot(), pause_requested: false }, technicalPlan as unknown as boolean);
   }
 
   function assertAllSectionsGenerated(stage: string): void {
@@ -1240,8 +1237,9 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
   // 代称替换：归一化之后、落库之前，对正文 content 套一层确定性代称→全称替换。
   // 只作用于正文 content；title/description/contentPlan 不经此函数，不受影响。
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const normalizeForSave = (content: any, item: any): string =>
-    sanitizeUngroundedExampleIdentities(
+  const normalizeForSave = (content: any, item: any): string => isWholeForm(item)
+    ? String(content || '')
+    : sanitizeUngroundedExampleIdentities(
       applySubjectReplacement(normalizeLeafContentForSave(content, item), subjectReplacements),
     );
 
@@ -1282,7 +1280,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
         content_metrics: textMetrics(outlineContent),
       });
     }
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), stats: statsSnapshot(), ...taskPartial }, saved as unknown as boolean, {
+    await updateTask({ status: 'running', progress: currentTaskProgress(), stats: statsSnapshot(), ...taskPartial }, saved as unknown as boolean, {
       outlineData: nextOutlineData,
       contentSection: sections[item.id],
       contentRuntime: runtime,
@@ -1298,7 +1296,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     }, leaves);
     schedulePersist();
     const saved = technicalPlan;
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, saved as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, saved as unknown as boolean);
     return saved;
   }
 
@@ -1344,7 +1342,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
         content_metrics: textMetrics(outlineContent),
       });
     }
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), stats: statsSnapshot(), ...taskPartial }, saved as unknown as boolean, {
+    await updateTask({ status: 'running', progress: currentTaskProgress(), stats: statsSnapshot(), ...taskPartial }, saved as unknown as boolean, {
       outlineData: nextOutlineData,
       contentSection: sections[item.id],
       contentRuntime: runtime,
@@ -1375,12 +1373,18 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     storedContentPlans = pruneContentGenerationPlans(nextPlans, leaves);
     schedulePersist();
     const saved = technicalPlan;
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, saved as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, saved as unknown as boolean);
     return saved;
   }
 
   async function planOne(context: any): Promise<void> {
     const { item, parentChapters, siblingChapters } = context;
+    if (isWholeForm(item)) {
+      contentPlans.set(item.id, normalizeContentPlan({}, allowedKnowledgeItemIds, allowedFactTitles));
+      contentStats.planning_completed += 1;
+      await updateTask({ status: 'running', progress: currentTaskProgress(), stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      return;
+    }
     // 镜像采购需求叶子：不走 LLM 编排（正文由 runOne 逐字搬运招标原文），直接落空编排占位，
     // 让 planning 计数与 tasksToRun 对齐，避免进度卡在 <100%。
     if (item?.isMirror === true) {
@@ -1393,7 +1397,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       schedulePersist();
       contentStats.planning_completed += 1;
       logs = [...logs, `镜像章节跳过编排（逐字搬运招标原文）：${item.id} ${item.title || '未命名章节'}`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       return;
     }
     let contentPlan: any;
@@ -1443,7 +1447,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     schedulePersist();
     contentStats.planning_completed += 1;
     logs = [...logs, `编排完成：${item.id} ${item.title || '未命名章节'}（知识库：${contentPlan.knowledge.item_ids.length} 条，事实变量：${contentPlan.facts.titles.length} 项，表格：${contentPlan.table.needed ? '需要' : '不需要'}）`];
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
   }
 
   async function planAll(): Promise<void> {
@@ -1465,12 +1469,12 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     logs = [...logs, planningTargets.length === tasksToRun.length
       ? `开始整体编排决策，共 ${tasksToRun.length} 个小节。`
       : `继续整体编排决策，共 ${tasksToRun.length} 个小节，复用 ${tasksToRun.length - planningTargets.length} 个历史编排。`];
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
     if (planningTargets.length) {
       const [warmupTarget, ...remainingPlanningTargets] = planningTargets;
       logs = [...logs, `开始正文编排预热：${warmupTarget.item.id} ${warmupTarget.item.title || '未命名章节'}。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
       await planOne(warmupTarget);
       await pauseIfRequested('正文生成已在编排预热后暂停，可导出当前已完成内容，稍后继续。');
@@ -1478,7 +1482,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       if (remainingPlanningTargets.length) {
         await startFanoutAfterWarmup(`正文编排预热完成，开始并发编排剩余 ${remainingPlanningTargets.length} 个小节。`);
         logs = [...logs, `开始并发编排剩余 ${remainingPlanningTargets.length} 个小节。`];
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
         await runItemsWithWorkerPool(remainingPlanningTargets, contentConcurrency, planOne, isPauseRequested);
       }
     }
@@ -1500,12 +1504,12 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     logs = [...logs, `整体编排完成：表格候选 ${tableCandidates.length} 个，${runLimits.maxTablesForRun === null ? '保持现有编排' : `入选 ${selectedTableIds.size} 个`}。`];
     await persistContentPlans(tasksToRun);
     contentStats.phase = 'generating';
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
   }
 
   async function startFanoutAfterWarmup(message: string): Promise<void> {
     logs = [...logs, message];
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
     await pauseIfRequested('正文生成已在提示词缓存预热后暂停，可导出当前已完成内容，稍后继续。');
   }
 
@@ -1527,9 +1531,9 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       ...initialIllustrationPatch,
       contentGenerationRuntime: initialRuntime,
       referenceKnowledgeDocumentIds,
-      contentGenerationTask: await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }),
+      contentGenerationTask: await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }),
     });
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean, {
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean, {
       contentRuntime: initialRuntime,
       technicalPlanPatch: {
         outlineData,
@@ -1560,14 +1564,14 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       .map(({ context }: any) => context);
     if (!restoreTargets.length && !rebuildTargets.length) {
       logs = [...logs, '原方案还原：当前待生成小节均已完成还原，跳过还原阶段。'];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       return;
     }
 
     contentStats.phase = 'restoring';
     technicalPlan = await workspaceStore.updateTechnicalPlan({ contentGenerationRuntime: syncRuntime({ phase: 'restoring' }) });
     logs = [...logs, `开始原方案还原：${originalPlanSegments.length} 个原文段，${restoreTargets.length} 个候选叶子小节，${rebuildTargets.length} 个小节可直接重建原文。`];
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
     const assignedSourceIds = new Set<string>();
     let restoredCount = 0;
@@ -1605,7 +1609,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
           target_count: restoreTargets.length,
           original_segment_count: originalPlanSegments.length,
         });
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
         let validatedRestoreResult = null;
         const { agentResult, outputContent } = await runContentAgentTask({
           title: '原方案正文还原映射 Agent',
@@ -1651,7 +1655,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
           repairMessagesBuilder: (context: any) => buildOriginalRestoreRepairMessages(context, restoreTargets, originalPlanSegments),
           progressCallback: async (message: string) => {
             logs = [...logs, message || '原方案还原映射格式校验失败，正在修复'];
-            await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+            await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
           },
         });
       }
@@ -1682,7 +1686,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     logs = [...logs, `原方案还原完成：已还原 ${restoredCount} 个小节，未分配原文段 ${unassignedCount} 个。`];
     contentStats.phase = 'generating';
     technicalPlan = await workspaceStore.updateTechnicalPlan({ contentGenerationRuntime: syncRuntime({ phase: 'generating' }) });
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
   }
 
   async function prepareSingleSectionPlan(): Promise<void> {
@@ -1698,10 +1702,10 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       contentPlans.set(singleItemId, storedContentPlan.plan);
       contentStats.planning_completed = 1;
       logs = [...logs, `复用历史编排：${context.item.id} ${context.item.title || '未命名章节'}。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
     } else {
       logs = [...logs, `未找到可复用历史编排结果，将仅重新编排当前小节：${context.item.id} ${context.item.title || '未命名章节'}。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       await planOne(context);
       await pauseIfRequested('正文生成已在小节编排后暂停，可导出当前已完成内容，稍后继续。');
       await persistContentPlans([context]);
@@ -1710,7 +1714,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
 
     await pauseIfRequested('正文生成已在小节编排阶段暂停，可导出当前已完成内容，稍后继续。');
     contentStats.phase = 'generating';
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
   }
 
   // 镜像采购需求叶子搬运：不走 LLM，逐字搬运招标原文（item.mirrorSourceText），
@@ -1800,20 +1804,45 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
         : buildChapterContentMessages({ chapter: item, projectOverview, selectedFactsText, regenerateRequirement, contentPlan, knowledgeContents, bidderName: projectBidderName, wordControl: itemWordControl, generationTarget, tenderContextText });
 
       let generatedContent: string;
-      if (usePiAgent) {
+      if (isWholeForm(item)) {
+        const sourceBody = String(item.sourceTemplate.body);
+        const evidence = [projectBidderName ? `投标人名称：${projectBidderName}` : '', selectedFactsText, tenderContextText, ...knowledgeContents].filter(Boolean).join('\n\n');
+        const messages = sourceFormMessages(item.title || '', sourceBody, evidence);
+        let values: unknown = { fills: [] };
+        if (sourceFormSlots(sourceBody).length) {
+          if (usePiAgent) {
+            const result = await runQueuedContentAgentTask({
+              title: `固定表单填写-${item.id}`, prompt: `${messages[0].content}\n读取 source-form.md 和 evidence.md，结果写入 form-values.json。`,
+              outputFile: 'form-values.json',
+              files: [{ path: 'source-form.md', content: messages[1].content.split('\n\n填写依据：')[0] }, { path: 'evidence.md', content: evidence }, { path: 'form-values.json', content: '' }],
+              eventPrefix: 'content.source_form', activityLabel: '正在填写固定表单',
+              startPauseMessage: '固定表单填写已暂停。', resultPauseMessage: '固定表单回写前已暂停。', pausedLogMessage: '固定表单填写已暂停，原稿未改动。',
+            });
+            values = JSON.parse(String(result.outputContent).trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''));
+            validateFormFills(values);
+          } else {
+            values = await aiService.collectJsonResponse({ messages, temperature: 0.1, logTitle: `固定表单填写-${item.id}`,
+              progressLabel: '固定表单填写', failureMessage: '固定表单填写结果格式无效', normalizer: normalizeFormFills, validator: validateFormFills });
+          }
+        }
+        const filled = fillSourceForm(sourceBody, values, evidence);
+        generatedContent = filled.content;
+        logs = [...logs, `固定表单 ${item.title}：原文和表格结构保持，已填 ${filled.filled} 个空位，${filled.unresolved} 个空位待补充。`];
+      } else if (usePiAgent) {
         const requirement = deriveSectionFillRequirements({
           item,
           parents: context.parentChapters,
           officialSlots,
         });
         logs = [...logs, `已梳理填写要求：${item.id} ${item.title || '未命名章节'}（${requirement.needs.length} 项），开始按查询词检索依据。`];
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
         const knowledgeSelected = Array.isArray(referenceKnowledgeDocumentIds) && referenceKnowledgeDocumentIds.length > 0;
         const retrieval = retrieveSectionEvidence(requirement, {
           tenderMarkdown,
           tenderOriginalMarkdown,
           outlineItems: outlineData.outline,
           knowledgeSelected,
+          knowledgeExplicitlySelected: Array.isArray(referenceKnowledgeItemIds) && referenceKnowledgeItemIds.length > 0,
           knowledgeMaterials: knowledgeSelected ? composeKnowledgeMaterials(knowledgeItems, knowledgeContentMap) : [],
           generatedMaterials: (leaves || []).map(({ item: leaf }: any) => ({
             id: leaf?.id,
@@ -1824,7 +1853,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
         logs = [...logs, retrieval.hits.length
           ? `已为 ${item.id} 检索到 ${retrieval.hits.length} 条依据${retrieval.knowledgeQueried ? `，其中知识库 ${retrieval.knowledgeHitCount} 条` : '，未检索知识库'}。`
           : `未检索到 ${item.id} 的可引用依据，将标「待补充」，不编造。`];
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
         const { outputContent } = await runQueuedContentAgentTask({
           title: `正文生成 Agent-${item.id}`,
           prompt: buildContentGenerationAgentPrompt(requirement),
@@ -1854,7 +1883,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
           restored_content_metrics: textMetrics(previousContent),
           knowledge_content_count: knowledgeContents.length,
         });
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
         const { agentResult, outputContent } = await runContentAgentTask({
           title: `已还原正文优化扩写 Agent-${item.id}`,
           prompt: buildAgentRestoredChapterContentPrompt(),
@@ -1899,7 +1928,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
           lastError = new Error('文本模型返回空正文');
           if (attempt < 2) {
             logs = [...logs, `正文请求第 ${attempt} 次未得到有效内容，正在重试：${item.id} ${item.title || '未命名章节'}。`];
-            await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+            await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
           }
         }
         if (!String(generatedContent || '').trim()) {
@@ -1909,7 +1938,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
 
       rawContent = generatedContent || ''; // The prompt requests a complete section, not a continuation.
 
-      content = stripRepeatedChapterTitle(normalizeGeneratedMarkdown(rawContent), item);
+      content = isWholeForm(item) ? rawContent : stripRepeatedChapterTitle(normalizeGeneratedMarkdown(rawContent), item);
       if (!content.trim()) throw new Error('模型输出清理后为空，请重试该小节');
       logs = [...logs, needsRestoredOptimization
         ? `原方案优化扩写完成：${item.id} ${item.title || '未命名章节'}`
@@ -1987,7 +2016,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
 
     for (const { key, context } of warmups) {
       logs = [...logs, `开始${label}预热（${formatContentPromptWarmupLabel(key)}）：${context.item.id} ${context.item.title || '未命名章节'}。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
       await runOne(context);
       await pauseIfRequested(`正文生成已在${label}预热后暂停，可导出当前已完成内容，稍后继续。`);
@@ -2002,7 +2031,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       logs = [...logs, warmups.length
         ? `开始并发生成剩余 ${remainingTargets.length} 个小节。`
         : `${label}无需分组预热，开始并发生成 ${remainingTargets.length} 个小节。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       await runItemsWithWorkerPool(remainingTargets, contentConcurrency, runOne, isPauseRequested);
     }
   }
@@ -2024,9 +2053,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       contentPlans.delete(itemId);
     }
     const allRestoredLeaves = collectLeafContexts(outlineData.outline as any[]);
-    const eligibleRestoredLeaves = allRestoredLeaves.filter(({ item }: any) => isContentGenerationTarget(item, fillFixedFormatNodes));
-    const hasUnclassifiedRestoredLeaves = allRestoredLeaves.some(({ item }: any) => item?.contentMode === undefined || item?.contentMode === null || (item?.contentMode === 'other' && isContentGenerationTarget(item, true)));
-    leaves = eligibleRestoredLeaves.length ? eligibleRestoredLeaves : hasUnclassifiedRestoredLeaves ? allRestoredLeaves : [];
+    leaves = allRestoredLeaves.filter(({ item }: any) => isContentGenerationTarget(item, fillFixedFormatNodes));
     sections = createInitialSections(leaves, sections);
     storedContentPlans = pruneContentGenerationPlans(storedContentPlans, leaves);
     pruneRuntimeContentPlans();
@@ -2039,7 +2066,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       contentGenerationRuntime: runtime,
     });
     const saved = technicalPlan;
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, saved as unknown as boolean, {
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, saved as unknown as boolean, {
       outlineData,
       contentRuntime: runtime,
       technicalPlanPatch: {
@@ -2108,7 +2135,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     let minimumReachedLogged = false;
     let pauseLogged = false;
 
-    await appendDeveloperLog(`扩写工作池启动：并发 ${contentConcurrency}，候选 ${cycleIds.filter((itemId: string) => !attemptedIds.has(itemId)).length} 个，当前 ${currentWords}/${minimumWords} 字。`);
+    await appendDeveloperLog(`扩写工作池启动：并发 ${expansionLimit}，候选 ${cycleIds.filter((itemId: string) => !attemptedIds.has(itemId)).length} 个，当前 ${currentWords}/${minimumWords} 字。`);
 
     function remainingCandidateCount(): number {
       const statsById = new Map(leafWordStats().map((context: any) => [context.item.id, context]));
@@ -2138,7 +2165,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     }
 
     await runWorkerPool({
-      limit: contentConcurrency,
+      limit: expansionLimit,
       shouldStop: () => currentWords >= minimumWords || isPauseRequested(),
       getNextItem() {
         if (currentWords >= minimumWords) {
@@ -2162,7 +2189,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
         return context;
       },
       onItemStart(context: any, activeCount: number) {
-        void appendDeveloperLog(`扩写请求发出：${context.item.id} ${context.item.title || '未命名章节'}，在飞 ${activeCount}/${contentConcurrency}。`);
+        void appendDeveloperLog(`扩写请求发出：${context.item.id} ${context.item.title || '未命名章节'}，在飞 ${activeCount}/${expansionLimit}。`);
       },
       async worker(context: any) {
         try {
@@ -2181,7 +2208,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       },
       async onItemComplete(_context: any, item: any, activeCount: number) {
         currentWords = countTotalContentWords();
-        await appendDeveloperLog(`扩写请求完成：${item.id} ${item.title || '未命名章节'}，当前 ${currentWords}/${minimumWords} 字，在飞 ${activeCount}/${contentConcurrency}。`);
+        await appendDeveloperLog(`扩写请求完成：${item.id} ${item.title || '未命名章节'}，当前 ${currentWords}/${minimumWords} 字，在飞 ${activeCount}/${expansionLimit}。`);
         if (currentWords >= minimumWords) {
           if (!minimumReachedLogged) {
             void appendDeveloperLog('扩写已达最低字数，停止调度新请求，等待已发出的请求完成。');
@@ -2215,6 +2242,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       tenderOriginalMarkdown,
       outlineItems: outlineData.outline,
       knowledgeSelected,
+      knowledgeExplicitlySelected: Array.isArray(referenceKnowledgeItemIds) && referenceKnowledgeItemIds.length > 0,
       knowledgeMaterials: knowledgeSelected ? composeKnowledgeMaterials(knowledgeItems, knowledgeContentMap) : [],
       generatedMaterials: (leaves || []).map(({ item: leaf }: any) => ({
         id: leaf?.id,
@@ -2249,7 +2277,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     const { item } = context;
     if (item?.isMirror === true) {
       logs = [...logs, `${options.label}跳过镜像章节：${item.id} ${item.title || '未命名章节'}。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       return false;
     }
     const content = getLeafContentForWords(item);
@@ -2263,38 +2291,14 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     const retrieval = retrieveEvidenceForLeaf(item, context.parentChapters || []);
     const evidenceText = renderSectionEvidenceMarkdown(retrieval);
     logs = [...logs, `开始${options.label}：${item.id} ${item.title || '未命名章节'}（当前 ${words} 字，目标 ${options.targetWords} 字）。`];
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
+    const heartbeat = setInterval(() => {
+      void updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    }, 5000);
     try {
       let nextContent: string;
-      if (options.mode === 'expand' && usePiAgent) {
-        const requirement = deriveSectionFillRequirements({
-          item,
-          parents: context.parentChapters,
-          officialSlots,
-        });
-        const { outputContent } = await runQueuedContentAgentTask({
-          title: `正文扩写 Agent-${item.id}`,
-          prompt: buildContentExpansionAgentPrompt({
-            requirement,
-            currentWords: words,
-            targetWords: options.targetWords,
-          }),
-          outputFile: CONTENT_EXPANSION_AGENT_OUTPUT_FILE,
-          files: buildContentExpansionAgentFiles({
-            requirement,
-            retrieval,
-            currentContent: content,
-            outlineJson: JSON.stringify(outlineData.outline || [], null, 2).slice(0, 80_000),
-          }),
-          eventPrefix: 'content.expansion.pi_agent',
-          activityLabel: 'Pi Agent 正在依据当前小节证据扩写正文',
-          startPauseMessage: '正文生成已在 Pi Agent 扩写开始前暂停，本次扩写未启动；继续后将重新执行。',
-          resultPauseMessage: '正文生成已在 Pi Agent 扩写回写前暂停，本次扩写未回写；继续后将重新执行。',
-          pausedLogMessage: '正文扩写 Agent 已暂停：本轮扩写已取消并清理，继续后将重新执行。',
-        });
-        nextContent = stripRepeatedChapterTitle(normalizeGeneratedMarkdown(outputContent), item);
-      } else if (options.mode === 'shrink') {
+      if (options.mode === 'shrink') {
         const result = await aiService.chat({
           messages: [
             { role: 'user', content: `请重写整个小节，将原文压缩到指定字数以内。只返回精简后的完整小节正文，不返回 JSON、解释或章节标题。保留核心承诺、参数、时间、人员及验收要求，删除重复和空泛描述，不得编造事实；只能保留已有正文和填写依据中出现的事实。\n小节：${item.id} ${item.title || ''}\n当前字数：${words}\n字数上限：${options.targetWords}\n请尽量贴近上限，绝对不要超过上限。` },
@@ -2315,6 +2319,10 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
             currentContent: content,
             currentWords: words,
             targetWords: options.targetWords,
+            hardMaximumWords: Math.min(
+              wordControl.strictSectionWords ? wordControl.sectionMaximumWords : Infinity,
+              maximumWords > 0 ? Math.max(words, maximumWords - countTotalContentWords() + words) : Infinity,
+            ),
             mode: options.mode,
             evidenceText,
           }),
@@ -2323,19 +2331,33 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
           progressLabel: `正文${options.label}`,
           failureMessage: `模型返回的正文${options.label}结果格式无效`,
           normalizer: normalizeContentExpansionPatch,
-          validator: validateContentExpansionPatch,
-          repairMessagesBuilder: (contextForRepair: any) => buildContentExpansionRepairMessages(contextForRepair, content),
+          validator: (patch: any) => {
+            validateIncrementalExpansion(patch, content);
+            insertExpansion(content, patch);
+          },
+          repairMessagesBuilder: (contextForRepair: any) => [
+            ...buildContentExpansionRepairMessages(contextForRepair, content),
+            { role: 'user', content: '本次只允许 insert 增量补写。只返回新增段落，不返回或改写已有正文；anchor 使用完整原段落或 end。' },
+          ],
         });
-        nextContent = applyContentExpansionPatch(content, patch);
+        validateIncrementalExpansion(patch, content);
+        // Ground only the new text: an expansion must not rewrite existing commitments.
+        nextContent = insertExpansion(content, { ...patch, content: groundGeneratedSectionContent(patch.content, retrieval) });
       }
-      nextContent = groundGeneratedSectionContent(nextContent, retrieval);
+      if (options.mode === 'shrink') nextContent = groundGeneratedSectionContent(nextContent, retrieval);
+      await pauseIfRequested('正文生成已在字数调整回写前暂停，本轮结果未写入，继续后将重新执行。');
+      nextContent = normalizeForSave(nextContent, item);
       const nextWords = countContentWords(nextContent);
       if (!nextContent.trim() || nextWords <= 0) throw new Error('字数调整不能清空小节正文');
       if (options.mode === 'shrink' && nextWords > options.targetWords) {
         throw new Error(`精简结果 ${nextWords} 字超过预算 ${options.targetWords} 字，保留原正文`);
       }
-      if (options.mode === 'expand' && nextWords > options.targetWords) {
-        throw new Error(`扩写结果 ${nextWords} 字超过本次预算 ${options.targetWords} 字，保留原正文`);
+      if (options.mode === 'expand') {
+        // Check live totals immediately before saveSection synchronously updates sections.
+        assertExpansionBounds(nextContent,
+          wordControl.strictSectionWords ? wordControl.sectionMaximumWords : 0,
+          countTotalContentWords() - words,
+          options.enforceTotalBounds !== false ? maximumWords : 0);
       }
       if (options.enforceDirection && options.mode === 'expand' && nextWords <= words) {
         throw new Error('字数调整后没有增加');
@@ -2364,8 +2386,10 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
         throw error;
       }
       logs = [...logs, `${options.label}失败：${item.id} ${item.title || '未命名章节'}，${error.message || '模型返回无效'}。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       return false;
+    } finally {
+      clearInterval(heartbeat);
     }
   }
 
@@ -2376,7 +2400,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     assertAllSectionsGenerated('字数扩写');
     let currentWords = countTotalContentWords();
     logs = [...logs, `最低字数兜底检查：当前总字数 ${currentWords} 字，最低字数 ${minimumWords} 字。`];
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
     if (currentWords >= minimumWords) {
       logs = [...logs, '当前总字数已达到最低字数要求。'];
       return;
@@ -2386,7 +2410,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       contentStats.phase = 'expanding';
       contentStats.total_adjustment_mode = 'expand';
       logs = [...logs, `开始正文扩写，当前 ${currentWords}/${minimumWords} 字。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
       const expansionResult = await runExpansionWorkerPool(currentWords);
       currentWords = expansionResult.currentWords;
@@ -2401,7 +2425,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
         if (currentWords <= expansionCycleStartWords) {
           const message = `正文扩写已覆盖一轮可选小节，但总字数没有增长，无法继续补足最低字数（当前 ${currentWords}/${minimumWords} 字）。`;
           logs = [...logs, message];
-          await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+          await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
           throw new Error(message);
         }
         syncRuntime({
@@ -2415,7 +2439,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     }
 
     logs = [...logs, `最低字数已达成：${currentWords}/${minimumWords} 字，准备进入后续阶段。`];
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
   }
 
   function sectionWordAdjustmentTargets(): any[] {
@@ -2438,11 +2462,11 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     contentStats.total_adjustment_mode = '';
     contentStats.section_adjustment_completed = 0;
     logs = [...logs, `开始强控小节字数检查：${targets.length} 个小节需调整，目标 ${wordControl.sectionWords} 字，范围 ${wordControl.sectionMinimumWords}-${wordControl.sectionMaximumWords} 字。`];
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
     for (let round = 1; round <= MAX_WORD_ADJUSTMENT_ROUNDS; round += 1) {
       let adjustedThisRound = 0;
-      await runItemsWithWorkerPool(targets, contentConcurrency, async (context: any) => {
+      await runItemsWithWorkerPool(targets, expansionLimit, async (context: any) => {
         const currentWords = countContentWords(getLeafContentForWords(context.item));
         if (currentWords <= 0 || (currentWords >= wordControl.sectionMinimumWords && currentWords <= wordControl.sectionMaximumWords)) {
           return;
@@ -2450,7 +2474,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
         const mode = currentWords < wordControl.sectionMinimumWords ? 'expand' : 'shrink';
         contentStats.section_adjustment_item_id = context.item.id;
         contentStats.section_adjustment_round = round;
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
         const applied = await adjustOneSectionWords(context, {
           mode,
           targetWords: wordControl.sectionWords,
@@ -2466,19 +2490,19 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       targets = sectionWordAdjustmentTargets();
       if (!targets.length) {
         logs = [...logs, '强控小节字数调整完成。'];
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
         return;
       }
       if (!adjustedThisRound) {
         logs = [...logs, `强控小节字数仍有 ${targets.length} 个小节未达标，已达到本轮可调整边界，后续建议人工核对。`];
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
         return;
       }
     }
     targets = sectionWordAdjustmentTargets();
     if (targets.length) {
       logs = [...logs, `强控小节字数调整结束，仍有 ${targets.length} 个小节需人工核对。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
     }
   }
 
@@ -2523,7 +2547,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       contentStats.total_adjustment_completed = 0;
       contentStats.total_adjustment_failed = 0;
       logs = [...logs, `全文精简第 ${round} 轮：${before}/${maximumWords} 字，并发调整 ${candidates.length} 个小节。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       await runItemsWithWorkerPool(candidates, contentConcurrency, async (context: any) => {
         if (countTotalContentWords() <= maximumWords) return;
         const applied = await adjustOneSectionWords(context, {
@@ -2532,7 +2556,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
         });
         contentStats.total_adjustment_completed += 1;
         if (!applied) contentStats.total_adjustment_failed += 1;
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       }, isPauseRequested);
       await pauseIfRequested();
       if (countTotalContentWords() <= maximumWords) return;
@@ -2608,7 +2632,7 @@ workspace 文件说明：
     const runtime = syncRuntime({ phase: 'original-auditing' });
     technicalPlan = await workspaceStore.updateTechnicalPlan({ contentGenerationRuntime: runtime });
     const saved = technicalPlan;
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, saved as unknown as boolean, { contentRuntime: runtime });
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, saved as unknown as boolean, { contentRuntime: runtime });
     return saved;
   }
 
@@ -2707,7 +2731,7 @@ workspace 文件说明：
       }
 
       logs = [...logs, `原方案覆盖修复第 ${attempt}/${ORIGINAL_COVERAGE_REPAIR_MAX_ATTEMPTS} 次未完成：${item.id} ${item.title || '未命名章节'}，${failures.join('；')}。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
     }
 
     writeDeveloperLog('original_coverage.repair.section.done', {
@@ -2727,7 +2751,7 @@ workspace 文件说明：
     if (!enableOriginalPlanCoverageAudit) {
       writeDeveloperLog('original_coverage.agent.skipped', { reason: 'disabled' });
       logs = [...logs, '原方案覆盖审计未启用，跳过 Agent 覆盖修复阶段。'];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       return { ran: false, fixedCount: 0, failedCount: 0 };
     }
 
@@ -2736,7 +2760,7 @@ workspace 文件说明：
     if (!sectionIndex.size) {
       writeDeveloperLog('original_coverage.agent.skipped', { reason: 'no_targets' });
       logs = [...logs, '原方案覆盖 Agent 修复跳过：没有可检查的已还原成功正文小节。'];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       return { ran: false, fixedCount: 0, failedCount: 0 };
     }
 
@@ -2893,7 +2917,7 @@ workspace 文件说明：
     if (!enableOriginalPlanCoverageAudit) {
       writeDeveloperLog('original_coverage.audit.skipped', { reason: 'disabled' });
       logs = [...logs, '原方案覆盖审计未启用，跳过审计阶段。'];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       return { ran: false, fixedCount: 0, failedCount: 0 };
     }
 
@@ -2901,7 +2925,7 @@ workspace 文件说明：
     if (!auditTargets.length) {
       writeDeveloperLog('original_coverage.audit.skipped', { reason: 'no_targets', target_item_id: options.targetItemId || targetItemId || '' });
       logs = [...logs, '原方案覆盖审计跳过：没有可审计的已还原成功正文小节。'];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       return { ran: false, fixedCount: 0, failedCount: 0 };
     }
 
@@ -2934,7 +2958,7 @@ workspace 文件说明：
         content_metrics: textMetrics(target.content),
       })),
     });
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
     async function auditOriginalCoverageTarget(target: any): Promise<void> {
       const allowedSourceIds = new Set<string>(target.sources.map((segment: any) => String(segment.id || '')).filter(Boolean));
@@ -2985,14 +3009,14 @@ workspace 文件说明：
         });
       } finally {
         contentStats.audit_group_completed += 1;
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       }
     }
 
     if (auditTargets.length > 1) {
       const [warmupTarget, ...remainingTargets] = auditTargets;
       logs = [...logs, `开始原方案覆盖审计预热：${warmupTarget.item.id} ${warmupTarget.item.title || '未命名章节'}。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
       await auditOriginalCoverageTarget(warmupTarget);
       await pauseIfRequested('正文生成已在原方案覆盖审计预热后暂停，可导出当前已完成内容，稍后继续。');
@@ -3000,7 +3024,7 @@ workspace 文件说明：
       if (remainingTargets.length) {
         await startFanoutAfterWarmup(`原方案覆盖审计预热完成，开始并发审计剩余 ${remainingTargets.length} 个小节。`);
         logs = [...logs, `开始并发审计剩余 ${remainingTargets.length} 个小节。`];
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
         await runItemsWithWorkerPool(remainingTargets, contentConcurrency, auditOriginalCoverageTarget, isPauseRequested);
       }
     } else {
@@ -3027,7 +3051,7 @@ workspace 文件说明：
         coverage_items: coverageItems,
       })),
     });
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
     if (!repairTargets.length) {
       writeDeveloperLog('original_coverage.audit.done', { fixed_count: 0, failed_count: 0, repair_target_count: 0, conflict_count: conflictCount });
@@ -3055,14 +3079,14 @@ workspace 文件说明：
         logs = [...logs, `原方案覆盖修复失败：${item.id} ${item.title || '未命名章节'}，${error.message || '模型返回无效'}。`];
       } finally {
         contentStats.audit_fix_completed += 1;
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       }
     }
 
     if (repairTargets.length > 1) {
       const [warmupTarget, ...remainingTargets] = repairTargets;
       logs = [...logs, `开始原方案覆盖修复预热：${warmupTarget.target.item.id} ${warmupTarget.target.item.title || '未命名章节'}。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
       await repairOriginalCoverageTarget(warmupTarget);
       await pauseIfRequested('正文生成已在原方案覆盖修复预热后暂停，可导出当前已完成内容，稍后继续。');
@@ -3070,7 +3094,7 @@ workspace 文件说明：
       if (remainingTargets.length) {
         await startFanoutAfterWarmup(`原方案覆盖修复预热完成，开始并发修复剩余 ${remainingTargets.length} 个小节。`);
         logs = [...logs, `开始并发修复剩余 ${remainingTargets.length} 个小节。`];
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
         await runItemsWithWorkerPool(remainingTargets, contentConcurrency, repairOriginalCoverageTarget, isPauseRequested);
       }
     } else {
@@ -3087,7 +3111,7 @@ workspace 文件说明：
       conflict_count: conflictCount,
       issue_count: issueCount,
     });
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
     return { ran: true, fixedCount, failedCount: contentStats.audit_fix_failed };
   }
 
@@ -3222,7 +3246,7 @@ workspace 文件说明：
     const runtime = syncRuntime({ phase: 'auditing' });
     technicalPlan = await workspaceStore.updateTechnicalPlan({ contentGenerationRuntime: runtime });
     const saved = technicalPlan;
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, saved as unknown as boolean, { contentRuntime: runtime });
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, saved as unknown as boolean, { contentRuntime: runtime });
     return saved;
   }
 
@@ -3270,7 +3294,7 @@ workspace 文件说明：
     if (!enableConsistencyAudit) {
       writeDeveloperLog('consistency.agent.skipped', { reason: 'disabled' });
       logs = [...logs, '全文一致性审计未启用，跳过 Agent 一致性修复阶段。'];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       return { ran: false, fixedCount: 0, failedCount: 0 };
     }
     if (!agentService?.runTask) {
@@ -3282,7 +3306,7 @@ workspace 文件说明：
     if (!sectionIndex.size) {
       writeDeveloperLog('consistency.agent.skipped', { reason: 'no_targets', target_item_id: options.targetItemId || targetItemId || '' });
       logs = [...logs, 'Agent 一致性修复跳过：没有可审计的成功正文小节。'];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       return { ran: false, fixedCount: 0, failedCount: 0 };
     }
 
@@ -3290,7 +3314,7 @@ workspace 文件说明：
     const writableIds = normalizedTargetId ? new Set([normalizedTargetId]) : new Set(sectionIndex.keys());
     if (normalizedTargetId && !sectionIndex.has(normalizedTargetId)) {
       logs = [...logs, `Agent 一致性修复跳过：目标小节 ${normalizedTargetId} 当前没有成功正文。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       return { ran: false, fixedCount: 0, failedCount: 0 };
     }
 
@@ -3549,7 +3573,7 @@ workspace 文件说明：
       }
 
       logs = [...logs, `一致性修复第 ${attempt}/${CONSISTENCY_REPAIR_MAX_ATTEMPTS} 次未完成：${item.id} ${item.title || '未命名章节'}，${failures.join('；')}。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
     }
 
     writeDeveloperLog('consistency.repair.section.done', {
@@ -3566,7 +3590,7 @@ workspace 文件说明：
     if (!enableConsistencyAudit) {
       writeDeveloperLog('consistency.audit.skipped', { reason: 'disabled' });
       logs = [...logs, '全文一致性审计未启用，跳过审计阶段。'];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       return { ran: false, fixedCount: 0, failedCount: 0 };
     }
 
@@ -3574,7 +3598,7 @@ workspace 文件说明：
     if (!auditTargets.length) {
       writeDeveloperLog('consistency.audit.skipped', { reason: 'no_targets', target_item_id: options.targetItemId || targetItemId || '' });
       logs = [...logs, '全文一致性审计跳过：没有可审计的成功正文小节。'];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       return { ran: false, fixedCount: 0, failedCount: 0 };
     }
 
@@ -3617,7 +3641,7 @@ workspace 文件说明：
         })),
       })),
     });
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
     async function auditConsistencyGroup(group: any): Promise<void> {
       const allowedIds = new Set<string>(group.items.map(({ item }: any) => String(item.id || '')).filter(Boolean));
@@ -3667,14 +3691,14 @@ workspace 文件说明：
         });
       } finally {
         contentStats.audit_group_completed += 1;
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       }
     }
 
     if (auditGroups.length > 1) {
       const [warmupGroup, ...remainingGroups] = auditGroups;
       logs = [...logs, `开始全文一致性审计预热：第 ${warmupGroup.index}/${warmupGroup.total} 组。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
       await auditConsistencyGroup(warmupGroup);
       await pauseIfRequested('正文生成已在一致性审计预热后暂停，可导出当前已完成内容，稍后继续。');
@@ -3682,7 +3706,7 @@ workspace 文件说明：
       if (remainingGroups.length) {
         await startFanoutAfterWarmup(`全文一致性审计预热完成，开始并发审计剩余 ${remainingGroups.length} 组。`);
         logs = [...logs, `开始并发审计剩余 ${remainingGroups.length} 组。`];
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
         await runItemsWithWorkerPool(remainingGroups, contentConcurrency, auditConsistencyGroup, isPauseRequested);
       }
     } else {
@@ -3710,7 +3734,7 @@ workspace 文件说明：
         conflicts,
       })),
     });
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
     if (!repairTargets.length) {
       writeDeveloperLog('consistency.audit.done', { fixed_count: 0, failed_count: 0, repair_target_count: 0 });
@@ -3738,14 +3762,14 @@ workspace 文件说明：
         logs = [...logs, `一致性修复失败：${item.id} ${item.title || '未命名章节'}，${error.message || '模型返回无效'}。`];
       } finally {
         contentStats.audit_fix_completed += 1;
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       }
     }
 
     if (repairTargets.length > 1) {
       const [warmupTarget, ...remainingTargets] = repairTargets;
       logs = [...logs, `开始一致性修复预热：${warmupTarget.context.item.id} ${warmupTarget.context.item.title || '未命名章节'}。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
       await repairConsistencyTarget(warmupTarget);
       await pauseIfRequested('正文生成已在一致性修复预热后暂停，可导出当前已完成内容，稍后继续。');
@@ -3753,7 +3777,7 @@ workspace 文件说明：
       if (remainingTargets.length) {
         await startFanoutAfterWarmup(`一致性修复预热完成，开始并发修复剩余 ${remainingTargets.length} 个小节。`);
         logs = [...logs, `开始并发修复剩余 ${remainingTargets.length} 个小节。`];
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
         await runItemsWithWorkerPool(remainingTargets, contentConcurrency, repairConsistencyTarget, isPauseRequested);
       }
     } else {
@@ -3768,7 +3792,7 @@ workspace 文件说明：
       fixed_count: fixedCount,
       failed_count: contentStats.audit_fix_failed,
     });
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
     return { ran: true, fixedCount, failedCount: contentStats.audit_fix_failed };
   }
 
@@ -3852,7 +3876,7 @@ workspace 文件说明：
         skippedCount += missingCount;
         if (!edits.length) {
           contentStats.table_cleanup_completed += batch.length;
-          await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+          await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
           continue;
         }
 
@@ -3878,7 +3902,7 @@ workspace 文件说明：
           });
         }
         contentStats.table_cleanup_completed += batch.length;
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       } catch (error: any) {
         if (isPauseLikeError(error)) {
           throw error;
@@ -3893,7 +3917,7 @@ workspace 文件说明：
           error: error.message || '模型返回无效',
           stack: error.stack || '',
         });
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       }
     }
 
@@ -3920,7 +3944,7 @@ workspace 文件说明：
     contentStats.table_cleanup_skipped = 0;
     technicalPlan = await workspaceStore.updateTechnicalPlan({ contentGenerationRuntime: syncRuntime({ phase: 'table-cleaning' }) });
     const phaseSaved = technicalPlan;
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, phaseSaved as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, phaseSaved as unknown as boolean);
 
     const targets = buildTableCleanupTargets(options.targetItemId || targetItemId);
     const tableTotal = targets.reduce((sum: number, target: any) => sum + target.tables.length, 0);
@@ -3928,7 +3952,7 @@ workspace 文件说明：
 
     if (!tableTotal) {
       logs = [...logs, '正文去表格检查完成：未发现需要转换的表格。'];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       return { ran: true, rewrittenCount: 0, skippedCount: 0 };
     }
 
@@ -3939,7 +3963,7 @@ workspace 文件说明：
       table_count: tableTotal,
       sections: targets.map(({ item, tables }: any) => ({ id: item.id, title: item.title || '未命名章节', table_count: tables.length })),
     });
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
     let rewrittenCount = 0;
     let skippedCount = 0;
@@ -3958,17 +3982,17 @@ workspace 文件说明：
       rewritten_count: rewrittenCount,
       skipped_count: skippedCount,
     });
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
     return { ran: true, rewrittenCount, skippedCount };
   }
 
   async function runInstructionalSlotFillPhase(): Promise<void> {
     if (!usePiAgent) return;
     logs = [...logs, '开始判断招标原稿「投标文件格式」中的填写要求槽位，结果将在预览和导出时套入官方格式。'];
-    await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
     if (!officialFormatSource) {
       logs = [...logs, '未找到可用的招标原稿 Word 或「投标文件格式」，已跳过填写要求判断。纯空白栏位仍由编译器按既有规则填写。'];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       return;
     }
     try {
@@ -4002,12 +4026,12 @@ workspace 文件说明：
           : undefined,
       }));
       logs = [...logs, outcome.message];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
     } catch (error: any) {
       if (isPauseLikeError(error)) throw error;
       const message = error?.message || String(error || '填写要求判断失败');
       logs = [...logs, `填写要求判断未成功：${message}。已生成的小节正文保留，预览或导出时可能仍有填写要求未套入。`];
-      await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
     }
   }
 
@@ -4029,7 +4053,7 @@ workspace 文件说明：
           contentStats.phase = 'generation';
           contentStats.generation_total = tasksToRun.length;
           logs = [...logs, '正文生成将使用 Pi Agent：先按锁定目录和官方格式梳理填写要求，再检索招标解析、目录和已选知识库，依据命中填写小节；小节正文写完后会自动判断官方格式中的填写要求槽位。'];
-          await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+          await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
         } else {
           await planAll();
           await pauseIfRequested('正文生成已在正文编排后暂停，可导出当前已完成内容，稍后继续。');
@@ -4048,7 +4072,7 @@ workspace 文件说明：
     if (!targetItemId) {
       if (retryContentCorrection) {
         logs = [...logs, '本次为内容矫正重试，跳过正文生成和最低字数扩写，直接进入内容矫正阶段。'];
-        await updateTask({ status: 'running', progress: progressFor(leaves, sections), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       } else {
         assertAllSectionsGenerated('字数扩写');
         await runSectionWordAdjustmentsIfNeeded();
@@ -4072,7 +4096,7 @@ workspace 文件说明：
       }
       await removeTablesBeforeIllustration();
       await pauseIfRequested('正文生成已在去表格阶段暂停，可导出当前已完成内容，稍后继续。');
-      await ensureTotalWordBounds();
+      // 去表格和审计属于内容矫正。矫正开始后不再回头扩写或精简，避免界面在矫正中途再次进入扩写并在扩写结束后直接收尾。
     } else {
       await runOriginalPlanCoverageAuditIfEnabled({ targetItemId });
       await pauseIfRequested('正文生成已在原方案覆盖审计后暂停，可导出当前已完成内容，稍后继续。');
@@ -4087,9 +4111,10 @@ workspace 文件说明：
     }
 
     // finalize（Rule 8: 3-stage）
-    const failedCount = leaves.filter(({ item }: any) => sections[item.id]?.status === 'error').length;
+    const completedTargets = targetItemId ? leaves.filter(({ item }: any) => item.id === targetItemId) : leaves;
+    const failedCount = completedTargets.filter(({ item }: any) => sections[item.id]?.status === 'error').length;
     const finalProgress = progressFor(leaves, sections);
-    const finalStatus = taskStatusFor(leaves, sections);
+    const finalStatus = taskStatusFor(completedTargets, sections);
     contentStats.phase = 'done';
     logs = [...logs, targetItemId
       ? (failedCount ? `小节重新生成结束，当前整体进度 ${finalProgress}%，${failedCount} 个小节失败。` : `小节重新生成完成，当前整体进度 ${finalProgress}%。`)
@@ -4101,8 +4126,10 @@ workspace 文件说明：
       stats: statsSnapshot(),
       touched_item_ids: [...touchedItemIds],
     });
-    const finalizeTask = await updateTask({ status: finalStatus, progress: finalProgress, logs, stats: statsSnapshot(), pause_requested: false });
     await drainPersist(); // 止住后台节流写，避免事后覆盖 finalize 的 runtime:undefined
+    // Never broadcast success before the body and section status are durable.
+    const savingTask = await updateTask({ status: 'running', progress: Math.min(finalProgress, 99), logs, stats: statsSnapshot(), pause_requested: false });
+    const finalizeTask = { ...savingTask, status: finalStatus, progress: finalProgress };
     technicalPlan = await workspaceStore.updateTechnicalPlan({
       outlineData,
       contentGenerationSections: sections,

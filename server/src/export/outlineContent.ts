@@ -9,10 +9,8 @@ export function mergeOutlineWithSectionContent(
     if (!raw || typeof raw !== 'object') return raw;
     const item = raw as Record<string, unknown>;
     const id = String(item.id || '');
-    const sectionContent = id && sections?.[id]?.content != null
-      ? String(sections[id]?.content || '')
-      : '';
-    const content = sectionContent.trim() ? sectionContent : String(item.content || '');
+    // An explicitly cleared section must not resurrect an old outline body.
+    const content = String(sections?.[id]?.content ?? item.content ?? '');
     const children = Array.isArray(item.children)
       ? mergeOutlineWithSectionContent(item.children, sections)
       : item.children;

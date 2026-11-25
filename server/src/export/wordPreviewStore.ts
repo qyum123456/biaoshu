@@ -16,6 +16,7 @@ export interface WordPreviewMeta {
   unresolvedFixedLabels: string[];
   warnings: string[];
   usedOfficialTemplate: boolean;
+  sourceFingerprint?: string;
 }
 
 export interface WordPreviewRecord {
@@ -76,7 +77,8 @@ function normalizeMeta(raw: unknown, fallbackFilename: string): WordPreviewMeta 
     unmatchedFixedTitles: asStringArray(value.unmatchedFixedTitles),
     unresolvedFixedLabels: asStringArray(value.unresolvedFixedLabels),
     warnings: asStringArray(value.warnings),
-    usedOfficialTemplate: value.usedOfficialTemplate !== false,
+    usedOfficialTemplate: value.usedOfficialTemplate === true,
+    sourceFingerprint: typeof value.sourceFingerprint === 'string' ? value.sourceFingerprint : undefined,
   };
 }
 
@@ -132,7 +134,8 @@ export async function saveWordPreview(
     unmatchedFixedTitles: [...(meta.unmatchedFixedTitles || [])],
     unresolvedFixedLabels: [...(meta.unresolvedFixedLabels || [])],
     warnings: [...(meta.warnings || [])],
-    usedOfficialTemplate: meta.usedOfficialTemplate !== false,
+    usedOfficialTemplate: meta.usedOfficialTemplate === true,
+    sourceFingerprint: String(meta.sourceFingerprint || '') || undefined,
   };
   const tempDocx = `${docxPath}.${process.pid}.tmp`;
   const tempMeta = `${metaPath}.${process.pid}.tmp`;
@@ -153,10 +156,14 @@ export function resolveExportDocument(
   return { buffer: compiled.buffer, filename: compiled.filename, usedSavedPreview: false };
 }
 
+export function isWordPreviewCurrent(saved: WordPreviewRecord | null, sourceFingerprint: string): boolean {
+  return Boolean(saved?.buffer?.length && sourceFingerprint && saved.meta.sourceFingerprint === sourceFingerprint);
+}
+
 export function buildPreviewMetaFromStats(
   filename: string,
   stats: WordPreviewStats,
-  options: { hasEdits?: boolean; compiledAt?: string; savedAt?: string } = {},
+  options: { hasEdits?: boolean; compiledAt?: string; savedAt?: string; sourceFingerprint?: string } = {},
 ): WordPreviewMeta {
   const now = new Date().toISOString();
   return {
@@ -172,6 +179,7 @@ export function buildPreviewMetaFromStats(
     unmatchedFixedTitles: [...(stats.unmatchedFixedTitles || [])],
     unresolvedFixedLabels: [...(stats.unresolvedFixedLabels || [])],
     warnings: [...(stats.warnings || [])],
-    usedOfficialTemplate: stats.usedOfficialTemplate !== false,
+    usedOfficialTemplate: stats.usedOfficialTemplate === true,
+    sourceFingerprint: options.sourceFingerprint,
   };
 }

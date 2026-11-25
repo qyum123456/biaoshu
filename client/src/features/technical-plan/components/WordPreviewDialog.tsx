@@ -5,17 +5,18 @@ import {
   getWordPreview,
   saveWordPreview,
   WordPreviewConflictError,
-  type WordPreviewBlock,
   type WordPreviewDocument,
   type WordPreviewEdit,
   type WordPreviewMeta,
 } from '../../../shared/api/export';
+import { buildPreviewPages } from '../utils/wordPreviewPages';
 
 interface WordPreviewDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onExport: () => Promise<void> | void;
   exporting?: boolean;
+  exportFormat?: unknown;
 }
 
 interface PreviewState {
@@ -63,35 +64,8 @@ function AutoTextarea({
   );
 }
 
-function groupBlocks(blocks: WordPreviewBlock[]): Array<
-  | { type: 'paragraph'; block: WordPreviewBlock }
-  | { type: 'table'; tableId: string; rows: WordPreviewBlock[][] }
-> {
-  const result: Array<{ type: 'paragraph'; block: WordPreviewBlock } | { type: 'table'; tableId: string; rows: WordPreviewBlock[][] }> = [];
-  const seenTables = new Set<string>();
-  for (const block of blocks) {
-    if (block.kind !== 'table-cell' || !block.tableId) {
-      result.push({ type: 'paragraph', block });
-      continue;
-    }
-    if (seenTables.has(block.tableId)) continue;
-    seenTables.add(block.tableId);
-    const cells = blocks.filter((item) => item.tableId === block.tableId);
-    const rowMap = new Map<number, WordPreviewBlock[]>();
-    for (const cell of cells) {
-      const row = rowMap.get(cell.rowIndex || 0) || [];
-      row.push(cell);
-      rowMap.set(cell.rowIndex || 0, row);
-    }
-    const rows = [...rowMap.entries()]
-      .sort((a, b) => a[0] - b[0])
-      .map(([, row]) => row.sort((a, b) => (a.cellIndex || 0) - (b.cellIndex || 0)));
-    result.push({ type: 'table', tableId: block.tableId, rows });
-  }
-  return result;
-}
-
 function summarizeMeta(meta: WordPreviewMeta): string {
+  if (!meta.usedOfficialTemplate) return '已按当前目录汇总正文。以下为内容校对视图，实际表格合并、分页和版式以下载的 Word 为准。';
   const parts = [
     `已写入 ${meta.filledCount} 个正文小节`,
     `${meta.filledFixedCount} 个固定栏位`,
@@ -103,11 +77,13 @@ function summarizeMeta(meta: WordPreviewMeta): string {
   return `${parts.join('，')}。`;
 }
 
-export default function WordPreviewDialog({ open, onOpenChange, onExport, exporting }: WordPreviewDialogProps) {
+export default function WordPreviewDialog({ open, onOpenChange, onExport, exporting, exportFormat }: WordPreviewDialogProps) {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [staleEditedPreview, setStaleEditedPreview] = useState(false);
   const [state, setState] = useState<PreviewState | null>(null);
+  const [segment, setSegment] = useState(0);
   const [confirm, setConfirm] = useState<{
     title: string;
     description: string;
@@ -136,17 +112,20 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
     setLoading(true);
     setError('');
     try {
-      const existing = force ? null : await getWordPreview();
-      const payload = existing || await createWordPreview({ force });
+      const existing = force ? null : await getWordPreview(exportFormat);
+      const payload = existing || await createWordPreview({ force, exportFormat });
+      setStaleEditedPreview(false);
       const drafts: Record<string, string> = {};
       for (const block of payload.document.blocks) drafts[block.id] = block.text;
       setState({ meta: payload.meta, document: payload.document, drafts });
+      setSegment(0);
     } catch (loadError) {
+      setStaleEditedPreview(loadError instanceof WordPreviewConflictError && loadError.code === 'preview_stale');
       setError(loadError instanceof Error ? loadError.message : '无法生成 Word 预览');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [exportFormat]);
 
   useEffect(() => {
     if (!open) {
@@ -189,10 +168,10 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
   };
 
   const handleRegenerate = async () => {
-    if (state?.meta.hasEdits || dirty) {
+    if (state?.meta.hasEdits || dirty || staleEditedPreview) {
       const confirmed = await confirmAsync({
         title: '重新生成预览？',
-        description: '重新生成会按最新正文重新编译官方格式 Word，并覆盖当前已保存或未保存的预览修改。',
+          description: '重新生成会按最新正文生成 Word，并覆盖当前已保存或未保存的预览修改。',
         confirmText: '重新生成',
         cancelText: '取消',
       });
@@ -201,7 +180,8 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
     try {
       setLoading(true);
       setError('');
-      const payload = await createWordPreview({ force: true });
+      const payload = await createWordPreview({ force: true, exportFormat });
+      setStaleEditedPreview(false);
       applyPayload(payload);
     } catch (regenerateError) {
       if (regenerateError instanceof WordPreviewConflictError) {
@@ -243,7 +223,9 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
     if (confirmed) onOpenChange(false);
   };
 
-  const groups = state ? groupBlocks(state.document.blocks) : [];
+  const pages = useMemo(() => buildPreviewPages(state?.document.blocks || []), [state?.document.blocks]);
+  const currentSegment = Math.min(segment, pages.length - 1);
+  const groups = pages[currentSegment];
   const blankCount = state?.document.blocks.filter((block) => {
     const text = state.drafts[block.id] ?? block.text;
     return block.editable && !String(text || '').replace(/\s+/g, '');
@@ -263,7 +245,9 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
                 <span className="section-kicker">正文生成</span>
                 <Dialog.Title>Word 预览</Dialog.Title>
                 <Dialog.Description id="word-preview-dialog-desc">
-                  这里显示的是即将导出的官方格式 Word，不是章节 Markdown。可直接改空白栏位，保存后再导出。
+                  {state?.meta.usedOfficialTemplate
+                    ? '当前文件沿用原始 Word 模板。可编辑栏位并保存；最终分页与排版请在 Word 中核对。'
+                    : '当前文件按目录和正文重新排版，未保留 PDF 原稿版式。可编辑并保存；最终分页与排版请在 Word 中核对。'}
                 </Dialog.Description>
               </div>
               <Dialog.Close className="detail-help-close" type="button" aria-label="关闭 Word 预览" disabled={loading || saving || exporting}>×</Dialog.Close>
@@ -301,12 +285,13 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
               </div>
             ) : null}
 
-            <div className="word-preview-canvas" aria-label="官方格式 Word 预览">
-              {loading && <div className="export-template-select-empty"><strong>正在生成预览</strong><span>请稍候，正在按原始投标文件格式编译 Word。</span></div>}
+            <div className="word-preview-canvas" aria-label="Word 内容预览">
+              {loading && <div className="export-template-select-empty"><strong>正在生成预览</strong><span>正在汇总当前目录、正文和可用模板。</span></div>}
               {!loading && error && !state && (
                 <div className="export-template-select-empty">
                   <strong>无法打开 Word 预览</strong>
                   <span>{error}</span>
+                  {staleEditedPreview && <button type="button" className="primary-action" onClick={() => { void handleRegenerate(); }}>确认覆盖旧预览并重新生成</button>}
                   <button type="button" className="secondary-action" onClick={() => { void loadOrCreate(false); }}>重试</button>
                 </div>
               )}
@@ -368,6 +353,11 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
 
             <div className="content-regenerate-actions export-template-select-actions">
               <button type="button" className="secondary-action" onClick={() => { void handleRegenerate(); }} disabled={loading || saving || exporting}>重新生成预览</button>
+              {state && pages.length > 1 && <nav className="word-preview-segments" aria-label="预览内容分段">
+                <button type="button" disabled={currentSegment === 0 || loading} onClick={() => setSegment(currentSegment - 1)}>上一段</button>
+                <span>内容分段 {currentSegment + 1}/{pages.length}（非 Word 页码）</span>
+                <button type="button" disabled={currentSegment === pages.length - 1 || loading} onClick={() => setSegment(currentSegment + 1)}>下一段</button>
+              </nav>}
               <div className="word-preview-actions-right">
                 <button type="button" className="secondary-action" onClick={() => { void handleSave(); }} disabled={!state || !dirty || loading || saving || exporting}>{saving ? '保存中...' : '保存'}</button>
                 <button type="button" className="primary-action" onClick={() => { void handleExport(); }} disabled={!state || loading || saving || exporting}>{exporting ? '导出中...' : '导出 Word'}</button>

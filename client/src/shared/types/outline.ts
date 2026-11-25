@@ -9,13 +9,17 @@ export interface OutlineItem {
   contentMode?: OutlineContentMode;
   contentModeNote?: string;
   hiddenFromOutline?: boolean;
+  templateFillKind?: string;
+  numberParts?: number[];
+  sourceNumber?: string;
+  sourceTemplate?: { kind: 'extracted-markdown'; body: string };
   isMirror?: boolean;
   mirrorSourceText?: string;
   children?: OutlineItem[];
   content?: string;
 }
 
-export type OutlineMode = 'aligned';
+export type OutlineMode = 'aligned' | 'format-locked';
 export type OutlineExpansionMode = 'original-only' | 'ai-complement';
 export type OutlineRootAttribute = 'general' | 'business' | 'qualification' | 'technical' | 'other';
 export type OutlineContentMode = 'ai-generate' | 'template-fill' | 'point-to-point' | 'other';

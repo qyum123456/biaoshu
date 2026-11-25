@@ -65,6 +65,33 @@ export function timestampMs(value?: string): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function contentStatSnapshot(task?: BackgroundTaskState): { phase: string; words: number } {
+  const content = task?.stats && typeof task.stats === 'object' ? (task.stats as { content?: { phase?: string; current_words?: number } }).content : undefined;
+  return {
+    phase: String(content?.phase || ''),
+    words: Number(content?.current_words) || 0,
+  };
+}
+
+const CONTENT_PHASE_RANK: Record<string, number> = {
+  planning: 1,
+  restoring: 2,
+  generating: 3,
+  generation: 3,
+  'outline-expanding': 4,
+  expanding: 5,
+  'original-auditing': 6,
+  auditing: 7,
+  'table-cleaning': 8,
+  'illustration-planning': 9,
+  'illustration-generating': 10,
+  done: 11,
+};
+
+export function contentPhaseRank(phase?: string): number {
+  return CONTENT_PHASE_RANK[String(phase || '')] || 0;
+}
+
 export function isPolledTaskFresher(polled?: BackgroundTaskState, current?: BackgroundTaskState): boolean {
   if (!polled) return false;
   if (!current) return true;
@@ -72,6 +99,13 @@ export function isPolledTaskFresher(polled?: BackgroundTaskState, current?: Back
   const currentTs = timestampMs(current.updated_at);
   if (polledTs !== currentTs) return polledTs > currentTs;
   if ((polled.progress ?? 0) !== (current.progress ?? 0)) return (polled.progress ?? 0) > (current.progress ?? 0);
+  const polledStats = contentStatSnapshot(polled);
+  const currentStats = contentStatSnapshot(current);
+  if (polledStats.phase !== currentStats.phase) {
+    // 同一时间戳下只接受阶段前移。避免落库快照把已进入矫正的界面倒退回扩写。
+    return contentPhaseRank(polledStats.phase) > contentPhaseRank(currentStats.phase);
+  }
+  if (polledStats.words !== currentStats.words) return true;
   if (polled.status !== current.status) return true;
   const polledLogs = polled.logs?.length ?? 0;
   const currentLogs = current.logs?.length ?? 0;

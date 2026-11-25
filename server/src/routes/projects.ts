@@ -10,6 +10,14 @@ import {
   serializeSubjectReplacements,
   type SubjectReplacement,
 } from '../tasks/utils/subjectReplacement';
+import {
+  computeProjectProgress,
+  effectiveProgressStep,
+  STEP_PROGRESS,
+  summarizeGenerationProgress,
+  TASK_RESUME_STEP,
+  type OutlineNodeForProgress,
+} from '../technical-plan/projectProgress';
 
 // 工作区表族（按 projectId 分区）。删项目时逐表 deleteMany 清业务数据（表族无外键连 Project）。
 const WORKSPACE_MODELS = [
@@ -23,23 +31,6 @@ const WORKSPACE_MODELS = [
   'rejectionCheckResult', 'rejectionCheckRiskFinding', 'rejectionCheckTypoFinding', 'rejectionCheckLogicFinding',
   'responseDeviationRow', 'responseDeviationWorkspace',
 ] as const;
-
-// 仪表盘进度：由 technical_plan_meta.step 推算百分比（与 isValidStep 的 6 个步骤对齐）。
-const STEP_PROGRESS: Record<string, number> = {
-  'document-analysis': 10,
-  'bid-analysis': 25,
-  'outline-generation': 45,
-  'global-facts': 65,
-  'content-edit': 85,
-};
-
-const TASK_RESUME_STEP: Record<string, string> = {
-  'bid-section-extraction': 'bid-analysis',
-  'bid-analysis': 'bid-analysis',
-  'outline-generation': 'outline-generation',
-  'global-facts-generation': 'global-facts',
-  'content-generation': 'content-edit',
-};
 
 function resumeStepForProject(metaStep: string | undefined, tasks: Array<{ type: string; status: string }>): string {
   const activeTask = tasks.find((task) => ['running', 'pausing', 'paused'].includes(task.status));
@@ -66,40 +57,65 @@ async function nextProjectCode(prisma: PrismaClient, year: number): Promise<stri
   return `XM${year}-${pad4(seq)}`;
 }
 
-// 仪表盘进度：正文完成 + 导出过 → 100%（项目全流程到此结束，expand 步骤不参与）。
-// 否则按 technical_plan_meta.step 查表推算。complete 可由调用方传入避免重复查 outline。
-async function progressOf(prisma: PrismaClient, projectId: number, complete?: boolean): Promise<number> {
-  const meta = await (prisma as any).technicalPlanMeta.findUnique({ where: { projectId }, select: { step: true } });
-  if (!meta) return 0;
-  const stepProgress = STEP_PROGRESS[meta.step as string] ?? 5;
-  const isDone = complete !== undefined ? complete : await isProjectComplete(prisma, projectId);
-  if (isDone) {
-    const proj = await prisma.project.findUnique({ where: { id: projectId }, select: { lastExportedAt: true } });
-    if (proj?.lastExportedAt) return 100;
-  }
-  return stepProgress;
-}
+const OUTLINE_PROGRESS_SELECT = {
+  nodeId: true,
+  parentNodeId: true,
+  title: true,
+  content: true,
+  contentMode: true,
+  contentModeNote: true,
+  hiddenFromOutline: true,
+  formatMetadataJson: true,
+} as const;
 
-// 第3/4/5点完成度判定：存在大纲且所有叶子节点正文(content)非空 → 已完成标书生成全流程。
-async function isProjectComplete(prisma: PrismaClient, projectId: number): Promise<boolean> {
+async function loadOutlineSummary(prisma: PrismaClient, projectId: number) {
   const nodes = await (prisma as any).technicalPlanOutlineNode.findMany({
     where: { projectId },
-    select: { nodeId: true, parentNodeId: true, content: true },
+    select: OUTLINE_PROGRESS_SELECT,
   });
-  if (!nodes.length) return false;
-  const parentIds = new Set(nodes.map((n: any) => n.parentNodeId).filter(Boolean));
-  const leaves = nodes.filter((n: any) => !parentIds.has(n.nodeId));
-  if (!leaves.length) return false;
-  return leaves.every((n: any) => (n.content ?? '').trim().length > 0);
+  return summarizeGenerationProgress(nodes);
 }
 
-// 完成率统计口径与 progressOf 的 100% 一致：isProjectComplete 且已导出（lastExportedAt 非空）。
-// 不能用 status='completed' 计数——系统从不把 status 置为 completed（无 UI 触发），那样完成率恒为 0。
+// 仪表盘进度：正文生成叶子全部写完 → 100%（expand 步骤不参与；不因未导出海停在步骤上限）。
+// 正文编辑中按已生成叶子比例插值；其他步骤可叠加进行中任务的 progress。
+async function progressOf(
+  prisma: PrismaClient,
+  projectId: number,
+  opts?: {
+    complete?: boolean;
+    summary?: ReturnType<typeof summarizeGenerationProgress>;
+    step?: string | null;
+    taskProgress?: number | null;
+  },
+): Promise<number> {
+  const step = opts?.step !== undefined
+    ? opts.step
+    : (await (prisma as any).technicalPlanMeta.findUnique({ where: { projectId }, select: { step: true } }))?.step as string | undefined;
+  if (!step && !opts?.summary && opts?.complete !== true) return 0;
+  const summary = opts?.summary ?? (
+    opts?.complete === true
+      ? { isComplete: true, leafTotal: 0, leafFilled: 0 }
+      : await loadOutlineSummary(prisma, projectId)
+  );
+  return computeProjectProgress({
+    step: effectiveProgressStep(step || undefined),
+    summary: opts?.complete !== undefined ? { ...summary, isComplete: opts.complete } : summary,
+    taskProgress: opts?.taskProgress,
+  });
+}
+
+// 完成度判定：与正文生成同一套叶子（整表单算一片；隐藏格式字段不单独要求正文）。
+async function isProjectComplete(prisma: PrismaClient, projectId: number): Promise<boolean> {
+  return (await loadOutlineSummary(prisma, projectId)).isComplete;
+}
+
+// 完成率统计口径与 progressOf 的 100% 一致：正文生成叶子全部写完。
+// 列表接口仍可能把 status 写成 completed，但不能只靠 status 计数（历史项目可能尚未回写）。
 async function countCompleted(prisma: PrismaClient, where: Record<string, unknown>): Promise<number> {
-  const rows = await prisma.project.findMany({ where, select: { id: true, lastExportedAt: true } });
+  const rows = await prisma.project.findMany({ where, select: { id: true } });
   let n = 0;
   for (const r of rows) {
-    if (r.lastExportedAt && (await isProjectComplete(prisma, r.id))) n++;
+    if (await isProjectComplete(prisma, r.id)) n++;
   }
   return n;
 }
@@ -130,7 +146,7 @@ export async function projectRoutes(app: FastifyInstance, _opts: FastifyPluginOp
     const rows = await prisma.project.findMany({ where, orderBy: { updatedAt: 'desc' } });
     const projectIds = rows.map((row) => row.id);
     const ownerIds = [...new Set(rows.map((r) => r.ownerId))];
-    const [owners, metaRows, taskRows] = await Promise.all([
+    const [owners, metaRows, taskRows, outlineRows] = await Promise.all([
       ownerIds.length
         ? prisma.user.findMany({ where: { id: { in: ownerIds } }, select: { id: true, displayName: true, username: true } })
         : Promise.resolve([]),
@@ -138,21 +154,37 @@ export async function projectRoutes(app: FastifyInstance, _opts: FastifyPluginOp
         ? (prisma as any).technicalPlanMeta.findMany({ where: { projectId: { in: projectIds } }, select: { projectId: true, step: true } })
         : Promise.resolve([]),
       projectIds.length
-        ? (prisma as any).technicalPlanTask.findMany({ where: { projectId: { in: projectIds }, type: { in: Object.keys(TASK_RESUME_STEP) } }, select: { projectId: true, type: true, status: true, updatedAt: true }, orderBy: { updatedAt: 'desc' } })
+        ? (prisma as any).technicalPlanTask.findMany({ where: { projectId: { in: projectIds }, type: { in: Object.keys(TASK_RESUME_STEP) } }, select: { projectId: true, type: true, status: true, progress: true, updatedAt: true }, orderBy: { updatedAt: 'desc' } })
+        : Promise.resolve([]),
+      projectIds.length
+        ? (prisma as any).technicalPlanOutlineNode.findMany({ where: { projectId: { in: projectIds } }, select: { projectId: true, ...OUTLINE_PROGRESS_SELECT } })
         : Promise.resolve([]),
     ]);
     const ownerMap = new Map(owners.map((o) => [o.id, o]));
     const metaByProject = new Map<number, string>((metaRows as Array<{ projectId: number; step: string }>).map((meta) => [meta.projectId, meta.step]));
-    const tasksByProject = new Map<number, Array<{ type: string; status: string }>>();
-    for (const task of taskRows as Array<{ projectId: number; type: string; status: string }>) {
+    const tasksByProject = new Map<number, Array<{ type: string; status: string; progress?: number }>>();
+    for (const task of taskRows as Array<{ projectId: number; type: string; status: string; progress?: number }>) {
       const list = tasksByProject.get(task.projectId) || [];
-      list.push({ type: task.type, status: task.status });
+      list.push({ type: task.type, status: task.status, progress: task.progress });
       tasksByProject.set(task.projectId, list);
     }
-    // 逐项目推算进度（technical_plan_meta.step → %）。项目数通常很少，逐条可接受。
+    const nodesByProject = new Map<number, OutlineNodeForProgress[]>();
+    for (const row of outlineRows as Array<OutlineNodeForProgress & { projectId: number }>) {
+      const list = nodesByProject.get(row.projectId) || [];
+      list.push(row);
+      nodesByProject.set(row.projectId, list);
+    }
     const withProgress = await Promise.all(
       rows.map(async (r) => {
-        const isComplete = await isProjectComplete(prisma, r.id);
+        const tasks = tasksByProject.get(r.id) || [];
+        const activeTask = tasks.find((task) => ['running', 'pausing', 'paused'].includes(task.status));
+        const summary = summarizeGenerationProgress(nodesByProject.get(r.id) || []);
+        const isComplete = summary.isComplete;
+        const progress = computeProjectProgress({
+          step: effectiveProgressStep(metaByProject.get(r.id), activeTask?.type),
+          summary,
+          taskProgress: activeTask?.progress,
+        });
         if (isComplete && (r.status === 'active' || r.status === 'draft')) {
           await prisma.project.update({ where: { id: r.id }, data: { status: 'completed' } }).catch(() => undefined);
         }
@@ -166,9 +198,9 @@ export async function projectRoutes(app: FastifyInstance, _opts: FastifyPluginOp
           status: isComplete && (r.status === 'active' || r.status === 'draft') ? 'completed' : r.status,
           ownerId: r.ownerId,
           ownerName: ownerMap.get(r.ownerId)?.displayName || ownerMap.get(r.ownerId)?.username || '',
-          progress: await progressOf(prisma, r.id, isComplete),
+          progress,
           isComplete,
-          resumeStep: resumeStepForProject(metaByProject.get(r.id), tasksByProject.get(r.id) || []),
+          resumeStep: resumeStepForProject(metaByProject.get(r.id), tasks),
           createdAt: r.createdAt,
           updatedAt: r.updatedAt,
         };
@@ -240,8 +272,9 @@ export async function projectRoutes(app: FastifyInstance, _opts: FastifyPluginOp
     const access = await ensureAccess(req);
     if ('error' in access) return reply.code(access.code).send({ error: access.error });
     const p = await prisma.project.findUnique({ where: { id: access.project.id } });
-    const isComplete = await isProjectComplete(prisma, access.project.id);
-    const progress = await progressOf(prisma, access.project.id, isComplete);
+    const summary = await loadOutlineSummary(prisma, access.project.id);
+    const isComplete = summary.isComplete;
+    const progress = await progressOf(prisma, access.project.id, { complete: isComplete, summary });
     const { subjectReplacements: rawReplacements, ...rest } = (p || {}) as { subjectReplacements?: string | null } & Record<string, unknown>;
     if (isComplete && ((rest.status as string) === 'active' || (rest.status as string) === 'draft')) {
       await prisma.project.update({ where: { id: access.project.id }, data: { status: 'completed' } }).catch(() => undefined);

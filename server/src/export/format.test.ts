@@ -50,7 +50,7 @@ test('固定格式节点不阻断导出', () => {
   assert.equal(result.requiredCount, 0);
 });
 
-test('export readiness matches正文 targets and ignores legacy fixed fields and tables', () => {
+test('导出与生成使用同一任务集合，未完成的固定字段和表格不能漏检', () => {
   const generated = Array.from({ length: 21 }, (_, index) => ({
     id: `format-part-${index + 1}-node-1`,
     title: `generated ${index + 1}`,
@@ -70,10 +70,10 @@ test('export readiness matches正文 targets and ignores legacy fixed fields and
   const sections = Object.fromEntries(generated.map((item) => [item.id, { status: 'success', content: item.content }]));
   const result = checkExportReadiness(outline, sections, 'success');
 
-  assert.equal(result.allowed, true);
-  assert.equal(result.requiredCount, 21);
+  assert.equal(result.allowed, false);
+  assert.equal(result.requiredCount, 39);
   assert.equal(result.generatedCount, 21);
-  assert.deepEqual(result.incompleteIds, []);
+  assert.deepEqual(result.incompleteIds, legacyFillOnly.map(item => item.id));
 });
 
 test('export readiness excludes explicitly hidden generation nodes', () => {

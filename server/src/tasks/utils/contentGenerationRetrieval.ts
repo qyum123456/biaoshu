@@ -1,4 +1,6 @@
 import {
+  expandFillQueryTerms,
+  isRetrievalStopToken,
   retrieveFillContext,
   type FillRetrievalMaterial,
   type FillRetrievalParent,
@@ -58,6 +60,8 @@ export interface RetrieveSectionEvidenceSources {
   outlineItems?: OutlineNodeLike[];
   /** When false, the knowledge base is not searched even if materials are present. */
   knowledgeSelected?: boolean;
+  /** When true, the materials were explicitly item-picked and should remain evidence even if wording differs. */
+  knowledgeExplicitlySelected?: boolean;
   knowledgeMaterials?: FillRetrievalMaterial[];
   generatedMaterials?: FillRetrievalMaterial[];
 }
@@ -126,17 +130,24 @@ export function matchOfficialSlotsToSection(
   });
 }
 
-export function buildSectionQueries(requirement: Pick<SectionFillRequirement, 'title' | 'description' | 'parentTitles' | 'needs' | 'tableHeaders' | 'officialSlots'>): string[] {
-  const raw = uniqueStrings([
+function distinctiveQueryParts(requirement: Pick<SectionFillRequirement, 'title' | 'description' | 'parentTitles' | 'tableHeaders' | 'officialSlots'>): string[] {
+  return uniqueStrings([
     requirement.title,
     requirement.description,
     ...requirement.parentTitles,
-    ...requirement.needs,
     ...requirement.tableHeaders,
     ...requirement.officialSlots.flatMap((slot) => [slot.header, slot.text, ...(slot.tableHeaders || [])]),
-    ...[requirement.title, requirement.description, ...requirement.needs].flatMap((value) => tokensFrom(value)),
   ]);
-  return raw.slice(0, 24);
+}
+
+export function buildSectionQueries(requirement: Pick<SectionFillRequirement, 'title' | 'description' | 'parentTitles' | 'needs' | 'tableHeaders' | 'officialSlots'>): string[] {
+  const distinctive = distinctiveQueryParts(requirement);
+  const raw = uniqueStrings([
+    ...distinctive,
+    ...expandFillQueryTerms(distinctive.join(' ')),
+    ...distinctive.flatMap((value) => tokensFrom(value).filter((token) => !isRetrievalStopToken(token))),
+  ]);
+  return raw.slice(0, 40);
 }
 
 export function deriveSectionFillRequirements(options: {
@@ -180,6 +191,22 @@ export function deriveSectionFillRequirements(options: {
   };
   requirement.queries = buildSectionQueries(requirement);
   return requirement;
+}
+
+function renderLockedOutline(items: OutlineNodeLike[] | undefined, currentId: string): string {
+  const lines: string[] = [];
+  const visit = (nodes: OutlineNodeLike[] | undefined, depth: number) => {
+    if (!Array.isArray(nodes)) return;
+    for (const node of nodes) {
+      const title = String(node.title || '').trim();
+      if (!title && !node.children?.length) continue;
+      const current = String(node.id || '') === currentId ? '（当前小节）' : '';
+      if (title) lines.push(`${'  '.repeat(depth)}- ${title}${current}`);
+      visit(node.children, depth + 1);
+    }
+  };
+  visit(items, 0);
+  return lines.join('\n');
 }
 
 function outlineToMaterials(items: OutlineNodeLike[] | undefined, currentId: string): FillRetrievalMaterial[] {
@@ -234,7 +261,13 @@ export function retrieveSectionEvidence(
   const queryItem = {
     id: requirement.sectionId,
     title: requirement.title,
-    description: uniqueStrings([requirement.description, ...requirement.needs, ...requirement.queries]).join('；'),
+    description: uniqueStrings([
+      requirement.description,
+      ...requirement.parentTitles,
+      ...requirement.tableHeaders,
+      ...requirement.officialSlots.flatMap((slot) => [slot.header, slot.text, ...(slot.tableHeaders || [])]),
+      ...requirement.queries,
+    ]).join('；'),
     contentMode: requirement.kind === 'prose' ? 'ai-write' : 'template-fill',
     templateFillKind: requirement.kind === 'table' ? 'table' : requirement.kind === 'field' ? 'field' : undefined,
   };
@@ -282,8 +315,28 @@ export function retrieveSectionEvidence(
       knowledgeItems: knowledgeMaterials,
       knowledgeContents: knowledgeMaterials,
       generatedMaterials: [],
+      enterpriseLimit: 6,
+      enterpriseMinScore: 5,
     });
     knowledgeHits = retagHits(knowledgeResult.hits.filter((hit) => hit.role === 'enterprise' || hit.kind === 'enterprise'), 'knowledge');
+    if (sources.knowledgeExplicitlySelected) {
+      const seen = new Set(knowledgeHits.map((hit) => hit.id));
+      for (const material of knowledgeMaterials) {
+        const id = String(material.id || '').trim();
+        const quote = String(material.content || material.resume || '').trim();
+        if (!id || !quote || seen.has(id)) continue;
+        knowledgeHits.push({
+          source: 'knowledge',
+          id,
+          heading: String(material.title || '').trim() || id,
+          quote,
+          score: 4,
+          role: 'enterprise',
+        });
+        seen.add(id);
+        if (knowledgeHits.length >= 8) break;
+      }
+    }
   }
 
   const tenderHits = retagHits(tenderResult.hits.filter((hit) => hit.kind !== 'enterprise' && hit.kind !== 'generated'), 'tender');
@@ -291,7 +344,19 @@ export function retrieveSectionEvidence(
   const outlineHits = retagHits(tenderResult.hits.filter((hit) => hit.kind === 'generated'), 'outline');
   const generatedHits = retagHits(existingResult.hits.filter((hit) => hit.kind === 'generated'), 'generated');
 
-  const hits = mergeHits([tenderHits, originalHits, outlineHits, knowledgeHits, generatedHits]);
+  const lockedOutline = renderLockedOutline(sources.outlineItems, requirement.sectionId);
+  const outlineTreeHits: SectionEvidenceHit[] = lockedOutline
+    ? [{
+      source: 'outline',
+      id: 'locked-outline',
+      heading: '已锁定目录',
+      quote: lockedOutline,
+      score: 80,
+      role: 'generated',
+    }]
+    : [];
+
+  const hits = mergeHits([tenderHits, originalHits, outlineTreeHits, outlineHits, knowledgeHits, generatedHits]);
   return {
     requirement,
     queries: requirement.queries,

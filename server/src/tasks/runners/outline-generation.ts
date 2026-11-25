@@ -50,7 +50,7 @@ import { BidDocumentRepository } from '../../bid-document/repository';
 import { PrismaBidDocumentStorage } from '../../bid-document/prismaStorage';
 import { buildOutlineFromConfirmedBidDocument, getBidDocumentOutlineReadiness } from '../../bid-document/outlineAdapter';
 import { adaptBidAnalysisStructure } from '../../bid-document/extraction/bidAnalysisAdapter';
-import { buildOutlineFromFixedFormatHint, extractOfficialBidFormatHeadings } from '../utils/outlineFormatLock';
+import { buildOutlineFromFixedFormatHint, extractOfficialBidFormatHeadings, hasLockableOfficialFormat } from '../utils/outlineFormatLock';
 
 interface TechnicalPlanWorkspaceStore {
   loadTechnicalPlan(): Promise<Record<string, unknown>>;
@@ -246,28 +246,6 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
   const fixedFormatContext = !isExpansionWorkflow
     ? adaptBidAnalysisStructure(storedPlan.bidAnalysisTasks as Record<string, unknown> | undefined)
     : { structureHint: undefined };
-  if (!isExpansionWorkflow && (fixedFormatContext.structureHint?.documentParts?.length || fixedFormatContext.structureHint?.attachments?.length)) {
-    const outline = { ...buildOutlineFromFixedFormatHint(fixedFormatContext.structureHint, { tenderMarkdown: tenderMarkdownForOutline }), project_overview: overview };
-    const lockedFromOfficialHeadings = extractOfficialBidFormatHeadings(tenderMarkdownForOutline).length > 0;
-    const outlineWordControlOptions = normalizeOutlineWordControlOptions(
-      (payload as Record<string, unknown>).outline_word_control_options
-      || (payload as Record<string, unknown>).outlineWordControlOptions
-      || (storedPlan as Record<string, unknown>).outlineWordControlOptions,
-    );
-    await persistOutline(workspaceStore, updateTask, { status: 'success', progress: 100, logs: [...logs, lockedFromOfficialHeadings ? '已按招标文件“投标文件格式”章节的正式条目锁定目录。' : '已按招标文件提取的固定投标文件格式锁定目录。'] }, {
-      outlineMode: 'format-locked',
-      outlineExpansionMode: 'original-only',
-      mirrorProcurement: false,
-      outlineWordControlOptions,
-      outlineWordControlSnapshot: buildOutlineWordControlSnapshot(outlineWordControlOptions, outline),
-      outlineData: outline,
-      contentGenerationTask: undefined,
-      contentGenerationSections: {},
-      contentGenerationPlans: {},
-      contentGenerationRuntime: undefined,
-    });
-    return;
-  }
   let confirmedBidDocument: Awaited<ReturnType<BidDocumentRepository['getCurrent']>> | null = null;
   if (!isExpansionWorkflow) {
     const bidDocumentRepository = new BidDocumentRepository(new PrismaBidDocumentStorage(ctx.prisma));
@@ -292,6 +270,38 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
       logs = [...logs, '原始 Word 模板尚未完成结构确认，本次继续使用普通目录生成；导出时对未明确的格式和填写位置给出提示。'];
     }
   }
+  const officialHeadingCount = extractOfficialBidFormatHeadings(tenderMarkdownForOutline).length;
+  const lockableOfficialFormat = hasLockableOfficialFormat({
+    officialHeadingCount,
+    hintPartCount: fixedFormatContext.structureHint?.documentParts?.length || 0,
+    hintAttachmentCount: fixedFormatContext.structureHint?.attachments?.length || 0,
+  });
+  // 目录只锁定解析完成的“投标文件格式”正式结构；已确认 Word 模板只用于导出套版，不能另长一棵目录。
+  if (!isExpansionWorkflow && lockableOfficialFormat) {
+    const outline = { ...buildOutlineFromFixedFormatHint(fixedFormatContext.structureHint || { documentParts: [], attachments: [], globalRequirements: [], unresolvedItems: [] }, { tenderMarkdown: tenderMarkdownForOutline }), project_overview: overview };
+    const lockedFromOfficialHeadings = officialHeadingCount > 0;
+    if (confirmedBidDocument) {
+      logs = [...logs, '已确认的原始 Word 模板将用于导出套版；目录仍按招标文件“投标文件格式”章节的正式条目锁定。'];
+    }
+    const outlineWordControlOptions = normalizeOutlineWordControlOptions(
+      (payload as Record<string, unknown>).outline_word_control_options
+      || (payload as Record<string, unknown>).outlineWordControlOptions
+      || (storedPlan as Record<string, unknown>).outlineWordControlOptions,
+    );
+    await persistOutline(workspaceStore, updateTask, { status: 'success', progress: 100, logs: [...logs, lockedFromOfficialHeadings ? '已按招标文件“投标文件格式”章节的正式条目锁定目录。' : '已按招标文件提取的固定投标文件格式锁定目录。'] }, {
+      outlineMode: 'format-locked',
+      outlineExpansionMode: 'original-only',
+      mirrorProcurement: false,
+      outlineWordControlOptions,
+      outlineWordControlSnapshot: buildOutlineWordControlSnapshot(outlineWordControlOptions, outline),
+      outlineData: outline,
+      contentGenerationTask: undefined,
+      contentGenerationSections: {},
+      contentGenerationPlans: {},
+      contentGenerationRuntime: undefined,
+    });
+    return;
+  }
   const missingRequiredBidAnalysisLabels = getMissingRequiredBidAnalysisLabels(storedPlan);
   if (missingRequiredBidAnalysisLabels.length && !confirmedBidDocument) {
     throw new Error(`请先完成关键招标文件解析项：${missingRequiredBidAnalysisLabels.join('、')}`);
@@ -312,8 +322,8 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
     );
     const finalLogs = [...logs, `已读取原始 Word 模板 v${confirmedBidDocument.version}，目录沿用原章节、层级和顺序。`];
     await persistOutline(workspaceStore, updateTask, { status: 'success', progress: 100, logs: finalLogs }, {
-      outlineMode: 'aligned',
-      outlineExpansionMode: 'ai-complement',
+      outlineMode: 'format-locked',
+      outlineExpansionMode: 'original-only',
       mirrorProcurement: false,
       outlineWordControlOptions,
       outlineWordControlSnapshot: buildOutlineWordControlSnapshot(outlineWordControlOptions, outline),

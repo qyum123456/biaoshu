@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { TechnicalPlanState } from '../types';
 import {
+  contentPhaseRank,
   hasRunningTechnicalPlanTask,
   isPolledTaskFresher,
   mergeContentSections,
@@ -133,4 +134,41 @@ test('超长日志会被裁到最近 80 条', () => {
   assert.equal(trimmed?.logs.length, 80);
   assert.equal(trimmed?.logs[0], 'log-20');
   assert.equal(trimmed?.logs[79], 'log-99');
+});
+
+test('扩写阶段即使小节进度仍是 100%，当前字数或阶段变化也会刷新', () => {
+  const current = task({
+    progress: 100,
+    updated_at: '2026-11-23T02:01:00.000Z',
+    stats: { content: { phase: 'expanding', current_words: 121, minimum_words: 30000 } },
+  });
+  assert.equal(isPolledTaskFresher(task({
+    progress: 100,
+    updated_at: '2026-11-23T02:01:00.000Z',
+    stats: { content: { phase: 'expanding', current_words: 1500, minimum_words: 30000 } },
+  }), current), true);
+  assert.equal(isPolledTaskFresher(task({
+    progress: 100,
+    updated_at: '2026-11-23T02:01:00.000Z',
+    stats: { content: { phase: 'expanding', current_words: 121, minimum_words: 30000 } },
+  }), current), false);
+});
+
+test('同一时间戳下已进入矫正的任务不会被更早的扩写阶段快照回退', () => {
+  const current = task({
+    progress: 100,
+    updated_at: '2026-11-23T02:01:00.000Z',
+    stats: { content: { phase: 'auditing', current_words: 3000, minimum_words: 3000 } },
+  });
+  assert.equal(isPolledTaskFresher(task({
+    progress: 100,
+    updated_at: '2026-11-23T02:01:00.000Z',
+    stats: { content: { phase: 'expanding', current_words: 2980, minimum_words: 3000 } },
+  }), current), false);
+  assert.equal(isPolledTaskFresher(task({
+    progress: 100,
+    updated_at: '2026-11-23T02:01:00.000Z',
+    stats: { content: { phase: 'table-cleaning', current_words: 3000, minimum_words: 3000 } },
+  }), current), true);
+  assert.ok(contentPhaseRank('auditing') > contentPhaseRank('expanding'));
 });

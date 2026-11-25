@@ -23,7 +23,7 @@ test('adapts a confirmed format without reordering sections and marks only gener
   assert.equal(outline[0].title, '技术响应');
   assert.deepEqual(outline[0].children?.map(node => node.title), ['技术偏离表', '技术方案']);
   assert.equal(outline[0].children?.[0].contentMode, 'template-fill');
-  assert.equal(outline[0].children?.[0].hiddenFromOutline, true);
+  assert.equal(outline[0].children?.[0].hiddenFromOutline, false);
   assert.match(outline[0].children?.[0].description || '', /投标人响应内容/);
   assert.equal(outline[0].children?.[1].contentMode, 'ai-generate');
 });

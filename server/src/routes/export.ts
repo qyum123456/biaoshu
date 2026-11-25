@@ -2,6 +2,7 @@
 // POST /api/export/word → 服务端渲染 docx 并以 attachment 流回浏览器。
 // 进度经 EventBus 的 export-progress 通道推 SSE（按 projectId 路由，requestId 过滤）。
 import type { FastifyInstance, FastifyPluginOptions, FastifyRequest, FastifyReply } from 'fastify';
+import { createHash } from 'node:crypto';
 import { getProjectId } from '../auth/middleware';
 import { exportWordToBuffer } from '../export/service';
 import { checkExportReadiness, type ExportWordPayload } from '../export/format';
@@ -17,7 +18,7 @@ import { createTechnicalPlanStore } from '../technical-plan/store';
 import { parseMarkdownBlocks } from '../document/parsedBlocks';
 import { mergeOutlineWithSectionContent, resolveGeneratedAllowedTitles } from '../export/outlineContent';
 import { buildSectionDiagnosticBundle, chooseOfficialTypographyPalette, collectLeafSections, compileDiagnosticSectionWord, findLeafSection, officialTemplateSourceCandidates, rawSectionMarkdownBytes, sectionExportBasename } from '../export/sectionDiagnostic';
-import { buildPreviewMetaFromStats, loadWordPreview, saveWordPreview } from '../export/wordPreviewStore';
+import { buildPreviewMetaFromStats, isWordPreviewCurrent, loadWordPreview, saveWordPreview } from '../export/wordPreviewStore';
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
@@ -330,7 +331,21 @@ interface ExportContext {
   tenderMarkdownEvidence: string;
   subjectReplacementCommentTerms: string[];
   formatWarnings: string[];
+  sourceFingerprint: string;
   body?: ExportWordPayload;
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+function fingerprintExportInputs(value: unknown): string {
+  return createHash('sha256').update(stableJson(value)).digest('hex');
 }
 
 function sendDocx(reply: FastifyReply, buffer: Buffer, filename: string) {
@@ -415,9 +430,50 @@ export async function exportRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
       req.log.warn({ err: error, projectId }, '读取 MinerU 招标文本失败，无法确认招标文件指定的格式范围');
       formatWarnings.push('无法读取 MinerU 招标解析文本，无法确认招标文件指定的格式范围。');
     }
+    let bidDocumentVersions: Array<{ documentId: string; currentVersion: number; status: string }> = [];
+    try {
+      bidDocumentVersions = (await new BidDocumentRepository(new PrismaBidDocumentStorage(prisma)).list(Number(projectId)))
+        .map(({ documentId, currentVersion, status }) => ({ documentId, currentVersion, status }))
+        .sort((left, right) => left.documentId.localeCompare(right.documentId));
+    } catch (error) {
+      req.log.warn({ err: error, projectId }, 'Could not read bid-document revisions for Word-preview validation');
+    }
+    const tenderFiles = Array.isArray(technicalPlan.tenderFiles) ? technicalPlan.tenderFiles : [];
+    const legacyTender = technicalPlan.tenderFile && typeof technicalPlan.tenderFile === 'object' ? technicalPlan.tenderFile : null;
+    const tenderSources = [...tenderFiles, ...(legacyTender ? [legacyTender] : [])];
+    const tenderSourceVersions = await Promise.all(tenderSources.map(async (source: any) => {
+      const id = String(source.id || source.sourceId || '');
+      let actualHash = String(source.sourceFileHash || '');
+      if (id) {
+        try {
+          const bytes = await technicalPlanStore.readTenderSourceDocx(Number(projectId), id);
+          if (bytes) actualHash = createHash('sha256').update(bytes).digest('hex');
+        } catch { /* The stored source hash still invalidates previews after normal replacement. */ }
+      }
+      return { id, hash: actualHash, fileName: String(source.fileName || '') };
+    }));
+    const sourceFingerprint = fingerprintExportInputs({
+      compilerVersion: 'outline-contract-v2',
+      outline: exportOutline,
+      sections: technicalPlan.contentGenerationSections || {},
+      globalFacts: technicalPlan.globalFacts || [],
+      bidAnalysisTaskContent: Object.fromEntries(Object.entries(technicalPlan.bidAnalysisTasks || {}).map(([key, raw]) => [
+        key,
+        raw && typeof raw === 'object' ? (raw as Record<string, unknown>).content || '' : '',
+      ])),
+      exportFormat: body?.export_format || null,
+      tenderSources: tenderSourceVersions.sort((left, right) => left.id.localeCompare(right.id)),
+      bidDocumentVersions,
+      project: {
+        name: projectRecord?.name || projectName || '',
+        projectCode: projectRecord?.projectCode || '',
+        bidderName: projectRecord?.bidderName || '',
+        subjectReplacements: (projectRecord as Record<string, unknown> | null)?.subjectReplacements || [],
+      },
+    });
     return {
       projectId, requestId, technicalPlan, exportOutline, projectCode, projectName,
-      projectRecord, tenderMarkdownEvidence, subjectReplacementCommentTerms, formatWarnings, body,
+      projectRecord, tenderMarkdownEvidence, subjectReplacementCommentTerms, formatWarnings, sourceFingerprint, body,
     };
   };
 
@@ -570,6 +626,16 @@ export async function exportRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
         if (!compiled.scopeFound) {
           throw new Error('未能在原始 Word 中可靠定位“投标文件格式”章节');
         }
+        const unmatchedGeneratedSections = compiled.unmatchedTitles.filter((title) => generatedTemplateTitles.has(normalizeTemplateTitle(title)));
+        if (unmatchedGeneratedSections.length) {
+          return {
+            ok: false,
+            status: 422,
+            code: 'template_mapping_incomplete',
+            error: `原稿中无法可靠定位 ${unmatchedGeneratedSections.length} 个已确认的正文章节：${unmatchedGeneratedSections.slice(0, 8).join('、')}${unmatchedGeneratedSections.length > 8 ? '等' : ''}。请先修正目录与原稿位置映射，再导出。`,
+            warnings: formatWarnings,
+          };
+        }
         if (compiled.unmatchedTitles.length) {
           formatWarnings.push(`原始 Word 中未找到 ${compiled.unmatchedTitles.length} 个目录标题的明确填写位置，已保留原版式；请在导出文件中自行补充：${compiled.unmatchedTitles.slice(0, 3).join('、')}${compiled.unmatchedTitles.length > 3 ? '等' : ''}。`);
         }
@@ -635,6 +701,7 @@ export async function exportRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
       formatWarnings.push('无法核实招标文件格式状态，已生成普通 Word；请在导出文件中自行核对。');
     }
 
+    formatWarnings.unshift('当前为按目录和正文重新排版的 Word，未沿用原始 Word 模板；不能视为 PDF 原稿的格式还原。请核对固定函件、表格和签章区。');
     const payload: ExportWordPayload = {
       requestId,
       project_code: projectCode,
@@ -683,7 +750,7 @@ export async function exportRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
     }
     const context = ctx as ExportContext;
     const saved = await loadWordPreview(Number(projectId));
-    if (saved?.buffer?.length) {
+    if (saved?.buffer?.length && isWordPreviewCurrent(saved, context.sourceFingerprint)) {
       eventBus.emit(projectId, 'export-progress', {
         requestId,
         phase: 'completed',
@@ -695,6 +762,9 @@ export async function exportRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
       });
       await recordLastExportedAt(prisma, projectId, req.log);
       return sendDocx(reply, saved.buffer, saved.meta.filename);
+    }
+    if (saved?.meta.hasEdits) {
+      return reply.code(409).send({ error: '正文、原稿或排版设置已变化，已编辑的 Word 预览已过期；请重新生成预览并重新核对修改。', code: 'preview_stale' });
     }
 
     const compiled = await compileOfficialOrGeneric(req, context);
@@ -718,27 +788,47 @@ export async function exportRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
     return sendDocx(reply, compiled.buffer, compiled.filename);
   });
 
-  app.get('/export/word/preview', async (req: FastifyRequest, reply: FastifyReply) => {
+  const lookupWordPreview = async (req: FastifyRequest, reply: FastifyReply) => {
     const projectId = String(getProjectId(req));
+    const rawFormat = (req.query as { export_format?: string } | undefined)?.export_format;
+    let exportFormat: Record<string, unknown> | null = (req.body as ExportWordPayload | undefined)?.export_format || null;
+    if (rawFormat) {
+      try { exportFormat = JSON.parse(rawFormat) as Record<string, unknown>; }
+      catch { return reply.code(400).send({ error: 'Invalid export format', code: 'invalid_export_format' }); }
+    }
+    const ctx = await loadExportContext(req, { export_format: exportFormat || undefined });
+    if ('ok' in ctx && ctx.ok === false) return reply.code(ctx.status).send({ error: ctx.error, code: ctx.code });
     const saved = await loadWordPreview(Number(projectId));
     if (!saved) return reply.code(404).send({ error: '尚未生成 Word 预览', code: 'preview_not_found' });
+    if (!isWordPreviewCurrent(saved, (ctx as ExportContext).sourceFingerprint)) {
+      return reply.code(409).send({ error: '正文、原稿或排版设置已变化，请重新生成 Word 预览。', code: 'preview_stale', meta: saved.meta });
+    }
     return previewPayload(saved.buffer, saved.meta);
-  });
+  };
+  app.get('/export/word/preview', lookupWordPreview);
+  app.post('/export/word/preview/lookup', { bodyLimit: 50 * 1024 * 1024 }, lookupWordPreview);
 
   app.post('/export/word/preview', { bodyLimit: 50 * 1024 * 1024 }, async (req: FastifyRequest, reply: FastifyReply) => {
     const body = (req as FastifyRequest & { body: unknown }).body as (ExportWordPayload & { force?: boolean }) | undefined;
     const projectId = String(getProjectId(req));
+    const ctx = await loadExportContext(req, body);
+    if ('ok' in ctx && ctx.ok === false) {
+      return reply.code(ctx.status).send({ error: ctx.error, code: ctx.code, incompleteSectionIds: ctx.incompleteSectionIds });
+    }
     const existing = await loadWordPreview(Number(projectId));
-    if (existing?.meta.hasEdits && !body?.force) {
+    if (existing?.meta.hasEdits && !isWordPreviewCurrent(existing, (ctx as ExportContext).sourceFingerprint) && !body?.force) {
+      return reply.code(409).send({
+        error: '正文、原稿或排版设置已变化，已编辑的 Word 预览已过期；确认重新生成后才会覆盖这些修改。',
+        code: 'preview_stale',
+        meta: existing.meta,
+      });
+    }
+    if (existing?.meta.hasEdits && isWordPreviewCurrent(existing, (ctx as ExportContext).sourceFingerprint) && !body?.force) {
       return reply.code(409).send({
         error: '已有保存过的预览修改，重新生成将覆盖这些修改。',
         code: 'preview_has_edits',
         meta: existing.meta,
       });
-    }
-    const ctx = await loadExportContext(req, body);
-    if ('ok' in ctx && ctx.ok === false) {
-      return reply.code(ctx.status).send({ error: ctx.error, code: ctx.code, incompleteSectionIds: ctx.incompleteSectionIds });
     }
     const compiled = await compileOfficialOrGeneric(req, ctx as ExportContext);
     if (!compiled.ok) {
@@ -754,7 +844,7 @@ export async function exportRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
       unresolvedFixedLabels: compiled.unresolvedFixedLabels,
       warnings: compiled.warnings,
       usedOfficialTemplate: compiled.usedOfficialTemplate,
-    }, { hasEdits: false }));
+    }, { hasEdits: false, sourceFingerprint: (ctx as ExportContext).sourceFingerprint }));
     return previewPayload(compiled.buffer, meta);
   });
 

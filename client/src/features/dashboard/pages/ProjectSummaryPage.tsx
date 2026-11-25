@@ -6,6 +6,7 @@ import { MarkdownRenderer } from '../../../shared/ui';
 import { useTechnicalPlanWorkflow } from '../../technical-plan/hooks/useTechnicalPlanWorkflow';
 import type { SectionId } from '../../../shared/types/navigation';
 import type { OutlineItem } from '../../../shared/types';
+import { isOutlineDisplayTarget, isWholeForm, outlineBody, sourceHeadingTitle } from '../../technical-plan/utils/contentGenerationTargets';
 
 interface ProjectSummaryPageProps {
   onSectionChange: (section: SectionId) => void;
@@ -39,18 +40,19 @@ function DeferredMarkdown({ content, className }: { content: string; className?:
   );
 }
 
-function OutlineNode({ item, depth }: { item: OutlineItem; depth: number }) {
-  const hasChildren = !!item.children?.length;
+export function SummaryOutlineNode({ item, depth }: { item: OutlineItem; depth: number }) {
+  if (!isOutlineDisplayTarget(item)) return <>{item.children?.map(child => <SummaryOutlineNode key={child.id} item={child} depth={depth} />)}</>;
+  const body = outlineBody(item);
   return (
     <div className="project-summary-outline-node" style={{ marginLeft: depth > 1 ? (depth - 1) * 18 : 0 }}>
-      <strong className="project-summary-outline-title">{item.title}</strong>
-      {!hasChildren && item.content?.trim() && (
+      <strong className="project-summary-outline-title">{sourceHeadingTitle(item) ?? item.title}</strong>
+      {body && (
         <div className="project-summary-outline-content">
-          <DeferredMarkdown content={item.content} />
+          <DeferredMarkdown content={body} />
         </div>
       )}
-      {hasChildren && item.children!.map((child) => (
-        <OutlineNode key={child.id} item={child} depth={depth + 1} />
+      {!isWholeForm(item) && item.children?.map((child) => (
+        <SummaryOutlineNode key={child.id} item={child} depth={depth + 1} />
       ))}
     </div>
   );
@@ -143,7 +145,7 @@ export default function ProjectSummaryPage({ onSectionChange }: ProjectSummaryPa
           {outline.length > 0 ? (
             <div className="project-summary-outline">
               {outline.map((node) => (
-                <OutlineNode key={node.id} item={node} depth={1} />
+                <SummaryOutlineNode key={node.id} item={node} depth={1} />
               ))}
             </div>
           ) : (
