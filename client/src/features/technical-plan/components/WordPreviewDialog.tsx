@@ -10,6 +10,7 @@ import {
   type WordPreviewMeta,
 } from '../../../shared/api/export';
 import { buildPreviewPages } from '../utils/wordPreviewPages';
+import { unresolvedOfficialSlotsSummary } from '../utils/wordPreviewPendingSlots';
 
 interface WordPreviewDialogProps {
   open: boolean;
@@ -71,9 +72,6 @@ function summarizeMeta(meta: WordPreviewMeta): string {
     `${meta.filledFixedCount} 个固定栏位`,
     `${meta.filledTableCellCount} 个表格单元格`,
   ];
-  if (meta.unresolvedFixedLabels.length) {
-    parts.push(`另有 ${meta.unresolvedFixedLabels.length} 个栏位仍需手工补全`);
-  }
   return `${parts.join('，')}。`;
 }
 
@@ -84,6 +82,7 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
   const [staleEditedPreview, setStaleEditedPreview] = useState(false);
   const [state, setState] = useState<PreviewState | null>(null);
   const [segment, setSegment] = useState(0);
+  const [pendingSlotsOpen, setPendingSlotsOpen] = useState(false);
   const [confirm, setConfirm] = useState<{
     title: string;
     description: string;
@@ -130,6 +129,7 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
   useEffect(() => {
     if (!open) {
       setError('');
+      setPendingSlotsOpen(false);
       return;
     }
     void loadOrCreate(false);
@@ -263,6 +263,20 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
                     ? ` 仍有 ${blankCount} 处空白、${placeholderCount} 处占位符可继续补全。`
                     : ''}
                 </p>
+                {state.meta.unresolvedFixedLabels.length > 0 && (
+                  <details
+                    className="word-preview-pending-slots"
+                    open={pendingSlotsOpen}
+                    onToggle={(event) => setPendingSlotsOpen((event.currentTarget as HTMLDetailsElement).open)}
+                  >
+                    <summary>{unresolvedOfficialSlotsSummary(state.meta.unresolvedFixedLabels)}</summary>
+                    <ul>
+                      {state.meta.unresolvedFixedLabels.map((label, index) => (
+                        <li key={`${index}-${label}`}>{label}</li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
                 {state.meta.warnings.length > 0 && (
                   <div className="export-warning-list">
                     {state.meta.warnings.slice(0, 4).map((warning) => <small key={warning}>{warning}</small>)}

@@ -176,7 +176,7 @@ export function formatIncompleteSectionsError(incomplete: IncompleteGeneratedSec
     title: String(item?.title || '未命名小节').trim() || '未命名小节',
     error: normalizeSectionFailureReason(String(item?.error || '')),
   }));
-  const sample = items.slice(0, 5).map((item) => `${item.id} ${item.title}`.trim()).join('；');
+  const sample = items.slice(0, 5).map((item) => item.title).filter(Boolean).join('；');
   const reasons = [...new Set(items.map((item) => item.error).filter(Boolean))];
   const reasonText = reasons.length ? `主要失败原因：${reasons.slice(0, 3).join('；')}${reasons.length > 3 ? ' 等' : ''}。` : '';
   return `正文生成未完成，仍有 ${items.length} 个小节没有成功正文：${sample}${items.length > 5 ? '；…' : ''}。${reasonText}已跳过字数扩写与后续矫正。请先重试这些小节。`;

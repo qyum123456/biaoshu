@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AlignmentType, Document, HeadingLevel, Paragraph, Table, TableCell, TableRow, Packer, TextRun } from 'docx';
 import AdmZip from 'adm-zip';
-import { classifyOfficialSlot, compileAnchoredDocx, compileAutoDocxTemplate, detectFormatScopeCandidates, extractBareFact, formatHeadingTitlesEquivalent, inspectDocxTemplate, patchCompiledDocx, normalizeTemplateTitle, parseGeneratedTableSources, resolveFormatScopeRange, stripGeneratedTablesFromText, titlesEquivalent } from './docxCompiler';
+import { classifyOfficialSlot, compileAnchoredDocx, compileAutoDocxTemplate, detectFormatScopeCandidates, extractBareFact, formatHeadingTitlesEquivalent, inspectDocxTemplate, isAllowedOfficialTitle, patchCompiledDocx, normalizeTemplateTitle, parseGeneratedTableSources, resolveFormatScopeRange, stripGeneratedTablesFromText, titlesEquivalent } from './docxCompiler';
 
 async function fixture(): Promise<Buffer> {
   const document = new Document({
@@ -742,4 +742,94 @@ test('does not insert a second unofficial table when the official section alread
   const tableCount = (xml.match(/<w:tbl\b/g) || []).length;
   assert.equal(tableCount, 1, 'should keep only the official table');
   assert.equal(visibleDocumentText(xml).includes('示例偏离'), false);
+});
+
+test('same official title used by a hidden fill field and a visible chapter fills once and does not fail mapping', async () => {
+  const original = await Packer.toBuffer(new Document({
+    sections: [{ children: [
+      new Paragraph({ text: '投标文件格式' }),
+      new Paragraph({ text: '价格评审相关附件2  相关价格支撑材料' }),
+      new Paragraph({ text: '相关价格支撑材料' }),
+      new Paragraph({ text: '' }),
+    ] }],
+  }));
+  const result = compileAutoDocxTemplate(original, [{
+    title: '价格部分格式',
+    children: [
+      {
+        title: '价格评审相关附件',
+        children: [
+          { id: 'visible-body', title: '相关价格支撑材料', hiddenFromOutline: false, content: '可见章节已生成的价格支撑说明。' },
+        ],
+      },
+      { id: 'hidden-field', title: '相关价格支撑材料', hiddenFromOutline: true, content: '隐藏填空栏中的价格支撑说明。' },
+    ],
+  }], { allowedTitles: new Set([normalizeTemplateTitle('相关价格支撑材料')]) });
+  const xml = getDocumentXml(result.buffer);
+  assert.equal(result.scopeFound, true);
+  assert.equal(result.filledCount, 1);
+  assert.deepEqual(result.unmatchedTitles, []);
+  assert.match(xml, /可见章节已生成的价格支撑说明/);
+  assert.doesNotMatch(xml, /隐藏填空栏中的价格支撑说明/);
+});
+
+test('a hidden fill field still fills the official heading when the visible chapter has no body yet', async () => {
+  const original = await Packer.toBuffer(new Document({
+    sections: [{ children: [
+      new Paragraph({ text: '投标文件格式' }),
+      new Paragraph({ text: '相关价格支撑材料' }),
+      new Paragraph({ text: '' }),
+    ] }],
+  }));
+  const result = compileAutoDocxTemplate(original, [{
+    title: '价格部分格式',
+    children: [
+      { id: 'visible-body', title: '相关价格支撑材料', hiddenFromOutline: false, content: '' },
+      { id: 'hidden-field', title: '相关价格支撑材料', hiddenFromOutline: true, content: '仅填空栏已有的价格支撑说明。' },
+    ],
+  }], { allowedTitles: new Set([normalizeTemplateTitle('相关价格支撑材料')]) });
+  const xml = getDocumentXml(result.buffer);
+  assert.equal(result.filledCount, 1);
+  assert.deepEqual(result.unmatchedTitles, []);
+  assert.match(xml, /仅填空栏已有的价格支撑说明/);
+});
+
+test('official attachment prefixes are the same slot as the short chapter title', () => {
+  assert.equal(titlesEquivalent('商务评审相关附件1 进度计划安排', '进度计划安排'), true);
+  assert.equal(titlesEquivalent('价格评审相关附件2  相关价格支撑材料', '相关价格支撑材料'), true);
+  assert.equal(titlesEquivalent('质疑相关附件1 装备采购质疑书', '装备采购质疑书'), true);
+  assert.equal(titlesEquivalent('商务评审相关附件2 售后服务方案', '进度计划安排'), false);
+  assert.equal(titlesEquivalent('技术评审相关附件', '相关附件'), false);
+  assert.equal(isAllowedOfficialTitle('进度计划安排', new Set([normalizeTemplateTitle('商务评审相关附件1进度计划安排')])), true);
+  assert.equal(isAllowedOfficialTitle('售后服务方案', new Set([normalizeTemplateTitle('商务评审相关附件1进度计划安排')])), false);
+  assert.equal(isAllowedOfficialTitle('投标文件格式', new Set(['技术方案'])), false);
+});
+
+test('prefixed official heading plus short visible chapter fills the visible body once', async () => {
+  const original = await Packer.toBuffer(new Document({
+    sections: [{ children: [
+      new Paragraph({ text: '投标文件格式' }),
+      new Paragraph({ text: '商务评审相关附件1 进度计划安排' }),
+      new Paragraph({ text: '进度计划安排' }),
+      new Paragraph({ text: '' }),
+    ] }],
+  }));
+  const result = compileAutoDocxTemplate(original, [{
+    title: '商务部分格式',
+    children: [
+      {
+        title: '商务评审相关附件',
+        children: [
+          { id: 'visible-body', title: '进度计划安排', hiddenFromOutline: false, content: '可见章节已写好的进度计划安排正文。' },
+        ],
+      },
+      { id: 'hidden-field', title: '商务评审相关附件1 进度计划安排', hiddenFromOutline: true, content: '隐藏填空栏中较短的进度计划说明。' },
+    ],
+  }], { allowedTitles: new Set([normalizeTemplateTitle('商务评审相关附件1进度计划安排')]) });
+  const xml = getDocumentXml(result.buffer);
+  assert.equal(result.scopeFound, true);
+  assert.equal(result.filledCount, 1);
+  assert.deepEqual(result.unmatchedTitles, []);
+  assert.match(xml, /可见章节已写好的进度计划安排正文/);
+  assert.doesNotMatch(xml, /隐藏填空栏中较短的进度计划说明/);
 });

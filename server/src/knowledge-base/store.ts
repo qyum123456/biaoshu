@@ -84,11 +84,18 @@ export interface DocumentDto {
   created_at: string;
   updated_at: string;
   error?: string;
+  vector_index_status?: string;
+  vector_index_error?: string;
+  vector_indexed_count?: number;
 }
 
 interface FolderDto {
   id: string;
   name: string;
+  kind: string;
+  project_id: number | null;
+  project_name?: string;
+  project_code?: string;
   sort_order: number;
   created_at: string;
   updated_at: string;
@@ -137,14 +144,29 @@ function documentFromRow(row: {
   return dto;
 }
 
-function folderFromRow(row: { folderId: string; name: string; sortOrder: number; createdAt: string; updatedAt: string }): FolderDto {
-  return {
+function folderFromRow(row: {
+  folderId: string;
+  name: string;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+  kind?: string | null;
+  projectId?: number | null;
+  projectName?: string | null;
+  projectCode?: string | null;
+}): FolderDto {
+  const dto: FolderDto = {
     id: row.folderId,
     name: row.name,
+    kind: String(row.kind || 'company'),
+    project_id: row.projectId ?? null,
     sort_order: Number(row.sortOrder || 0),
     created_at: row.createdAt,
     updated_at: row.updatedAt,
   };
+  if (row.projectName) dto.project_name = row.projectName;
+  if (row.projectCode) dto.project_code = row.projectCode;
+  return dto;
 }
 
 export function createKnowledgeBaseStore(prisma: PrismaClient) {
@@ -154,6 +176,16 @@ export function createKnowledgeBaseStore(prisma: PrismaClient) {
   async function cascadeDeleteDocument(documentId: string, client: Prisma.TransactionClient): Promise<void> {
     await client.knowledgeItemBlock.deleteMany({ where: { documentId } });
     await client.knowledgeItem.deleteMany({ where: { documentId } });
+    try {
+      await (client as any).$executeRawUnsafe('DELETE FROM knowledge_item_embeddings WHERE document_id = $1', documentId);
+    } catch {
+      // 向量表尚未建立时忽略。
+    }
+    try {
+      await (client as any).$executeRawUnsafe('DELETE FROM knowledge_document_vector_index WHERE document_id = $1', documentId);
+    } catch {
+      // 文档向量状态表尚未建立时忽略。
+    }
     await client.knowledgeDiscardedGroup.deleteMany({ where: { documentId } });
     await client.knowledgeReport.deleteMany({ where: { documentId } });
     await client.knowledgeMatchBatch.deleteMany({ where: { documentId } });
@@ -330,6 +362,11 @@ export function createKnowledgeBaseStore(prisma: PrismaClient) {
     if (fromIndex <= stepKeys.indexOf('save_result')) {
       await prisma.knowledgeItemBlock.deleteMany({ where: { documentId } });
       await prisma.knowledgeItem.deleteMany({ where: { documentId } });
+      try {
+        await (prisma as any).$executeRawUnsafe('DELETE FROM knowledge_item_embeddings WHERE document_id = $1', documentId);
+      } catch {
+        // 向量表尚未建立时忽略。
+      }
       await prisma.knowledgeDiscardedGroup.deleteMany({ where: { documentId } });
       await prisma.knowledgeReport.deleteMany({ where: { documentId } });
     }
@@ -462,7 +499,19 @@ export function createKnowledgeBaseStore(prisma: PrismaClient) {
   async function list(): Promise<{ folders: FolderDto[]; documents: DocumentDto[] }> {
     await recoverInterruptedDocuments();
     const folderRows = await prisma.knowledgeFolder.findMany({ orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }] });
-    const folders = folderRows.map(folderFromRow);
+    const projectIds = [...new Set(folderRows.map((row) => row.projectId).filter((id) => Number.isInteger(id)))];
+    const projects = projectIds.length
+      ? await prisma.project.findMany({ where: { id: { in: projectIds } }, select: { id: true, name: true, projectCode: true } })
+      : [];
+    const projectMap = new Map(projects.map((project) => [project.id, project]));
+    const folders = folderRows.map((row) => {
+      const project = row.projectId ? projectMap.get(row.projectId) : undefined;
+      return folderFromRow({
+        ...row,
+        projectName: project?.name,
+        projectCode: project?.projectCode,
+      });
+    });
     const folderOrder = new Map(folderRows.map((f, i) => [f.folderId, i]));
     // 桌面 ORDER BY COALESCE(f.sort_order,0), folder_id, sort_order, created_at DESC, document_id
     const docRows = await prisma.knowledgeDocument.findMany({
@@ -477,6 +526,19 @@ export function createKnowledgeBaseStore(prisma: PrismaClient) {
         if (a.folder_id !== b.folder_id) return a.folder_id < b.folder_id ? -1 : 1;
         return 0;
       });
+    try {
+      const { listKnowledgeDocumentVectorIndexesByIds } = await import('./vectorDocumentIndex');
+      const indexMap = await listKnowledgeDocumentVectorIndexesByIds(prisma, documents.map((item) => item.id));
+      for (const document of documents) {
+        const vector = indexMap.get(document.id);
+        if (!vector) continue;
+        document.vector_index_status = vector.status;
+        document.vector_index_error = vector.error;
+        document.vector_indexed_count = vector.indexedCount;
+      }
+    } catch {
+      // 状态表尚未建立时忽略，列表仍返回解析状态。
+    }
     return { folders, documents };
   }
 
@@ -486,7 +548,36 @@ export function createKnowledgeBaseStore(prisma: PrismaClient) {
     const sortOrder = (max._max.sortOrder ?? -1) + 1;
     const folderId = createId('folder');
     const row = await prisma.knowledgeFolder.create({
-      data: { folderId, name: safeName(name), sortOrder, createdAt: timestamp, updatedAt: timestamp },
+      data: { folderId, name: safeName(name), kind: 'company', sortOrder, createdAt: timestamp, updatedAt: timestamp },
+    });
+    return folderFromRow(row);
+  }
+
+  async function createProjectTenderFolder(options: { name: unknown; projectId: number }): Promise<FolderDto> {
+    const existing = await prisma.knowledgeFolder.findFirst({
+      where: { kind: 'project_tender', projectId: options.projectId },
+    });
+    if (existing) {
+      const row = await prisma.knowledgeFolder.update({
+        where: { folderId: existing.folderId },
+        data: { name: safeName(options.name), updatedAt: now() },
+      });
+      return folderFromRow(row);
+    }
+    const timestamp = now();
+    const max = await prisma.knowledgeFolder.aggregate({ _max: { sortOrder: true } });
+    const sortOrder = (max._max.sortOrder ?? -1) + 1;
+    const folderId = createId('folder');
+    const row = await prisma.knowledgeFolder.create({
+      data: {
+        folderId,
+        name: safeName(options.name),
+        kind: 'project_tender',
+        projectId: options.projectId,
+        sortOrder,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      },
     });
     return folderFromRow(row);
   }
@@ -494,6 +585,9 @@ export function createKnowledgeBaseStore(prisma: PrismaClient) {
   async function renameFolder(folderId: string, name: unknown): Promise<FolderDto> {
     const existing = await prisma.knowledgeFolder.findUnique({ where: { folderId } });
     if (!existing) throw new Error('知识库文件夹不存在');
+    if (String(existing.kind || '') === 'project_tender') {
+      throw new Error('本项目招标文件知识库由系统自动维护，不能重命名');
+    }
     const row = await prisma.knowledgeFolder.update({
       where: { folderId },
       data: { name: safeName(name), updatedAt: now() },
@@ -568,6 +662,12 @@ export function createKnowledgeBaseStore(prisma: PrismaClient) {
     }
     const targetFolder = await prisma.knowledgeFolder.findUnique({ where: { folderId: targetFolderId } });
     if (!targetFolder) throw new Error('目标知识库文件夹不存在');
+    const sourceFolder = await prisma.knowledgeFolder.findUnique({ where: { folderId: document.folderId } });
+    const sourceKind = String(sourceFolder?.kind || 'company');
+    const targetKind = String(targetFolder.kind || 'company');
+    if (sourceKind === 'project_tender' || targetKind === 'project_tender') {
+      throw new Error('本项目招标文件知识库由系统自动维护，不能与企业知识库互相移动文档，以免被当成企业素材误选。');
+    }
     const normalizedPosition = normalizeDropPosition(position);
     const targetDocId = targetDocumentId ? String(targetDocumentId) : '';
     if (targetDocId) {
@@ -809,11 +909,17 @@ export function createKnowledgeBaseStore(prisma: PrismaClient) {
     if (!ids.length) return { items: [] };
     const successDocs = await prisma.knowledgeDocument.findMany({
       where: { documentId: { in: ids }, status: 'success' },
-      select: { documentId: true },
+      select: { documentId: true, folderId: true },
     });
+    const folderIds = [...new Set(successDocs.map((doc) => doc.folderId))];
+    const tenderFolderIds = new Set((await prisma.knowledgeFolder.findMany({
+      where: { folderId: { in: folderIds }, kind: 'project_tender' },
+      select: { folderId: true },
+    })).map((folder) => folder.folderId));
+    const companyDocs = successDocs.filter((doc) => !tenderFolderIds.has(doc.folderId));
     const seen = new Set<string>();
     const items: Array<{ id: string; title: string; resume: string }> = [];
-    for (const doc of successDocs) {
+    for (const doc of companyDocs) {
       const docItems = await readItems(doc.documentId);
       for (const item of docItems) {
         const itemId = String(item?.id || '').trim();
@@ -971,6 +1077,11 @@ export function createKnowledgeBaseStore(prisma: PrismaClient) {
     await prisma.$transaction(async (client) => {
       await client.knowledgeItemBlock.deleteMany({ where: { documentId } });
       await client.knowledgeItem.deleteMany({ where: { documentId } });
+      try {
+        await (client as any).$executeRawUnsafe('DELETE FROM knowledge_item_embeddings WHERE document_id = $1', documentId);
+      } catch {
+        // 向量表尚未建立时忽略。
+      }
       await client.knowledgeDiscardedGroup.deleteMany({ where: { documentId } });
       await client.knowledgeReport.deleteMany({ where: { documentId } });
 
@@ -1041,6 +1152,7 @@ export function createKnowledgeBaseStore(prisma: PrismaClient) {
   return {
     list,
     createFolder,
+    createProjectTenderFolder,
     renameFolder,
     reorderFolder,
     deleteFolder,
@@ -1066,6 +1178,19 @@ export function createKnowledgeBaseStore(prisma: PrismaClient) {
     saveMatchBatch,
     getMatchBatch,
     saveMatchResult,
+    async indexDocumentEmbeddings(documentId: string) {
+      const { indexKnowledgeDocumentItems } = await import('./vectorStore');
+      const { getLiveVectorModelConfig } = await import('../config/store');
+      const row = await getDocumentRow(documentId);
+      const items = await readItems(documentId);
+      try {
+        return await indexKnowledgeDocumentItems(prisma, documentId, items, (row as any).folderId, getLiveVectorModelConfig());
+      } catch (error) {
+        const { recordKnowledgeDocumentVectorIndexFailure } = await import('./vectorDocumentIndex');
+        await recordKnowledgeDocumentVectorIndexFailure(prisma, documentId, error);
+        throw error;
+      }
+    },
     readItems,
     readAnalysis,
     getOutlineReferences,

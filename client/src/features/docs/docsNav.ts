@@ -34,7 +34,6 @@ export const DOCS_SECTIONS: DocSection[] = [
     label: '配置',
     items: [
       { id: 'config-01', title: '配置文本模型', file: '/docs/配置/01-配置文本模型.md' },
-      { id: 'config-02', title: '配置生图模型', file: '/docs/配置/02-配置生图模型.md' },
       { id: 'config-03', title: '选择文件解析方式', file: '/docs/配置/03-选择文件解析方式.md' },
       { id: 'config-04', title: '智能体配置', file: '/docs/配置/04-智能体配置.md' },
     ],

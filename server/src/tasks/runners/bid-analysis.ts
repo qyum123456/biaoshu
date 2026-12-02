@@ -27,6 +27,12 @@ import { BidDocumentRepository } from '../../bid-document/repository';
 import { PrismaBidDocumentStorage } from '../../bid-document/prismaStorage';
 import { extractAndSaveBidDocumentDraft, type BidStructureAiService } from '../../bid-document/extraction/service';
 import { loadTenderMarkdownSources } from '../../bid-document/templateSources';
+import { buildTenderStructuredExtract, structuredExtractSummary } from '../utils/tenderStructuredExtract';
+import { describeTenderKnowledgeSync, extractFormatSectionMarkdown, syncProjectTenderKnowledgeBase } from '../../knowledge-base/tenderProjectKnowledge';
+import { readTenderBlockIndexFile, resolveWorkspaceTenderMarkdownPath } from '../../technical-plan/tenderBlockIndexPersistence';
+import { nonFormatMarkdownFromIndex, promptMarkdownFromTenderBlockIndex } from '../../technical-plan/tenderBlockIndex';
+import { writeTenderStructuredExtractFile } from '../../technical-plan/tenderStructuredExtractPersistence';
+import { buildBidAnalysisStructuredContext } from '../utils/bidAnalysisStructuredContext';
 
 interface TechnicalPlanWorkspaceStore {
   loadTechnicalPlan(): Promise<Record<string, unknown>>;
@@ -123,6 +129,24 @@ export const runBidAnalysisTask: TaskRunner = async (ctx) => {
 
   const currentConfig = typeof aiService.getConfig === 'function' ? aiService.getConfig() : {};
   const fileSegments = splitUserTextByContextLimit(String(fileContent), currentConfig);
+  const tenderMarkdownAbsForContext = resolveWorkspaceTenderMarkdownPath(ctx.projectId, storedPlanForHint);
+  const existingIndexForContext = tenderMarkdownAbsForContext ? await readTenderBlockIndexFile(tenderMarkdownAbsForContext) : null;
+  const existingExtractForContext = storedPlanForHint.tenderStructuredExtract && typeof storedPlanForHint.tenderStructuredExtract === 'object'
+    ? storedPlanForHint.tenderStructuredExtract as { officialFormatTree?: unknown; chunks?: unknown[]; requirements?: unknown[] }
+    : null;
+  let structuredContext = '';
+  try {
+    const formatMarkdown = existingIndexForContext
+      ? promptMarkdownFromTenderBlockIndex(existingIndexForContext, { scope: 'format' })
+      : extractFormatSectionMarkdown(String(fileContent || ''));
+    structuredContext = buildBidAnalysisStructuredContext({
+      extract: existingExtractForContext,
+      index: existingIndexForContext,
+      formatMarkdown,
+    });
+  } catch {
+    structuredContext = '';
+  }
   const forceRerun = payload.force_rerun === true || payload.forceRerun === true;
   const requestedTaskIds = Array.isArray(payload.task_ids)
     ? new Set((payload.task_ids as unknown[]).filter((taskId): taskId is string => typeof taskId === 'string'))
@@ -211,6 +235,7 @@ export const runBidAnalysisTask: TaskRunner = async (ctx) => {
       task,
       sectionHint,
       systemPrompt,
+      structuredContext,
     });
     const trimmedContent = String(content || '').trim();
     if (!trimmedContent) {
@@ -284,11 +309,55 @@ export const runBidAnalysisTask: TaskRunner = async (ctx) => {
     return;
   }
 
+  const structuredExtractLogs = ['招标文件解析完成。'];
+  let tenderStructuredExtract = (latestPlan as Record<string, unknown>).tenderStructuredExtract || undefined;
+  try {
+    let tenderOriginalMarkdown = '';
+    const readOriginal = (workspaceStore as TechnicalPlanWorkspaceStore & { readTenderOriginalMarkdown?: () => Promise<string> }).readTenderOriginalMarkdown;
+    if (typeof readOriginal === 'function') {
+      try { tenderOriginalMarkdown = await readOriginal(); } catch { tenderOriginalMarkdown = ''; }
+    }
+    const tenderMarkdownAbs = resolveWorkspaceTenderMarkdownPath(ctx.projectId, latestPlan);
+    const existingIndex = tenderMarkdownAbs ? await readTenderBlockIndexFile(tenderMarkdownAbs) : null;
+    const existingExtract = tenderStructuredExtract && typeof tenderStructuredExtract === 'object'
+      ? tenderStructuredExtract as { officialFormatTree?: unknown[]; chunks?: unknown[]; requirements?: unknown[] }
+      : null;
+    const canReuseExtract = Boolean(existingExtract && ((existingExtract.officialFormatTree || []).length || (existingExtract.chunks || []).length));
+    if (canReuseExtract && existingExtract) {
+      const summary = structuredExtractSummary(existingExtract as never);
+      structuredExtractLogs.push(`沿用导入后已建立的分块索引抽出项：正式投标文件格式 ${summary.formatNodes} 个节点、评分与要求 ${summary.requirementCount} 条、可引用原文 ${summary.chunkCount} 块。`);
+    } else {
+      const extract = buildTenderStructuredExtract({
+        tenderMarkdown: String(fileContent || ''),
+        tenderOriginalMarkdown,
+      });
+      const summary = structuredExtractSummary(extract);
+      await writeTenderStructuredExtractFile(tenderMarkdownAbs || String((latestPlan as Record<string, unknown>).tenderMarkdownPath || ''), extract);
+      tenderStructuredExtract = extract;
+      structuredExtractLogs.push(`已抽出正式投标文件格式 ${summary.formatNodes} 个节点、评分与要求 ${summary.requirementCount} 条、可引用原文 ${summary.chunkCount} 块。`);
+    }
+    try {
+      const remainingMarkdown = existingIndex?.officialFormat.locked ? nonFormatMarkdownFromIndex(existingIndex) : undefined;
+      const syncResult = await syncProjectTenderKnowledgeBase({
+        prisma: ctx.prisma,
+        projectId: ctx.projectId,
+        tenderMarkdown: tenderOriginalMarkdown || String(fileContent || ''),
+        tenderFileName: String((latestPlan as { tenderFileName?: unknown; tenderFile?: { fileName?: unknown } }).tenderFileName || (latestPlan as { tenderFile?: { fileName?: unknown } }).tenderFile?.fileName || ''),
+        ...(remainingMarkdown !== undefined ? { remainingMarkdown, excludedFormat: true } : {}),
+      });
+      structuredExtractLogs.push(describeTenderKnowledgeSync(syncResult));
+    } catch (syncError) {
+      structuredExtractLogs.push(`本项目招标文件知识库未建成：${syncError instanceof Error ? syncError.message : String(syncError)}。正文生成仍可使用招标原文检索，请稍后重新解析。`);
+    }
+  } catch (error) {
+    structuredExtractLogs.push(`结构化三份结果提取未完成：${error instanceof Error ? error.message : String(error)}。Markdown 底稿仍可用，请重新解析后进入目录生成。`);
+  }
+
   await updateBidAnalysisState(
     workspaceStore,
     updateTask,
-    { status: 'success', progress: 100, error: undefined, logs: ['招标文件解析完成。'] },
-    {},
+    { status: 'success', progress: 100, error: undefined, logs: structuredExtractLogs },
+    tenderStructuredExtract ? { tenderStructuredExtract } : {},
   );
 
   // Build the source-backed template automatically so outline generation never

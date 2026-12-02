@@ -109,7 +109,6 @@ export interface DesktopAiService {
   getConfig: () => Record<string, unknown>;
   isDeveloperMode?: () => boolean;
   listModels: (config?: Record<string, unknown>) => Promise<unknown>;
-  testImageModel?: (config?: Record<string, unknown>) => Promise<unknown>;
 }
 
 export interface TaskRunnerContext {

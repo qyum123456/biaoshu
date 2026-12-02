@@ -65,7 +65,7 @@
   overflow: hidden;
 }
 
-/* [8975-9746] settings-section-title/list/row + font-picker + export-bullet-library + input-with-action + inline-action/spinner + image-model-status + agent-self-check-*-/agent-tool-check-* + image-test-preview + parser-* */
+/* [8975-9746] settings-section-title/list/row + font-picker + export-bullet-library + input-with-action + inline-action/spinner + agent-self-check-*-/agent-tool-check-* + parser-* */
 .settings-section-title {
   display: flex;
   align-items: center;
@@ -381,58 +381,13 @@
   }
 }
 
-.image-model-status {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 18px;
-  margin: 0 36px 18px;
-  padding: 18px 20px;
-  background: #ffffff;
-  border: 1px solid var(--yb-border-soft);
-  border-radius: 20px;
-  box-shadow: 0 16px 36px rgba(36, 48, 72, 0.06);
-}
 
-.image-model-status div {
-  display: grid;
-  min-width: 0;
-  gap: 6px;
-}
 
-.image-model-status strong {
-  color: var(--yb-text);
-  font-size: 16px;
-}
 
-.image-model-status span,
-.image-model-status small {
-  color: var(--yb-text-soft);
-  line-height: 1.55;
-}
 
-.image-model-status em {
-  flex: 0 0 auto;
-  padding: 8px 12px;
-  font-style: normal;
-  font-weight: 900;
-  border-radius: 999px;
-}
 
-.image-model-status.is-untested em {
-  color: #536176;
-  background: #f2f5f9;
-}
 
-.image-model-status.is-available em {
-  color: #16834a;
-  background: rgba(28, 168, 100, 0.12);
-}
 
-.image-model-status.is-unavailable em {
-  color: #c83220;
-  background: rgba(200, 50, 32, 0.1);
-}
 
 .agent-self-check-status {
   display: flex;
@@ -1178,44 +1133,8 @@
     padding-right: 20px;
     padding-left: 20px;
   }
-
-  .image-model-status {
-    flex-direction: column;
-    align-items: flex-start;
-    margin-right: 20px;
-    margin-left: 20px;
-  }
-
-  .image-test-preview {
-    grid-template-columns: 1fr;
-    margin-right: 20px;
-    margin-left: 20px;
-  }
-
-  .image-test-preview img {
-    max-width: 100%;
-    justify-self: center;
-  }
-
-  .parser-layout {
-    padding-right: 20px;
-    padding-left: 20px;
-  }
-
-  .parser-compare {
-    grid-template-columns: 1fr;
-  }
-
-  .about-overview {
-    padding-right: 20px;
-    padding-left: 20px;
-  }
-
-  .privacy-statement {
-    margin-right: 20px;
-    margin-left: 20px;
-  }
 }
+
 .ai-diagnostics-panel {
   display: flex;
   flex-direction: column;

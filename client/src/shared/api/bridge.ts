@@ -79,7 +79,6 @@ interface WebBridge {
   ai: {
     chat: (request: unknown) => Promise<string>;
     requestJson: <T = unknown>(request: unknown) => Promise<T>;
-    testImageModel: (config: unknown) => Promise<unknown>;
     onHttpError: (listener: (event: unknown) => void) => () => void;
   };
   templates: {
@@ -268,7 +267,6 @@ export function installWebBridge(): void {
     ai: {
       chat: (request: unknown) => aiApi.chat(request as never),
       requestJson: <T = unknown>(request: unknown) => aiApi.requestJson<T>(request as never),
-      testImageModel: (config: unknown) => aiApi.testImageModel(config),
       onHttpError: (listener: (event: unknown) => void) =>
         sseManager.subscribe('ai-http-error', (data) => listener(data)),
     },
@@ -341,6 +339,7 @@ export function installWebBridge(): void {
         onFilesSelected?.(files);
         return technicalPlanApi.importTenderDocument(files);
       },
+      rebuildTenderArtifacts: () => technicalPlanApi.rebuildTenderArtifacts(),
       importOriginalPlanDocument: async (onFilesSelected) => {
         const files = await pickFiles({ accept: DOCUMENT_ACCEPT, multiple: false });
         if (!files?.length) {

@@ -1,8 +1,9 @@
 import type { FastifyInstance, FastifyPluginOptions, FastifyRequest } from 'fastify';
 import type { JwtPayload } from '../auth/middleware';
 import type { PrismaClient } from '@prisma/client';
-import { buildMerged, redactSecrets, saveAppConfig, saveUserConfig } from '../config/store';
+import { buildMerged, getLiveVectorModelConfig, redactSecrets, saveAppConfig, saveUserConfig } from '../config/store';
 import { getTextTokenStats, resetTextTokenStats } from '../developer/tokenStats';
+import { probeEmbeddingModel, probeRerankModel } from '../ai/vectorModelProbe';
 
 // 受保护路由（需登录）：真实配置读写。
 // GET  /api/config       → 合并 AppConfig+UserConfig 并归一化；非管理员脱敏 AI key
@@ -38,4 +39,18 @@ export async function configRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
   app.get('/config/token-stats', async () => getTextTokenStats());
 
   app.post('/config/token-stats/reset', async () => resetTextTokenStats());
+
+  // 系统设置里的向量化/重排连通性测试。只请求模型接口，不写知识库或标书正文。
+  // 使用当前表单值；空 API Key 回退到已保存的平台配置。
+  app.post('/config/embedding-model/test', async (req) => {
+    const live = getLiveVectorModelConfig();
+    const body = (req as FastifyRequest & { body: unknown }).body as Record<string, unknown> | null;
+    return probeEmbeddingModel(body || {}, live.embedding_model);
+  });
+
+  app.post('/config/rerank-model/test', async (req) => {
+    const live = getLiveVectorModelConfig();
+    const body = (req as FastifyRequest & { body: unknown }).body as Record<string, unknown> | null;
+    return probeRerankModel(body || {}, live.rerank_model);
+  });
 }

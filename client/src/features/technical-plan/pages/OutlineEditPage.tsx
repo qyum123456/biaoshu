@@ -5,6 +5,7 @@ import { useToast } from '../../../shared/ui';
 import { useConfirmAction } from '../hooks/useConfirmAction';
 import type { BackgroundTaskState, SaveOutlineRequest, TechnicalPlanWorkflowKind } from '../types';
 import type { KnowledgeBaseIndex, KnowledgeDocument } from '../../knowledge-base/types';
+import { isCompanyKnowledgeFolder } from '../../knowledge-base/folderKind';
 import type {
   OutlineData,
   OutlineExpansionMode,
@@ -18,7 +19,7 @@ import type { ExportFormatConfig } from '../../../shared/types/exportFormat';
 import { DEFAULT_EXPORT_FORMAT } from '../../../shared/types/exportFormat';
 import WorkflowRefreshButton from '../components/WorkflowRefreshButton';
 import { formatOutlineTitle } from '../../../shared/utils/outlineNumbering';
-import { isOutlineDisplayTarget as isVisibleOutlineItem, visibleOutlineItems, outlineDisplayIds, sourceHeadingTitle } from '../utils/contentGenerationTargets';
+import { isOutlineDisplayTarget as isVisibleOutlineItem, visibleOutlineItems, outlineDisplayIds, sourceHeadingTitle, inferSectionType, sectionTypeLabel } from '../utils/contentGenerationTargets';
 
 interface OutlineEditPageProps {
   onRefresh: () => void;
@@ -298,7 +299,7 @@ function findOutlineItem(items: OutlineItem[], itemId: string): OutlineItem | nu
 }
 
 function getInitialExpandedKnowledgeFolders(index: KnowledgeBaseIndex) {
-  const firstAvailableFolder = index.folders.find((folder) => (
+  const firstAvailableFolder = index.folders.filter(isCompanyKnowledgeFolder).find((folder) => (
     index.documents.some((document) => document.folder_id === folder.id && document.status === 'success')
   ));
   return new Set(firstAvailableFolder ? [firstAvailableFolder.id] : []);
@@ -1042,6 +1043,7 @@ function OutlineEditPage({
             onDoubleClick={() => hasChildren && toggleExpanded(item.id)}
           >
             <strong>{sourceHeadingTitle(item) ?? formatOutlineTitle(displayIds.get(item.id) || item.id, item.title, exportFormat.headings[Math.min(level, 5)])}</strong>
+            {sectionTypeLabel(inferSectionType(item)) ? <em className="outline-tree-section-type">{sectionTypeLabel(inferSectionType(item))}</em> : null}
             {nodeCoverageItems.length > 0 && (
               <span className="outline-tree-coverage-badges" aria-label="响应方案覆盖要求">
                 {nodeCoverageItems.slice(0, 2).map((coverageItem) => (
@@ -1105,11 +1107,13 @@ function OutlineEditPage({
     }
 
     const keyword = knowledgeSearch.trim().toLowerCase();
-    const availableDocuments = knowledgeIndex.documents.filter((document) => document.status === 'success');
+    const companyFolders = knowledgeIndex.folders.filter(isCompanyKnowledgeFolder);
+    const companyFolderIds = new Set(companyFolders.map((folder) => folder.id));
+    const availableDocuments = knowledgeIndex.documents.filter((document) => document.status === 'success' && companyFolderIds.has(document.folder_id));
     const selectedDocuments = draftKnowledgeDocumentIds
-      .map((documentId) => knowledgeIndex.documents.find((document) => document.id === documentId))
+      .map((documentId) => availableDocuments.find((document) => document.id === documentId))
       .filter((document): document is KnowledgeDocument => Boolean(document));
-    const visibleFolders = knowledgeIndex.folders.flatMap((folder) => {
+    const visibleFolders = companyFolders.flatMap((folder) => {
       const folderDocuments = availableDocuments.filter((document) => document.folder_id === folder.id);
       const folderMatched = keyword ? includesKeyword(folder.name, keyword) : false;
       const documents = keyword

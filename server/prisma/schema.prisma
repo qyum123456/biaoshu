@@ -395,11 +395,15 @@ model KnowledgeMigrationMeta {
 model KnowledgeFolder {
   folderId  String @id
   name      String
+  kind      String @default("company")
+  projectId Int?   @map("project_id")
   sortOrder Int    @default(0)
   createdAt String
   updatedAt String
 
+  @@unique([kind, projectId])
   @@index([sortOrder, createdAt])
+  @@index([kind, projectId])
   @@map("knowledge_folders")
 }
 
@@ -569,6 +573,58 @@ model KnowledgeMatchBatch {
   @@id([documentId, batchIndex])
   @@index([documentId, status, batchIndex])
   @@map("knowledge_match_batches")
+}
+
+// 知识条目向量（pgvector）。embedding 列 typmod 由迁移定为 vector(1024)，查询走 raw SQL。
+model KnowledgeItemEmbedding {
+  id          String                       @id @default(cuid())
+  documentId  String                       @map("document_id")
+  itemId      String                       @map("item_id")
+  folderId    String?                      @map("folder_id")
+  compositeId String                       @map("composite_id")
+  contentHash String                       @map("content_hash")
+  modelName   String                       @map("model_name")
+  dimension   Int
+  embedding   Unsupported("vector")
+  createdAt   DateTime                     @default(now()) @map("created_at")
+  updatedAt   DateTime                     @updatedAt @map("updated_at")
+
+  @@unique([documentId, itemId])
+  @@index([documentId])
+  @@index([modelName, dimension])
+  @@map("knowledge_item_embeddings")
+}
+
+// 当前知识库向量索引使用的模型/维度。模型或维度变化时标 needs_reindex，不改写标书正文。
+model VectorIndexMeta {
+  id        Int      @id @default(1)
+  modelName String   @default("") @map("model_name")
+  dimension Int      @default(0)
+  status    String   @default("idle")
+  message   String   @default("")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("vector_index_meta")
+}
+
+// 每份知识库文档的向量索引状态。解析成功不等于向量已建好。
+model KnowledgeDocumentVectorIndex {
+  documentId    String    @id @map("document_id")
+  status        String    @default("idle")
+  indexedCount  Int       @default(0) @map("indexed_count")
+  skippedCount  Int       @default(0) @map("skipped_count")
+  failedCount   Int       @default(0) @map("failed_count")
+  deletedCount  Int       @default(0) @map("deleted_count")
+  modelName     String    @default("") @map("model_name")
+  lastSuccessAt DateTime? @map("last_success_at")
+  lastFailedAt  DateTime? @map("last_failed_at")
+  lastAttemptAt DateTime? @map("last_attempt_at")
+  error         String    @default("")
+  message       String    @default("")
+  updatedAt     DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  @@index([status])
+  @@map("knowledge_document_vector_index")
 }
 
 // =============================================================================

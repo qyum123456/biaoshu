@@ -1163,3 +1163,49 @@
     flex-direction: column-reverse;
   }
 }
+
+.knowledge-folder-group {
+  display: grid;
+  gap: 8px;
+}
+
+.knowledge-folder-group + .knowledge-folder-group {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--yb-border-soft);
+}
+
+.knowledge-folder-group-title {
+  color: var(--yb-text-muted);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.knowledge-folder-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 6px;
+  color: #0f4c3a;
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 700;
+  line-height: 1.4;
+  background: rgba(23, 109, 83, 0.12);
+  border: 1px solid rgba(23, 109, 83, 0.22);
+  border-radius: 999px;
+  vertical-align: middle;
+}
+
+.knowledge-folder-card.is-project-tender {
+  background: rgba(23, 109, 83, 0.04);
+}
+
+.knowledge-folder-note {
+  margin: 0 12px 8px;
+  color: var(--yb-text-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+

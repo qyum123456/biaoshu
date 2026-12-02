@@ -8,13 +8,26 @@ import type { ThemeMode } from '../../../shared/theme/theme';
 import { readSidebarLayout, writeSidebarLayout, SIDEBAR_LAYOUT_EVENT, type SidebarLayout } from '../../../shared/ui/sidebarLayout';
 import { useAgentStatus, useRunAgentSelfCheck, useRestartAgent, agentPhaseMeta, agentStepStatusMeta, type AgentSelfCheckReport } from '../../../shared/api/agent';
 import logoUrl from '../../../../assets/logo.svg';
-import type { AgentModeScenariosConfig, AiRequestMode, ClientConfig, FileParserConfig, FileParserProvider, ImageModelConfig, ImageModelProfiles, ImageModelProvider, ImageModelSize, ImageModelStatus, TextModelConfig, TextModelProfiles, TextModelProvider, UpdateChannel } from '../../../shared/types';
+import type { AgentModeScenariosConfig, AiRequestMode, ClientConfig, FileParserConfig, FileParserProvider, TextModelConfig, TextModelProfiles, TextModelProvider, UpdateChannel, VectorEndpointConfig } from '../../../shared/types';
+import { backfillKnowledgeEmbeddings, getKnowledgeEmbeddingsStatus, type KnowledgeDocumentVectorIndexStatus } from '../../../shared/api/knowledge-base';
+import {
+  createCollapsedFolderIds,
+  formatFolderVectorSummary,
+  formatFolderVectorTitle,
+  formatVectorIndexUpdatedAt,
+  groupKnowledgeDocumentVectorIndexes,
+  isFolderExpanded,
+  LEGACY_VECTOR_REBUILD_HINT,
+  needsLegacyVectorRebuildHint,
+  toggleFolderExpanded,
+} from '../vectorIndexGroups';
+import { testEmbeddingModel, testRerankModel } from '../../../shared/api/config';
 import type { SettingsPageState } from '../types';
 import { AiDiagnosticsPanel } from '../components/AiDiagnosticsPanel';
 
 import PromptManagementPage from '../../prompt-management/pages/PromptManagementPage';
 
-type SettingsTab = 'prompts' | 'basic' | 'general' | 'text-model' | 'image-model' | 'file-parser' | 'agent' | 'ai-diagnostics';
+type SettingsTab = 'prompts' | 'basic' | 'general' | 'text-model' | 'vector-model' | 'file-parser' | 'agent' | 'ai-diagnostics';
 type AgentSelfCheckUiStatus = 'untested' | 'checking' | 'normal' | 'busy' | 'error';
 
 const settingsTabs: Array<{ id: SettingsTab; label: string }> = [
@@ -22,7 +35,7 @@ const settingsTabs: Array<{ id: SettingsTab; label: string }> = [
   { id: 'basic', label: '基本设置' },
   { id: 'general', label: '通用' },
   { id: 'text-model', label: '文本模型' },
-  { id: 'image-model', label: '生图模型' },
+  { id: 'vector-model', label: '向量化与重排' },
   { id: 'file-parser', label: '文件解析' },
   { id: 'agent', label: '智能体配置' },
   { id: 'ai-diagnostics', label: 'AI 任务诊断' },
@@ -158,191 +171,6 @@ function textProfileFromState(textModel: SettingsPageState['textModel']): TextMo
   };
 }
 
-const imageProviders: Array<{ value: ImageModelProvider; label: string }> = [
-  { value: 'aliyun', label: '阿里' },
-  { value: 'custom', label: '自定义' },
-];
-
-const DEFAULT_IMAGE_CONCURRENCY_LIMIT = 2;
-
-const openAICompatibleImageSizeOptions: Array<{ value: ImageModelSize; label: string }> = [
-  { value: 'auto', label: '自动' },
-  { value: '1024x1024', label: '1024×1024（1K 方图）' },
-  { value: '1536x1024', label: '1536×1024（1K 横图）' },
-  { value: '1024x1536', label: '1024×1536（1K 竖图）' },
-  { value: '2048x2048', label: '2048×2048（2K 方图）' },
-  { value: '2048x1152', label: '2048×1152（2K 横图）' },
-  { value: '3840x2160', label: '3840×2160（4K 横图）' },
-  { value: '2160x3840', label: '2160×3840（4K 竖图）' },
-];
-
-function getImageSizeOptions(_provider: ImageModelProvider) {
-  return openAICompatibleImageSizeOptions;
-}
-
-function normalizeImageProvider(provider?: string): ImageModelProvider {
-  return provider === 'custom' ? 'custom' : 'aliyun';
-}
-
-function normalizeImageSize(provider: ImageModelProvider, value?: string): ImageModelSize {
-  const options = getImageSizeOptions(provider);
-  const candidate = String(value || '').trim() as ImageModelSize;
-  return options.some((option) => option.value === candidate) ? candidate : '1024x1024';
-}
-
-const imageProviderDefaults: ImageModelProfiles = {
-  aliyun: {
-    provider: 'aliyun',
-    base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    api_key: '',
-    model_name: 'qwen-image-plus',
-    image_size: '1024x1024',
-    request_mode: 'normal',
-    concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
-    status: 'untested',
-    tested_at: '',
-    last_error: '',
-  },
-  custom: {
-    provider: 'custom',
-    base_url: '',
-    api_key: '',
-    model_name: '',
-    image_size: '1024x1024',
-    request_mode: 'stream',
-    concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
-    status: 'untested',
-    tested_at: '',
-    last_error: '',
-  },
-};
-
-const imageProviderApiKeyUrls: Record<ImageModelProvider, string> = {
-  aliyun: 'https://bailian.console.aliyun.com/?tab=model#/api-key',
-  custom: '',
-};
-
-const imageProviderLabels: Record<ImageModelProvider, string> = {
-  aliyun: '阿里',
-  custom: '自定义',
-};
-
-function getImageBaseUrlDescription(provider: ImageModelProvider) {
-  if (provider === 'custom') return '填写兼容 OpenAI /images/generations 的接口地址';
-  return '阿里云百炼 OpenAI 兼容接口地址';
-}
-
-function getImageApiKeyDescription(provider: ImageModelProvider) {
-  if (provider === 'custom') return '用于调用自定义生图接口';
-  return '用于调用阿里云百炼图片生成 API';
-}
-
-function getImageModelDescription(provider: ImageModelProvider) {
-  if (provider === 'custom') return '填写自定义接口支持的生图模型名称';
-  return '填写百炼已开通的生图模型，例如 qwen-image-plus';
-}
-
-function getImageModelPlaceholder(provider: ImageModelProvider) {
-  if (provider === 'custom') return '请输入生图模型名称';
-  return 'qwen-image-plus';
-}
-
-function createDefaultImageModelProfiles(): ImageModelProfiles {
-  return imageProviders.reduce((profiles, provider) => ({
-    ...profiles,
-    [provider.value]: { ...imageProviderDefaults[provider.value] },
-  }), {} as ImageModelProfiles);
-}
-
-function normalizeImageModelProfile(provider: string | undefined, profile?: Partial<ImageModelConfig>): ImageModelConfig {
-  const normalizedProvider = normalizeImageProvider(provider);
-  const source = normalizedProvider === provider ? profile : undefined;
-  const defaults = imageProviderDefaults[normalizedProvider];
-  const useProviderDefaultImageModel = normalizedProvider === 'aliyun' && !String(source?.model_name ?? '').trim();
-  return {
-    provider: normalizedProvider,
-    base_url: normalizedProvider === 'custom' ? source?.base_url ?? defaults.base_url : defaults.base_url,
-    api_key: source?.api_key ?? defaults.api_key,
-    model_name: useProviderDefaultImageModel ? defaults.model_name : source?.model_name ?? defaults.model_name,
-    image_size: normalizeImageSize(normalizedProvider, useProviderDefaultImageModel ? defaults.image_size : source?.image_size ?? defaults.image_size),
-    request_mode: normalizeAiRequestMode(useProviderDefaultImageModel ? defaults.request_mode : source?.request_mode ?? defaults.request_mode),
-    concurrency_limit: normalizeImageConcurrencyLimit(source?.concurrency_limit ?? defaults.concurrency_limit),
-    status: useProviderDefaultImageModel ? defaults.status : source?.status ?? defaults.status,
-    tested_at: useProviderDefaultImageModel ? defaults.tested_at : source?.tested_at ?? defaults.tested_at,
-    last_error: useProviderDefaultImageModel ? defaults.last_error : source?.last_error ?? defaults.last_error,
-  };
-}
-
-function normalizeImageConcurrencyLimit(value?: number | string): number {
-  const number = Number(value);
-  return Number.isFinite(number) && number > 0 ? Math.round(number) : DEFAULT_IMAGE_CONCURRENCY_LIMIT;
-}
-
-function parseImageConcurrencyLimitInput(value: string): number | '' {
-  if (value === '') return '';
-  const number = Number(value);
-  return Number.isFinite(number) ? Math.max(1, Math.round(number)) : '';
-}
-
-function normalizeImageModelProfiles(profiles?: Partial<ImageModelProfiles>): ImageModelProfiles {
-  return imageProviders.reduce((nextProfiles, provider) => ({
-    ...nextProfiles,
-    [provider.value]: normalizeImageModelProfile(provider.value, profiles?.[provider.value]),
-  }), {} as ImageModelProfiles);
-}
-
-function imageProfileFromState(imageModel: SettingsPageState['imageModel']): ImageModelConfig {
-  return {
-    provider: imageModel.provider,
-    base_url: imageModel.provider === 'custom' ? imageModel.base_url || '' : imageProviderDefaults[imageModel.provider].base_url,
-    api_key: imageModel.api_key,
-    model_name: imageModel.model_name,
-    image_size: normalizeImageSize(imageModel.provider, imageModel.image_size),
-    request_mode: imageModel.request_mode,
-    concurrency_limit: normalizeImageConcurrencyLimit(imageModel.concurrency_limit),
-    status: imageModel.status || 'untested',
-    tested_at: imageModel.tested_at || '',
-    last_error: imageModel.last_error || '',
-  };
-}
-
-const imageStatusMeta: Record<ImageModelStatus, { label: string; description: string }> = {
-  untested: {
-    label: '未测试',
-    description: '请点击测试确认当前生图模型可用，正文生成时只有可用状态才会自动配图。',
-  },
-  available: {
-    label: '可用',
-    description: '当前生图模型已通过测试，正文生成时会按内容需要自动配图。',
-  },
-  unavailable: {
-    label: '不可用',
-    description: '当前生图模型测试失败，正文生成会跳过配图。',
-  },
-};
-
-function resetImageModelStatus(imageModel: SettingsPageState['imageModel']): SettingsPageState['imageModel'] {
-  return {
-    ...imageModel,
-    status: 'untested',
-    tested_at: '',
-    last_error: '',
-  };
-}
-
-function formatImageTestTime(value?: string) {
-  if (!value) {
-    return '';
-  }
-
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return '';
-  }
-
-  return date.toLocaleString('zh-CN', { hour12: false });
-}
-
 function normalizeFileParserProvider(provider?: string): FileParserProvider {
   return provider === 'mineru' || provider === 'mineru-accurate-api' ? 'mineru' : 'local';
 }
@@ -379,11 +207,9 @@ const initialState: SettingsPageState = {
     ...textProviderDefaults.deepseek,
   },
   textModelProfiles: createDefaultTextModelProfiles(),
-  imageModel: {
-    ...imageProviderDefaults.aliyun,
-  },
-  imageModelProfiles: createDefaultImageModelProfiles(),
   fileParser: readFileParser(null),
+  embeddingModel: { api_key: '', base_url: 'http://192.168.1.52:8001/v1/embeddings', model_name: 'bge' },
+  rerankModel: { api_key: '', base_url: 'http://192.168.1.52:8001/v1/rerank', model_name: 'bge' },
   agentModeScenarios: { ...defaultAgentModeScenarios },
   general: {
     developer_mode: false,
@@ -395,6 +221,19 @@ const initialState: SettingsPageState = {
   },
 };
 
+function readVectorEndpoint(
+  source: Partial<VectorEndpointConfig> | null | undefined,
+  fallbackUrl: string,
+  fallbackModel: string,
+): VectorEndpointConfig {
+  return {
+    api_key: String(source?.api_key || ''),
+    base_url: String(source?.base_url || fallbackUrl),
+    model_name: String(source?.model_name || fallbackModel),
+    timeout_ms: source?.timeout_ms,
+  };
+}
+
 interface SettingsPageProps {
   onDeveloperModeChange?: (developerMode: boolean) => void;
 }
@@ -404,11 +243,12 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>('basic');
   const [savedConfig, setSavedConfig] = useState<ClientConfig | null>(null);
   const [textModels, setTextModels] = useState<string[]>([]);
-  const [imageModels, setImageModels] = useState<string[]>([]);
-  const [loadingModels, setLoadingModels] = useState<'text' | 'image' | null>(null);
+  const [loadingModels, setLoadingModels] = useState<'text' | null>(null);
   const [testingTextModel, setTestingTextModel] = useState(false);
-  const [testingImageModel, setTestingImageModel] = useState(false);
-  const [imageTestPreview, setImageTestPreview] = useState<{ src: string; title: string } | null>(null);
+  const [testingEmbeddingModel, setTestingEmbeddingModel] = useState(false);
+  const [testingRerankModel, setTestingRerankModel] = useState(false);
+  const [embeddingTestResult, setEmbeddingTestResult] = useState('');
+  const [rerankTestResult, setRerankTestResult] = useState('');
   const [selfCheckReport, setSelfCheckReport] = useState<AgentSelfCheckReport | null>(null);
   const { showToast } = useToast();
   const { user } = useAuth();
@@ -506,9 +346,6 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
       const textProvider = normalizeTextProvider(config.text_model_provider);
       const textModelProfiles = normalizeTextModelProfiles(config.text_model_profiles);
       const activeTextProfile = normalizeTextModelProfile(textProvider, textModelProfiles[textProvider]);
-      const imageModelProfiles = normalizeImageModelProfiles(config.image_model_profiles);
-      const activeImageProfile = normalizeImageModelProfile(config.image_model.provider, config.image_model);
-      imageModelProfiles[activeImageProfile.provider] = activeImageProfile;
 
       setState((prev) => ({
         ...prev,
@@ -517,9 +354,9 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
           ...activeTextProfile,
         },
         textModelProfiles,
-        imageModel: activeImageProfile,
-        imageModelProfiles,
         fileParser: readFileParser(config.file_parser),
+        embeddingModel: readVectorEndpoint(config.embedding_model, 'http://192.168.1.52:8001/v1/embeddings', 'bge'),
+        rerankModel: readVectorEndpoint(config.rerank_model, 'http://192.168.1.52:8001/v1/rerank', 'bge'),
         agentModeScenarios: normalizeAgentModeScenarios(config.agent_mode_scenarios),
         general: {
           developer_mode: Boolean(config.developer_mode),
@@ -543,17 +380,10 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
     [state.textModel.provider]: textProfileFromState(state.textModel),
   });
 
-  const getCurrentImageModelProfiles = (): ImageModelProfiles => ({
-    ...state.imageModelProfiles,
-    [state.imageModel.provider]: imageProfileFromState(state.imageModel),
-  });
-
   const createClientConfig = (): ClientConfig => {
     const textModelProfiles = getCurrentTextModelProfiles();
     const activeTextProfile = textModelProfiles[state.textModel.provider]
       || normalizeTextModelProfile(state.textModel.provider);
-    const imageModelProfiles = getCurrentImageModelProfiles();
-    const activeImageProfile = imageModelProfiles[state.imageModel.provider];
 
     return {
       text_model_provider: state.textModel.provider,
@@ -564,9 +394,9 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
       context_length_limit: activeTextProfile.context_length_limit,
       concurrency_limit: activeTextProfile.concurrency_limit,
       request_mode: activeTextProfile.request_mode,
-      image_model: activeImageProfile,
-      image_model_profiles: imageModelProfiles,
       file_parser: readFileParser(state.fileParser),
+      embedding_model: readVectorEndpoint(state.embeddingModel, 'http://192.168.1.52:8001/v1/embeddings', 'bge'),
+      rerank_model: readVectorEndpoint(state.rerankModel, 'http://192.168.1.52:8001/v1/rerank', 'bge'),
       agent_mode_scenarios: state.agentModeScenarios,
       update_channel: state.general.update_channel,
       gpu_hardware_acceleration_enabled: state.general.gpu_hardware_acceleration_enabled,
@@ -575,39 +405,6 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
       developer_token_stats_auto_open: state.general.developer_token_stats_auto_open,
       text_request_queue_limit: normalizeTextRequestQueueLimit(state.general.text_request_queue_limit),
     };
-  };
-
-  const updateImageModelConfig = (partial: Partial<Omit<SettingsPageState['imageModel'], 'provider'>>, options: { clearModels?: boolean } = {}) => {
-    if (options.clearModels) {
-      setImageModels([]);
-    }
-
-    setState((prev) => ({
-      ...prev,
-      ...(() => {
-        const imageModel = resetImageModelStatus({ ...prev.imageModel, ...partial });
-        return {
-          imageModel,
-          imageModelProfiles: {
-            ...prev.imageModelProfiles,
-            [prev.imageModel.provider]: imageProfileFromState(imageModel),
-          },
-        };
-      })(),
-    }));
-  };
-
-  const updateImageModelProvider = (provider: ImageModelProvider) => {
-    setImageModels([]);
-    setImageTestPreview(null);
-    setState((prev) => ({
-      ...prev,
-      imageModelProfiles: {
-        ...prev.imageModelProfiles,
-        [prev.imageModel.provider]: imageProfileFromState(prev.imageModel),
-      },
-      imageModel: normalizeImageModelProfile(provider, prev.imageModelProfiles[provider]),
-    }));
   };
 
   // 按角色选择保存通道：管理员→平台配置（PUT /config，落 api_key/base_url/并发/全局队列上限等
@@ -633,6 +430,36 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
       const errorMessage = error instanceof Error ? error.message : '配置保存失败';
       showToast(errorMessage, 'error');
       return false;
+    }
+  };
+
+  const testVectorEndpoint = async (kind: 'embedding' | 'rerank') => {
+    const isEmbedding = kind === 'embedding';
+    const setBusy = isEmbedding ? setTestingEmbeddingModel : setTestingRerankModel;
+    const setResult = isEmbedding ? setEmbeddingTestResult : setRerankTestResult;
+    const endpoint = isEmbedding ? state.embeddingModel : state.rerankModel;
+    const label = isEmbedding ? '向量化模型' : '重排模型';
+    try {
+      setBusy(true);
+      setResult('测试中…');
+      const config = createClientConfig();
+      if (isAdmin) {
+        const saved = await persistConfig(config);
+        if (saved?.success) {
+          setSavedConfig(config);
+        }
+      }
+      const result = isEmbedding
+        ? await testEmbeddingModel(endpoint)
+        : await testRerankModel(endpoint);
+      setResult(result.message || (result.success ? `${label}测试成功` : `${label}测试失败`));
+      showToast(result.message || (result.success ? `${label}测试成功` : `${label}测试失败`), result.success ? 'success' : 'error');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `${label}测试失败`;
+      setResult(message);
+      showToast(message, 'error');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -728,23 +555,6 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
     }
   };
 
-  const openImageProviderApiKeyPage = async () => {
-    const url = imageProviderApiKeyUrls[state.imageModel.provider];
-    if (!url) {
-      showToast('自定义生图服务没有预置 API Key 获取页面', 'info');
-      return;
-    }
-
-    try {
-      const result = await window.yibiao?.openExternal(url);
-      if (result && !result.success) {
-        showToast(result.message || '打开生图服务 API Key 获取页面失败', 'error');
-      }
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : '打开生图服务 API Key 获取页面失败', 'error');
-    }
-  };
-
   const testTextConfig = async () => {
     try {
       setTestingTextModel(true);
@@ -824,82 +634,6 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
     }
   };
 
-  const saveImageConfig = async () => {
-    await saveClientConfig(createClientConfig());
-  };
-
-  const testImageConfig = async () => {
-    try {
-      setTestingImageModel(true);
-      const config = createClientConfig();
-      const result = await window.yibiao?.ai.testImageModel(config);
-      if (!result?.success) {
-        throw new Error(result?.message || '生图模型测试失败');
-      }
-      const testedImageModel: ImageModelConfig = {
-        ...config.image_model,
-        status: 'available',
-        tested_at: new Date().toISOString(),
-        last_error: '',
-      };
-      const testedConfig: ClientConfig = {
-        ...config,
-        image_model: testedImageModel,
-        image_model_profiles: {
-          ...config.image_model_profiles,
-          [testedImageModel.provider]: testedImageModel,
-        },
-      };
-      await persistConfig(testedConfig as ClientConfig);
-      setState((prev) => ({
-        ...prev,
-        imageModel: testedConfig.image_model,
-        imageModelProfiles: {
-          ...prev.imageModelProfiles,
-          [testedConfig.image_model.provider]: imageProfileFromState(testedConfig.image_model),
-        },
-      }));
-      setSavedConfig(testedConfig);
-      const previewSrc = result?.image_url || (result?.image_data ? `data:${result.mime_type || 'image/png'};base64,${result.image_data}` : '');
-
-      if (previewSrc) {
-        setImageTestPreview({ src: previewSrc, title: `${imageProviderLabels[state.imageModel.provider]} 测试图片` });
-      }
-
-      showToast(result?.message || '生图模型测试成功', result?.success ? 'success' : 'error');
-    } catch (error) {
-      const message = error instanceof Error ? error.message : '生图模型测试失败';
-      const config = createClientConfig();
-      const failedImageModel: ImageModelConfig = {
-        ...config.image_model,
-        status: 'unavailable',
-        tested_at: new Date().toISOString(),
-        last_error: message,
-      };
-      const failedConfig: ClientConfig = {
-        ...config,
-        image_model: failedImageModel,
-        image_model_profiles: {
-          ...config.image_model_profiles,
-          [failedImageModel.provider]: failedImageModel,
-        },
-      };
-      await Promise.resolve(persistConfig(failedConfig)).catch(() => undefined);
-      setState((prev) => ({
-        ...prev,
-        imageModel: failedConfig.image_model,
-        imageModelProfiles: {
-          ...prev.imageModelProfiles,
-          [failedConfig.image_model.provider]: imageProfileFromState(failedConfig.image_model),
-        },
-      }));
-      setSavedConfig(failedConfig);
-      showToast(message, 'error');
-    } finally {
-      setTestingImageModel(false);
-    }
-  };
-
   const saveFileParserConfig = async () => {
     if (state.fileParser.provider === 'mineru' && !state.fileParser.mineru_token?.trim()) {
       showToast('使用 MinerU 时请填写 MinerU Token', 'error');
@@ -939,64 +673,6 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
     }
   };
 
-  const fetchImageModels = async () => {
-    try {
-      setLoadingModels('image');
-      if (state.imageModel.provider === 'aliyun' || state.imageModel.provider === 'custom') {
-        const providerLabel = imageProviderLabels[state.imageModel.provider];
-        const baseUrl = state.imageModel.provider === 'custom'
-          ? state.imageModel.base_url || ''
-          : state.imageModel.base_url || imageProviderDefaults[state.imageModel.provider].base_url || '';
-
-        if (!state.imageModel.api_key.trim()) {
-          setImageModels([]);
-          showToast(`请先填写${providerLabel} API Key`, 'info');
-          return;
-        }
-
-        if (!baseUrl.trim()) {
-          setImageModels([]);
-          showToast(`请先填写${providerLabel} Base URL`, 'info');
-          return;
-        }
-
-        const config = createClientConfig();
-        const result = await window.yibiao?.config.listModels({
-          ...config,
-          api_key: state.imageModel.api_key,
-          base_url: baseUrl,
-          model_name: state.imageModel.model_name,
-        });
-        const models = result?.models || [];
-        setImageModels(models);
-        if (result?.success && models.length > 0) {
-          setState((prev) => ({
-            ...prev,
-            ...(() => {
-              const imageModel = models.includes(prev.imageModel.model_name)
-                ? prev.imageModel
-                : resetImageModelStatus({ ...prev.imageModel, model_name: models[0] });
-              return {
-                imageModel,
-                imageModelProfiles: {
-                  ...prev.imageModelProfiles,
-                  [prev.imageModel.provider]: imageProfileFromState(imageModel),
-                },
-              };
-            })(),
-          }));
-        }
-        showToast(result?.message || `获取到 ${models.length} 个${providerLabel}模型`, result?.success ? 'success' : 'info');
-        return;
-      }
-
-      setImageModels([]);
-      showToast('该服务商模型列表接口暂未接入。');
-    } finally {
-      setLoadingModels(null);
-    }
-  };
-
   const isActiveTabDirty = () => {
     if (!savedConfig) {
       return false;
@@ -1030,22 +706,22 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
       });
     }
 
-    if (activeTab === 'image-model') {
-      return JSON.stringify({
-        provider: state.imageModel.provider,
-        profiles: getCurrentImageModelProfiles(),
-      }) !== JSON.stringify({
-        provider: savedConfig.image_model.provider,
-        profiles: normalizeImageModelProfiles(savedConfig.image_model_profiles),
-      });
-    }
-
     if (activeTab === 'file-parser') {
       return JSON.stringify(readFileParser(state.fileParser)) !== JSON.stringify(readFileParser(savedConfig.file_parser));
     }
 
     if (activeTab === 'agent') {
       return JSON.stringify(state.agentModeScenarios) !== JSON.stringify(normalizeAgentModeScenarios(savedConfig.agent_mode_scenarios));
+    }
+
+    if (activeTab === 'vector-model') {
+      return JSON.stringify({
+        embedding: readVectorEndpoint(state.embeddingModel, 'http://192.168.1.52:8001/v1/embeddings', 'bge'),
+        rerank: readVectorEndpoint(state.rerankModel, 'http://192.168.1.52:8001/v1/rerank', 'bge'),
+      }) !== JSON.stringify({
+        embedding: readVectorEndpoint(savedConfig.embedding_model, 'http://192.168.1.52:8001/v1/embeddings', 'bge'),
+        rerank: readVectorEndpoint(savedConfig.rerank_model, 'http://192.168.1.52:8001/v1/rerank', 'bge'),
+      });
     }
 
     return false;
@@ -1118,24 +794,22 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
       await saveTextConfig();
       return;
     }
-    if (activeTab === 'image-model') {
-      await saveImageConfig();
-      return;
-    }
     if (activeTab === 'file-parser') {
       await saveFileParserConfig();
       return;
     }
     if (activeTab === 'agent') {
       await saveClientConfig(createClientConfig());
+      return;
+    }
+    if (activeTab === 'vector-model') {
+      await saveClientConfig(createClientConfig());
     }
   };
 
-  const canSaveActiveTab = activeTab === 'general' || activeTab === 'text-model' || activeTab === 'image-model' || activeTab === 'file-parser' || activeTab === 'agent';
+  const canSaveActiveTab = activeTab === 'general' || activeTab === 'text-model' || activeTab === 'vector-model' || activeTab === 'file-parser' || activeTab === 'agent';
   const activeTabDirty = isActiveTabDirty();
   const currentTextProviderDefault = textProviderDefaults[state.textModel.provider];
-  const imageModelStatus: ImageModelStatus = state.imageModel.status || 'untested';
-  const currentImageStatus = imageStatusMeta[imageModelStatus];
   const agentSelfCheckStatus: AgentSelfCheckUiStatus = selfCheckMutation.isPending
     ? 'checking'
     : !selfCheckReport
@@ -1146,7 +820,6 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
           ? 'busy'
           : 'error';
   const currentAgentSelfCheckStatus = agentSelfCheckStatusMeta[agentSelfCheckStatus];
-  const imageTestTime = formatImageTestTime(state.imageModel.tested_at);
   const settingsToolbarGroups: FloatingToolbarGroup[] = canSaveActiveTab
     ? [
         {
@@ -1514,155 +1187,117 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
         </section>
       )}
 
-      {activeTab === 'image-model' && (
+      {activeTab === 'vector-model' && (
         <section className="settings-page-section">
           <div className="settings-section-title">
             <span />
-            <strong>生图模型配置</strong>
-          </div>
-          <div className={`image-model-status is-${imageModelStatus}`}>
-            <div>
-              <strong>接口状态：{currentImageStatus.label}</strong>
-              <span>{currentImageStatus.description}</span>
-              {imageTestTime && <small>最近测试：{imageTestTime}</small>}
-              {imageModelStatus === 'unavailable' && state.imageModel.last_error && <small>失败原因：{state.imageModel.last_error}</small>}
-            </div>
-            <em>{currentImageStatus.label}</em>
+            <strong>向量化与重排模型</strong>
           </div>
           <div className="settings-list">
-            <label className="settings-row">
+            <div className="settings-row">
               <div className="settings-row-copy">
-                <strong>服务提供商</strong>
-                <span>各家生图接口不统一，先选择服务商再配置模型</span>
+                <strong>说明</strong>
+                <span>向量化用于同义/改写召回，重排用于对「字面命中 + 向量命中」重新排序。二者都是字面检索的补充；服务或向量库不可用时会自动回退到字面检索。保存配置不会改写已生成的标书正文。若模型变更导致向量维度变化，请在下方重建知识库向量索引，避免混用不同维度。</span>
               </div>
-              <select
-                value={state.imageModel.provider}
-                onChange={(event) => {
-                  const provider = event.target.value as ImageModelProvider;
-                  updateImageModelProvider(provider);
-                }}
-              >
-                {imageProviders.map((provider) => (
-                  <option value={provider.value} key={provider.value}>{provider.label}</option>
-                ))}
-              </select>
-            </label>
-            <label className="settings-row">
+            </div>
+            <div className="settings-row">
               <div className="settings-row-copy">
-                <strong>Base URL</strong>
-                <span>{getImageBaseUrlDescription(state.imageModel.provider)}</span>
+                <strong>向量化 Base URL</strong>
+                <span>兼容 OpenAI 的 embeddings 接口，例如 http://192.168.1.52:8001/v1/embeddings</span>
               </div>
               <input
                 type="text"
-                value={state.imageModel.base_url || ''}
-                placeholder={state.imageModel.provider === 'custom' ? 'https://api.example.com/v1' : imageProviderDefaults[state.imageModel.provider].base_url}
-                onChange={(event) => updateImageModelConfig({ base_url: event.target.value }, { clearModels: true })}
-                disabled={state.imageModel.provider !== 'custom'}
+                value={state.embeddingModel.base_url}
+                placeholder="http://192.168.1.52:8001/v1/embeddings"
+                onChange={(event) => setState((prev) => ({ ...prev, embeddingModel: { ...prev.embeddingModel, base_url: event.target.value } }))}
               />
-            </label>
-            <label className="settings-row">
+            </div>
+            <div className="settings-row">
               <div className="settings-row-copy">
-                <strong>API Key</strong>
-                <span>{getImageApiKeyDescription(state.imageModel.provider)}</span>
-              </div>
-              <InputWithAction
-                type="password"
-                value={state.imageModel.api_key}
-                placeholder="请输入生图服务 API Key"
-                onChange={(event) => updateImageModelConfig({ api_key: event.target.value }, { clearModels: true })}
-                actionLabel="获取"
-                actionTitle="打开当前生图服务商的 API Key 获取页面"
-                onAction={() => { void openImageProviderApiKeyPage(); }}
-              />
-            </label>
-            <label className="settings-row">
-              <div className="settings-row-copy">
-                <strong>模型名称</strong>
-                <span>{getImageModelDescription(state.imageModel.provider)}</span>
+                <strong>向量化模型名称</strong>
+                <span>本地 vLLM 当前模型名为 bge（bge-m3，1024 维）</span>
               </div>
               <div className="settings-control-with-action">
-                {imageModels.length > 0 ? (
-                  <select
-                    value={state.imageModel.model_name}
-                    onChange={(event) => updateImageModelConfig({ model_name: event.target.value })}
-                  >
-                    {imageModels.map((model) => <option value={model} key={model}>{model}</option>)}
-                  </select>
-                ) : (
-                  <input
-                    type="text"
-                    value={state.imageModel.model_name}
-                    placeholder={getImageModelPlaceholder(state.imageModel.provider)}
-                    onChange={(event) => updateImageModelConfig({ model_name: event.target.value })}
-                  />
-                )}
+                <input
+                  type="text"
+                  value={state.embeddingModel.model_name}
+                  placeholder="bge"
+                  onChange={(event) => setState((prev) => ({ ...prev, embeddingModel: { ...prev.embeddingModel, model_name: event.target.value } }))}
+                />
                 <button
                   type="button"
                   className="inline-action"
-                  onClick={fetchImageModels}
-                  disabled={loadingModels === 'image'}
+                  onClick={() => void testVectorEndpoint('embedding')}
+                  disabled={testingEmbeddingModel}
                 >
-                  {loadingModels === 'image' && <span className="inline-spinner" aria-hidden="true" />}
-                  {loadingModels === 'image' ? '获取中' : '获取'}
-                </button>
-                <button type="button" className="inline-action" onClick={testImageConfig} disabled={testingImageModel}>
-                  {testingImageModel && <span className="inline-spinner" aria-hidden="true" />}
-                  {testingImageModel ? '测试中' : '测试'}
+                  {testingEmbeddingModel && <span className="inline-spinner" aria-hidden="true" />}
+                  {testingEmbeddingModel ? '测试中' : '测试'}
                 </button>
               </div>
-            </label>
-            <label className="settings-row">
+              {embeddingTestResult ? <span>{embeddingTestResult}</span> : null}
+            </div>
+            <div className="settings-row">
               <div className="settings-row-copy">
-                <strong>图片尺寸</strong>
-                <span>使用常用图片尺寸。阿里默认走百炼兼容接口，自定义可填写自己的地址。</span>
-              </div>
-              <select
-                value={normalizeImageSize(state.imageModel.provider, state.imageModel.image_size)}
-                onChange={(event) => updateImageModelConfig({ image_size: event.target.value as ImageModelSize })}
-              >
-                {getImageSizeOptions(state.imageModel.provider).map((option) => (
-                  <option value={option.value} key={option.value}>{option.label}</option>
-                ))}
-              </select>
-            </label>
-            <label className="settings-row">
-              <div className="settings-row-copy">
-                <strong>并发上限</strong>
-                <span>全局生图 AI 请求同时执行的最大数量，超出后自动排队</span>
+                <strong>向量化 API Key</strong>
+                <span>当前本地服务可不填；若接口需要鉴权再填写</span>
               </div>
               <input
-                type="number"
-                min={1}
-                step={1}
-                value={state.imageModel.concurrency_limit}
-                placeholder="2"
-                onChange={(event) => updateImageModelConfig({ concurrency_limit: parseImageConcurrencyLimitInput(event.target.value) })}
+                type="password"
+                value={state.embeddingModel.api_key}
+                placeholder="可选"
+                onChange={(event) => setState((prev) => ({ ...prev, embeddingModel: { ...prev.embeddingModel, api_key: event.target.value } }))}
               />
-            </label>
-            <label className="settings-row">
-              <div className="settings-row-copy">
-                <strong>请求方式</strong>
-                <span>流式请求只影响后端调用方式，应用仍等待完整图片生成后继续流程</span>
-              </div>
-              <select
-                value={state.imageModel.request_mode}
-                onChange={(event) => updateImageModelConfig({ request_mode: event.target.value as AiRequestMode })}
-              >
-                {aiRequestModeOptions.map((option) => (
-                  <option value={option.value} key={option.value}>{option.label}</option>
-                ))}
-              </select>
-            </label>
-          </div>
-          {imageTestPreview && (
-            <div className="image-test-preview">
-              <div>
-                <strong>{imageTestPreview.title}</strong>
-                <span>用于确认当前生图配置可用</span>
-              </div>
-              <img src={imageTestPreview.src} alt="生图模型测试结果" />
             </div>
-          )}
+            <div className="settings-row">
+              <div className="settings-row-copy">
+                <strong>重排 Base URL</strong>
+                <span>兼容 /v1/rerank 接口，例如 http://192.168.1.52:8001/v1/rerank</span>
+              </div>
+              <input
+                type="text"
+                value={state.rerankModel.base_url}
+                placeholder="http://192.168.1.52:8001/v1/rerank"
+                onChange={(event) => setState((prev) => ({ ...prev, rerankModel: { ...prev.rerankModel, base_url: event.target.value } }))}
+              />
+            </div>
+            <div className="settings-row">
+              <div className="settings-row-copy">
+                <strong>重排模型名称</strong>
+                <span>与向量化可以是同一服务上的模型名，当前为 bge</span>
+              </div>
+              <div className="settings-control-with-action">
+                <input
+                  type="text"
+                  value={state.rerankModel.model_name}
+                  placeholder="bge"
+                  onChange={(event) => setState((prev) => ({ ...prev, rerankModel: { ...prev.rerankModel, model_name: event.target.value } }))}
+                />
+                <button
+                  type="button"
+                  className="inline-action"
+                  onClick={() => void testVectorEndpoint('rerank')}
+                  disabled={testingRerankModel}
+                >
+                  {testingRerankModel && <span className="inline-spinner" aria-hidden="true" />}
+                  {testingRerankModel ? '测试中' : '测试'}
+                </button>
+              </div>
+              {rerankTestResult ? <span>{rerankTestResult}</span> : null}
+            </div>
+            <div className="settings-row">
+              <div className="settings-row-copy">
+                <strong>重排 API Key</strong>
+                <span>当前本地服务可不填；若接口需要鉴权再填写</span>
+              </div>
+              <input
+                type="password"
+                value={state.rerankModel.api_key}
+                placeholder="可选"
+                onChange={(event) => setState((prev) => ({ ...prev, rerankModel: { ...prev.rerankModel, api_key: event.target.value } }))}
+              />
+            </div>
+            <VectorIndexActions isAdmin={Boolean(isAdmin)} />
+          </div>
         </section>
       )}
 
@@ -1953,3 +1588,181 @@ function SettingsPage({ onDeveloperModeChange }: SettingsPageProps) {
 }
 
 export default SettingsPage;
+
+
+function parseStatusLabel(status?: string): string {
+  switch (String(status || '').trim()) {
+    case 'success':
+      return '已解析';
+    case 'error':
+      return '解析失败';
+    case 'pending':
+      return '等待处理';
+    default:
+      return status ? `解析：${status}` : '未解析';
+  }
+}
+
+function vectorStatusLabel(status?: string): string {
+  switch (String(status || '').trim()) {
+    case 'success':
+      return '已索引';
+    case 'partial':
+      return '部分成功';
+    case 'failed':
+      return '失败';
+    case 'skipped':
+      return '已跳过';
+    default:
+      return '未索引';
+  }
+}
+
+function VectorIndexActions({ isAdmin }: { isAdmin: boolean }) {
+  const { showToast } = useToast();
+  const [busy, setBusy] = useState(false);
+  const [statusText, setStatusText] = useState('');
+  const [documents, setDocuments] = useState<KnowledgeDocumentVectorIndexStatus[]>([]);
+  const [expandedFolderIds, setExpandedFolderIds] = useState<string[]>(() => createCollapsedFolderIds());
+  const inFlight = useRef(false);
+  const folders = groupKnowledgeDocumentVectorIndexes(documents);
+  const showLegacyHint = needsLegacyVectorRebuildHint(documents);
+
+  const formatBackfillMessage = (result: { success: boolean; message?: string; report?: Record<string, unknown> }) => {
+    const report = result.report || {};
+    const indexed = Number(report.indexed || 0);
+    const skipped = Number(report.skipped || 0);
+    const documentCount = Number(report.documents || 0);
+    const needsReindex = Boolean(report.needsReindex);
+    if (result.message && result.message.trim()) {
+      return needsReindex ? `${result.message}。当前索引需要按新模型重建。` : result.message;
+    }
+    if (result.success) {
+      return `已处理 ${documentCount} 份知识库文档：新索引 ${indexed} 条，跳过 ${skipped} 条`;
+    }
+    return '重建知识库向量索引失败';
+  };
+
+  const refreshStatus = async () => {
+    if (!isAdmin) {
+      setStatusText('仅管理员可查看向量索引状态');
+      setDocuments([]);
+      setExpandedFolderIds(createCollapsedFolderIds());
+      return;
+    }
+    try {
+      const status = await getKnowledgeEmbeddingsStatus();
+      if (!status.ready) {
+        setStatusText(status.reason || '向量库尚未就绪（需要在 Postgres 上安装并启用 pgvector，再执行迁移）');
+        setDocuments(status.documents || []);
+        return;
+      }
+      const meta = status.meta;
+      if (!meta) {
+        setStatusText('向量库已就绪，尚未建立索引');
+      } else {
+        setStatusText(`状态：${meta.status || 'idle'}；模型：${meta.modelName || '未记录'}；维度：${meta.dimension || 0}${meta.message ? `；${meta.message}` : ''}`);
+      }
+      setDocuments(status.documents || []);
+    } catch (error) {
+      setStatusText(error instanceof Error ? error.message : '无法读取向量索引状态');
+    }
+  };
+
+  useEffect(() => {
+    void refreshStatus();
+  }, []);
+
+  const handleBackfill = async () => {
+    if (!isAdmin) {
+      showToast('仅管理员可重建知识库向量索引', 'error');
+      return;
+    }
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    try {
+      const result = await backfillKnowledgeEmbeddings();
+      const message = formatBackfillMessage(result);
+      setStatusText(message);
+      showToast(message, result.success ? 'success' : 'error');
+      await refreshStatus();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '重建知识库向量索引失败';
+      setStatusText(message);
+      showToast(message, 'error');
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <div className="settings-row">
+        <div className="settings-row-copy">
+          <strong>已有知识库向量索引</strong>
+          <span>仅为已解析完成的知识库条目建立或更新向量，不会改写任何项目里的标书正文。解析成功不等于向量已建好。{statusText ? ` ${statusText}` : ''}</span>
+        </div>
+        <div className="settings-action-cell">
+          <button type="button" className="inline-action" onClick={() => void handleBackfill()} disabled={busy || !isAdmin}>
+            {busy ? '正在重建…' : '重建已有知识库向量索引'}
+          </button>
+        </div>
+      </div>
+      <div className="settings-row">
+        <div className="settings-row-copy">
+          <strong>各知识库文档向量状态</strong>
+          <span>下面按知识库分组。默认收起，点击右侧「展开」可查看该知识库里每份文件的解析状态、向量状态和失败原因。仅管理员可见。{showLegacyHint ? ` ${LEGACY_VECTOR_REBUILD_HINT}` : ''}</span>
+        </div>
+      </div>
+      {folders.length ? folders.map((folder) => {
+        const expanded = isFolderExpanded(expandedFolderIds, folder.folderId);
+        return (
+          <div key={folder.folderId}>
+            <div className="settings-row" style={{ gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '12px 16px', padding: '12px 36px', alignItems: 'center' }}>
+              <div className="settings-row-copy" style={{ display: 'flex', flexDirection: 'row', flexWrap: 'wrap', alignItems: 'baseline', gap: '4px 12px' }}>
+                <strong style={{ fontSize: '15px' }}>{formatFolderVectorTitle(folder.folderName, folder.folderKind)}</strong>
+                <span>{formatFolderVectorSummary(folder)}</span>
+              </div>
+              <div className="settings-action-cell">
+                <button
+                  type="button"
+                  className="inline-action"
+                  aria-expanded={expanded}
+                  onClick={() => setExpandedFolderIds((current) => toggleFolderExpanded(current, folder.folderId))}
+                >
+                  {expanded ? '收起' : '展开'}
+                </button>
+              </div>
+            </div>
+            {expanded ? folder.documents.map((document) => {
+              const when = formatVectorIndexUpdatedAt(document.lastFailedAt || document.lastSuccessAt || document.lastAttemptAt);
+              const counts = `已索引 ${document.indexedCount || 0}，跳过 ${document.skippedCount || 0}，失败 ${document.failedCount || 0}`;
+              const reason = document.error ? `；原因：${document.error}` : (document.status === 'success' ? '；索引成功' : '');
+              return (
+                <div className="settings-row" key={document.documentId} style={{ gridTemplateColumns: 'minmax(0, 1fr)', gap: '8px', padding: '8px 36px 8px 52px' }}>
+                  <div className="settings-row-copy" style={{ display: 'flex', flexDirection: 'row', flexWrap: 'wrap', alignItems: 'baseline', gap: '4px 12px' }}>
+                    <strong style={{ fontSize: '14px' }}>{document.fileName || document.documentId}</strong>
+                    <span>
+                      {parseStatusLabel(document.parseStatus)}；向量：{vectorStatusLabel(document.status)}；{counts}
+                      {when ? `；最近更新 ${when}` : ''}
+                      {reason}
+                    </span>
+                  </div>
+                </div>
+              );
+            }) : null}
+          </div>
+        );
+      }) : (
+        <div className="settings-row">
+          <div className="settings-row-copy">
+            <strong>暂无知识库文档</strong>
+            <span>上传并解析知识库后，这里会显示每个知识库的向量状态。</span>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

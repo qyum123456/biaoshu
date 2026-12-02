@@ -60,7 +60,7 @@ export async function technicalPlanRoutes(app: FastifyInstance, _opts: FastifyPl
 
   // 文件导入（multipart）：bridge 侧 pickFiles → FormData 上传，route 解析后交 store 落盘+写库。
   app.post('/technical-plan/import-tender-document', async (req, reply) => {
-    const { docs, errors, officeMissing } = await collectParsedImports(req, { retainDocxSource: true });
+    const { docs, errors, officeMissing } = await collectParsedImports(req, { retainDocxSource: true, keepImages: true, retainMineruArtifacts: true });
     if (!docs.length) {
       return reply.code(officeMissing ? 415 : 422).send({
         error: errors.join('; ') || '未导入文件',
@@ -69,6 +69,14 @@ export async function technicalPlanRoutes(app: FastifyInstance, _opts: FastifyPl
       });
     }
     return store.importTenderDocument(getProjectId(req), docs);
+  });
+
+  app.post('/technical-plan/rebuild-tender-artifacts', async (req, reply) => {
+    const result = await store.rebuildTenderArtifactsPreserveContent(getProjectId(req));
+    if (!result?.success) {
+      return reply.code(422).send(result);
+    }
+    return result;
   });
 
   app.post('/technical-plan/import-original-plan-document', async (req, reply) => {

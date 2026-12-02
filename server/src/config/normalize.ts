@@ -3,7 +3,6 @@
 import { randomUUID } from 'node:crypto';
 
 const textModelProviders = ['deepseek', 'custom'];
-const imageModelProviders = ['aliyun', 'custom'];
 const aiRequestModes = ['normal', 'stream'];
 const updateChannels = ['github', 'cloudflare'];
 const DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT = 400000;
@@ -15,11 +14,68 @@ const DEFAULT_TEXT_REQUEST_QUEUE_LIMIT = (() => {
   const raw = Number(process.env.AI_TEXT_QUEUE_LIMIT);
   return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 24;
 })();
-const DEFAULT_IMAGE_CONCURRENCY_LIMIT = 2;
-const DEFAULT_HEADING_BORDER_CELL_COLORS = ['#eef5ff', '#f3f7ff', '#f8fbff', '#fbfdff', '#ffffff', '#ffffff'];
-const openAICompatibleImageSizes = ['auto', '1024x1024', '1536x1024', '1024x1536', '2048x2048', '2048x1152', '3840x2160', '2160x3840'];
-const googleImageSizes = ['512', '1K', '2K', '4K'];
+const DEFAULT_VECTOR_TIMEOUT_MS = 20000;
+const DEFAULT_EMBEDDING_BASE_URL = envString('YIBIAO_EMBEDDINGS_URL', 'http://192.168.1.52:8001/v1/embeddings');
+const DEFAULT_EMBEDDING_MODEL_NAME = envString('YIBIAO_EMBEDDINGS_MODEL', 'bge');
+const DEFAULT_RERANK_BASE_URL = envString('YIBIAO_RERANK_URL', 'http://192.168.1.52:8001/v1/rerank');
+const DEFAULT_RERANK_MODEL_NAME = envString('YIBIAO_RERANK_MODEL', 'bge');
 
+function envString(name: string, fallback: string): string {
+  const raw = String(process.env[name] || '').trim();
+  return raw || fallback;
+}
+
+function envPositiveInt(name: string, fallback: number): number {
+  const raw = Number(process.env[name]);
+  return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : fallback;
+}
+
+export interface VectorEndpointConfig {
+  api_key: string;
+  base_url: string;
+  model_name: string;
+  timeout_ms: number;
+}
+
+export interface VectorModelConfig {
+  embedding_model: VectorEndpointConfig;
+  rerank_model: VectorEndpointConfig;
+}
+
+export const defaultEmbeddingModel: VectorEndpointConfig = {
+  api_key: envString('YIBIAO_EMBEDDINGS_API_KEY', ''),
+  base_url: DEFAULT_EMBEDDING_BASE_URL,
+  model_name: DEFAULT_EMBEDDING_MODEL_NAME,
+  timeout_ms: envPositiveInt('YIBIAO_EMBEDDINGS_TIMEOUT_MS', DEFAULT_VECTOR_TIMEOUT_MS),
+};
+
+export const defaultRerankModel: VectorEndpointConfig = {
+  api_key: envString('YIBIAO_RERANK_API_KEY', ''),
+  base_url: DEFAULT_RERANK_BASE_URL,
+  model_name: DEFAULT_RERANK_MODEL_NAME,
+  timeout_ms: envPositiveInt('YIBIAO_RERANK_TIMEOUT_MS', DEFAULT_VECTOR_TIMEOUT_MS),
+};
+
+function normalizeVectorEndpoint(source: any, defaults: VectorEndpointConfig): VectorEndpointConfig {
+  const raw = source && typeof source === 'object' ? source : {};
+  const timeout = Number(raw.timeout_ms);
+  return {
+    api_key: raw.api_key !== undefined ? String(raw.api_key) : defaults.api_key,
+    base_url: raw.base_url !== undefined ? String(raw.base_url).trim() : defaults.base_url,
+    model_name: raw.model_name !== undefined ? String(raw.model_name).trim() : defaults.model_name,
+    timeout_ms: Number.isFinite(timeout) && timeout > 0 ? Math.round(timeout) : defaults.timeout_ms,
+  };
+}
+
+export function resolveVectorModelConfig(source?: any): VectorModelConfig {
+  const normalized = normalizeConfig(source || defaultConfig);
+  return {
+    embedding_model: normalized.embedding_model,
+    rerank_model: normalized.rerank_model,
+  };
+}
+
+const DEFAULT_HEADING_BORDER_CELL_COLORS = ['#eef5ff', '#f3f7ff', '#f8fbff', '#fbfdff', '#ffffff', '#ffffff'];
 const defaultAgentModeScenarios = {
   existing_plan_expansion_original_outline_extraction: true,
 };
@@ -45,33 +101,6 @@ const defaultTextModelProfiles: any = {
     context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT,
     concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT,
     request_mode: 'stream',
-  },
-};
-
-const defaultImageModelProfiles: any = {
-  aliyun: {
-    provider: 'aliyun',
-    base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    api_key: '',
-    model_name: 'qwen-image-plus',
-    image_size: '1024x1024',
-    request_mode: 'normal',
-    concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
-    status: 'untested',
-    tested_at: '',
-    last_error: '',
-  },
-  custom: {
-    provider: 'custom',
-    base_url: '',
-    api_key: '',
-    model_name: '',
-    image_size: '1024x1024',
-    request_mode: 'stream',
-    concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
-    status: 'untested',
-    tested_at: '',
-    last_error: '',
   },
 };
 
@@ -160,10 +189,8 @@ const defaultConfig: any = {
   concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT,
   text_request_queue_limit: DEFAULT_TEXT_REQUEST_QUEUE_LIMIT,
   request_mode: 'stream',
-  image_model: {
-    ...defaultImageModelProfiles.aliyun,
-  },
-  image_model_profiles: defaultImageModelProfiles,
+  embedding_model: { ...defaultEmbeddingModel },
+  rerank_model: { ...defaultRerankModel },
   file_parser: {
     provider: 'local',
     mineru_token: '',
@@ -205,10 +232,6 @@ function isTextModelProvider(value: any): boolean {
   return textModelProviders.includes(value);
 }
 
-function isImageModelProvider(value: any): boolean {
-  return imageModelProviders.includes(value);
-}
-
 function normalizeAiRequestMode(value: any, fallback = 'stream'): string {
   return aiRequestModes.includes(value) ? value : fallback;
 }
@@ -228,11 +251,6 @@ function normalizeTextConcurrencyLimit(value: any, fallback = DEFAULT_TEXT_CONCU
 }
 
 function normalizeTextRequestQueueLimit(value: any, fallback = DEFAULT_TEXT_REQUEST_QUEUE_LIMIT): number {
-  const number = Number(value);
-  return Number.isFinite(number) && number > 0 ? Math.round(number) : fallback;
-}
-
-function normalizeImageConcurrencyLimit(value: any, fallback = DEFAULT_IMAGE_CONCURRENCY_LIMIT): number {
   const number = Number(value);
   return Number.isFinite(number) && number > 0 ? Math.round(number) : fallback;
 }
@@ -307,56 +325,6 @@ function textProfileFromUnknownProvider(source: any, sourceProvider: any, fallba
     concurrency_limit: normalizeTextConcurrencyLimit(pickTextProfileField(source.concurrency_limit, selectedProfile?.concurrency_limit, fallback.concurrency_limit), fallback.concurrency_limit),
     request_mode: normalizeAiRequestMode(pickTextProfileField(source.request_mode, selectedProfile?.request_mode, fallback.request_mode), fallback.request_mode),
   };
-}
-
-function getImageSizeOptions(provider: any): string[] {
-  return provider === 'google-ai-studio' ? googleImageSizes : openAICompatibleImageSizes;
-}
-
-function normalizeImageSize(provider: any, value: any, fallback: any): string {
-  const options = getImageSizeOptions(provider);
-  const candidate = typeof value === 'string' ? value.trim() : '';
-  if (options.includes(candidate)) {
-    return candidate;
-  }
-
-  const fallbackCandidate = typeof fallback === 'string' ? fallback.trim() : '';
-  if (options.includes(fallbackCandidate)) {
-    return fallbackCandidate;
-  }
-
-  return provider === 'google-ai-studio' ? '1K' : '1024x1024';
-}
-
-function normalizeImageModelProfile(provider: any, profile: any): any {
-  const defaults = defaultImageModelProfiles[provider];
-  const source = profile || {};
-  const useProviderDefaultImageModel = provider === 'aliyun' && !String(source.model_name ?? '').trim();
-  return {
-    provider,
-    base_url: provider === 'custom'
-      ? source.base_url !== undefined ? source.base_url : defaults.base_url
-      : defaults.base_url,
-    api_key: source.api_key !== undefined ? source.api_key : defaults.api_key,
-    model_name: useProviderDefaultImageModel ? defaults.model_name : source.model_name !== undefined ? source.model_name : defaults.model_name,
-    image_size: normalizeImageSize(provider, useProviderDefaultImageModel ? defaults.image_size : source.image_size, defaults.image_size),
-    request_mode: normalizeAiRequestMode(useProviderDefaultImageModel ? defaults.request_mode : source.request_mode, defaults.request_mode),
-    concurrency_limit: normalizeImageConcurrencyLimit(source.concurrency_limit, defaults.concurrency_limit),
-    status: useProviderDefaultImageModel ? defaults.status : source.status !== undefined ? source.status : defaults.status,
-    tested_at: useProviderDefaultImageModel ? defaults.tested_at : source.tested_at !== undefined ? source.tested_at : defaults.tested_at,
-    last_error: useProviderDefaultImageModel ? defaults.last_error : source.last_error !== undefined ? source.last_error : defaults.last_error,
-  };
-}
-
-function normalizeImageModelProfiles(sourceProfiles: any): any {
-  const profiles: any = {};
-  imageModelProviders.forEach((provider) => {
-    profiles[provider] = normalizeImageModelProfile(
-      provider,
-      sourceProfiles && typeof sourceProfiles === 'object' ? sourceProfiles[provider] : null,
-    );
-  });
-  return profiles;
 }
 
 function normalizeAgentModeScenarios(source: any): any {
@@ -535,35 +503,6 @@ export function normalizeConfig(config?: any): any {
     ? textProfileFromFlatConfig(source, fallbackProfile, textModelProvider)
     : textProfileFromUnknownProvider(source, rawTextProvider, fallbackProfile);
   const activeTextProfile = textModelProfiles[textModelProvider];
-  const sourceImageModel = source.image_model && typeof source.image_model === 'object' ? source.image_model : {};
-  const rawImageProvider = typeof sourceImageModel.provider === 'string' ? sourceImageModel.provider : '';
-  const hasLegacyImageConfig = ['api_key', 'base_url', 'model_name'].some((key) => String(sourceImageModel[key] || '').trim());
-  const imageModelProvider = isImageModelProvider(rawImageProvider)
-    ? rawImageProvider
-    : rawImageProvider || hasLegacyImageConfig ? 'custom' : defaultConfig.image_model.provider;
-  const imageModelProfiles = normalizeImageModelProfiles(source.image_model_profiles);
-  const legacyImageProfile = rawImageProvider && source.image_model_profiles && typeof source.image_model_profiles === 'object'
-    ? source.image_model_profiles[rawImageProvider]
-    : null;
-  const migratedImageProfile = legacyImageProfile
-    ? {
-      ...sourceImageModel,
-      api_key: pickTextProfileField(sourceImageModel.api_key, legacyImageProfile.api_key, ''),
-      base_url: pickTextProfileField(sourceImageModel.base_url, legacyImageProfile.base_url, ''),
-      model_name: pickTextProfileField(sourceImageModel.model_name, legacyImageProfile.model_name, ''),
-      image_size: pickTextProfileField(sourceImageModel.image_size, legacyImageProfile.image_size, '1024x1024'),
-      request_mode: pickTextProfileField(sourceImageModel.request_mode, legacyImageProfile.request_mode, 'normal'),
-      concurrency_limit: sourceImageModel.concurrency_limit ?? legacyImageProfile.concurrency_limit,
-      status: sourceImageModel.status ?? legacyImageProfile.status,
-      tested_at: sourceImageModel.tested_at ?? legacyImageProfile.tested_at,
-      last_error: sourceImageModel.last_error ?? legacyImageProfile.last_error,
-    }
-    : sourceImageModel;
-  imageModelProfiles[imageModelProvider] = normalizeImageModelProfile(
-    imageModelProvider,
-    migratedImageProfile,
-  );
-  const activeImageProfile = imageModelProfiles[imageModelProvider];
   const hasGpuHardwareAccelerationEnabled = typeof source.gpu_hardware_acceleration_enabled === 'boolean';
   const hasGpuHardwareAccelerationConfigured = typeof source.gpu_hardware_acceleration_configured === 'boolean';
   const gpuHardwareAccelerationConfigured = hasGpuHardwareAccelerationConfigured
@@ -584,8 +523,8 @@ export function normalizeConfig(config?: any): any {
     concurrency_limit: activeTextProfile.concurrency_limit,
     text_request_queue_limit: normalizeTextRequestQueueLimit(source.text_request_queue_limit),
     request_mode: activeTextProfile.request_mode,
-    image_model: activeImageProfile,
-    image_model_profiles: imageModelProfiles,
+    embedding_model: normalizeVectorEndpoint(source.embedding_model, defaultEmbeddingModel),
+    rerank_model: normalizeVectorEndpoint(source.rerank_model, defaultRerankModel),
     file_parser: {
       provider: fileParser.provider === 'mineru' || fileParser.provider === 'mineru-accurate-api' ? 'mineru' : 'local',
       mineru_token: fileParser.mineru_token || defaultConfig.file_parser.mineru_token,

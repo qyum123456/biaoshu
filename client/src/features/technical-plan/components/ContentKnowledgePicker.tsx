@@ -1,6 +1,7 @@
 import * as Dialog from '@radix-ui/react-dialog';
 import { useEffect, useMemo, useState } from 'react';
 import { knowledgeBaseApi, type KnowledgeBaseIndex, type KnowledgeDocumentDto } from '../../../shared/api/knowledge-base';
+import { isCompanyKnowledgeFolder } from '../../knowledge-base/folderKind';
 
 const emptyIndex: KnowledgeBaseIndex = { folders: [], documents: [] };
 
@@ -33,24 +34,37 @@ export default function ContentKnowledgePicker({ open, selectedIds, selectedItem
     let mounted = true;
     setLoading(true);
     knowledgeBaseApi.list()
-      .then((data) => { if (mounted) setIndex(data || emptyIndex); })
+      .then((data) => {
+        if (!mounted) return;
+        const next = data || emptyIndex;
+        const companyFolderIds = new Set(next.folders.filter(isCompanyKnowledgeFolder).map((folder) => folder.id));
+        const allowedDocumentIds = new Set(next.documents.filter((document) => companyFolderIds.has(document.folder_id)).map((document) => document.id));
+        setIndex(next);
+        setDraftIds(selectedIds.filter((id) => allowedDocumentIds.has(id)));
+        setDraftItemIds(selectedItemIds.filter((id) => allowedDocumentIds.has(id.split('::')[0] || id)));
+      })
       .catch(() => { if (mounted) setIndex(emptyIndex); })
       .finally(() => { if (mounted) setLoading(false); });
     return () => { mounted = false; };
   }, [open, selectedIds, selectedItemIds]);
 
+  const companyFolders = useMemo(
+    () => index.folders.filter(isCompanyKnowledgeFolder),
+    [index.folders],
+  );
+  const companyFolderIds = useMemo(() => new Set(companyFolders.map((folder) => folder.id)), [companyFolders]);
   const availableDocuments = useMemo(
-    () => index.documents.filter((document) => document.status === 'success'),
-    [index.documents],
+    () => index.documents.filter((document) => document.status === 'success' && companyFolderIds.has(document.folder_id)),
+    [companyFolderIds, index.documents],
   );
   const visibleGroups = useMemo(() => {
     const query = keyword.trim().toLowerCase();
-    return index.folders.flatMap((folder) => {
+    return companyFolders.flatMap((folder) => {
       const documents = availableDocuments.filter((document) => document.folder_id === folder.id)
         .filter((document) => !query || folder.name.toLowerCase().includes(query) || document.file_name.toLowerCase().includes(query));
       return documents.length ? [{ folder, documents }] : [];
     });
-  }, [availableDocuments, index.folders, keyword]);
+  }, [availableDocuments, companyFolders, keyword]);
   const selectedDocuments = draftIds
     .map((id) => availableDocuments.find((document) => document.id === id))
     .filter((document): document is KnowledgeDocumentDto => Boolean(document));
@@ -100,7 +114,8 @@ export default function ContentKnowledgePicker({ open, selectedIds, selectedItem
   const save = async () => {
     setSaving(true);
     try {
-      await onSave(draftIds, draftItemIds);
+      const allowed = new Set(availableDocuments.map((document) => document.id));
+      await onSave(draftIds.filter((id) => allowed.has(id)), draftItemIds.filter((id) => allowed.has(id.split('::')[0] || id)));
       onOpenChange(false);
     } finally {
       setSaving(false);

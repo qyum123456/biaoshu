@@ -6,6 +6,10 @@ import {
   type FillRetrievalParent,
   type RetrievedFillHit,
 } from './contentFillRetrieval';
+import { resolveTenderMarkdownForRetrieval } from './contentKnowledgeReference';
+import { describeKnowledgeImagesForPrompt } from '../../export/kbImages';
+import type { PrismaClient } from '@prisma/client';
+import { buildVectorQueryText, formatVectorRetrievalLog, supplementKnowledgeHitsWithVector, type VectorRetrievalStats } from './contentVectorRetrieval';
 
 export type SectionFillKind = 'prose' | 'field' | 'table';
 
@@ -41,9 +45,10 @@ export interface SectionFillRequirement {
   queries: string[];
   tableHeaders: string[];
   officialSlots: OfficialSlotLike[];
+  linkedRequirements: LinkedRequirementHit[];
 }
 
-export type SectionEvidenceSource = 'tender' | 'tender-original' | 'outline' | 'knowledge' | 'generated';
+export type SectionEvidenceSource = 'tender' | 'tender-original' | 'tender-knowledge' | 'outline' | 'knowledge' | 'generated';
 
 export interface SectionEvidenceHit {
   source: SectionEvidenceSource;
@@ -60,10 +65,27 @@ export interface RetrieveSectionEvidenceSources {
   outlineItems?: OutlineNodeLike[];
   /** When false, the knowledge base is not searched even if materials are present. */
   knowledgeSelected?: boolean;
-  /** When true, the materials were explicitly item-picked and should remain evidence even if wording differs. */
+  /** Kept for callers that still pass item-level selection; no longer used to pad unrelated items into evidence. */
   knowledgeExplicitlySelected?: boolean;
   knowledgeMaterials?: FillRetrievalMaterial[];
+  /** Auto-attached current-project tender knowledge items; searched separately from company materials. */
+  tenderKnowledgeMaterials?: FillRetrievalMaterial[];
+  /** Official format chapter only, used when tender knowledge is available so requirement text is not searched twice. */
+  tenderFormatMarkdown?: string;
   generatedMaterials?: FillRetrievalMaterial[];
+  /** Requirements already linked to this official-format chapter. Preferred over lexical search. */
+  linkedRequirements?: LinkedRequirementHit[];
+  /** Requirement/scoring chunks for lexical fallback when links are missing or incomplete. */
+  requirementChunks?: LinkedRequirementHit[];
+}
+
+export interface LinkedRequirementHit {
+  id?: string;
+  title?: string;
+  quote?: string;
+  kind?: string;
+  weight?: string;
+  sourceHeading?: string;
 }
 
 export interface SectionRetrievalResult {
@@ -72,6 +94,9 @@ export interface SectionRetrievalResult {
   hits: SectionEvidenceHit[];
   knowledgeQueried: boolean;
   knowledgeHitCount: number;
+  knowledgeEmptyLog?: string;
+  tenderKnowledgeQueried?: boolean;
+  tenderKnowledgeHitCount?: number;
 }
 
 const QUERY_SPLIT = /[\s,，。；;：:、./／（）()【】\[\]"'“”《》#*+\-—_]+/u;
@@ -130,17 +155,18 @@ export function matchOfficialSlotsToSection(
   });
 }
 
-function distinctiveQueryParts(requirement: Pick<SectionFillRequirement, 'title' | 'description' | 'parentTitles' | 'tableHeaders' | 'officialSlots'>): string[] {
+function distinctiveQueryParts(requirement: Pick<SectionFillRequirement, 'title' | 'description' | 'parentTitles' | 'tableHeaders' | 'officialSlots' | 'linkedRequirements'>): string[] {
   return uniqueStrings([
     requirement.title,
     requirement.description,
     ...requirement.parentTitles,
     ...requirement.tableHeaders,
     ...requirement.officialSlots.flatMap((slot) => [slot.header, slot.text, ...(slot.tableHeaders || [])]),
+    ...(requirement.linkedRequirements || []).flatMap((item) => [item.title, item.quote, item.sourceHeading]),
   ]);
 }
 
-export function buildSectionQueries(requirement: Pick<SectionFillRequirement, 'title' | 'description' | 'parentTitles' | 'needs' | 'tableHeaders' | 'officialSlots'>): string[] {
+export function buildSectionQueries(requirement: Pick<SectionFillRequirement, 'title' | 'description' | 'parentTitles' | 'needs' | 'tableHeaders' | 'officialSlots' | 'linkedRequirements'>): string[] {
   const distinctive = distinctiveQueryParts(requirement);
   const raw = uniqueStrings([
     ...distinctive,
@@ -154,11 +180,13 @@ export function deriveSectionFillRequirements(options: {
   item: OutlineNodeLike;
   parents?: FillRetrievalParent[];
   officialSlots?: OfficialSlotLike[];
+  linkedRequirements?: LinkedRequirementHit[];
 }): SectionFillRequirement {
   const item = options.item || {};
   const parents = options.parents || [];
   const parentTitles = uniqueStrings(parents.map((parent) => parent.title));
   const officialSlots = matchOfficialSlotsToSection(item, parents, options.officialSlots || []);
+  const linkedRequirements = options.linkedRequirements || [];
   const kind = inferSectionFillKind(item);
   const tableHeaders = uniqueStrings(officialSlots.flatMap((slot) => slot.tableHeaders || (slot.header ? [slot.header] : [])));
   const needs: string[] = [];
@@ -178,6 +206,13 @@ export function deriveSectionFillRequirements(options: {
     const label = String(slot.header || slot.text || slot.location || slot.anchorId).trim();
     if (label) needs.push(`官方格式要求：${label}${slot.reason ? `（${slot.reason}）` : ''}`);
   }
+  for (const itemRequirement of linkedRequirements) {
+    const label = String(itemRequirement.title || itemRequirement.quote || '').trim();
+    if (label) {
+      const weight = itemRequirement.weight ? `，分值或权重 ${itemRequirement.weight}` : '';
+      needs.push(`必须响应：${label}${weight}`);
+    }
+  }
   const requirement: SectionFillRequirement = {
     sectionId: String(item.id || ''),
     title,
@@ -188,6 +223,7 @@ export function deriveSectionFillRequirements(options: {
     queries: [],
     tableHeaders,
     officialSlots,
+    linkedRequirements,
   };
   requirement.queries = buildSectionQueries(requirement);
   return requirement;
@@ -236,6 +272,11 @@ function retagHits(hits: RetrievedFillHit[], source: SectionEvidenceSource): Sec
   }));
 }
 
+export function knowledgeEmptyLogMessage(materialsCount: number, hitCount: number, queried: boolean): string | undefined {
+  if (!queried || hitCount > 0 || materialsCount <= 0) return undefined;
+  return `已加载 ${materialsCount} 条素材，但未检索到与本节相关的内容，将仅依据招标文件和其他上下文生成。`;
+}
+
 function mergeHits(groups: SectionEvidenceHit[][]): SectionEvidenceHit[] {
   const merged: SectionEvidenceHit[] = [];
   const seen = new Set<string>();
@@ -274,21 +315,29 @@ export function retrieveSectionEvidence(
   const parents: FillRetrievalParent[] = requirement.parentTitles.map((title) => ({ title }));
   const knowledgeSelected = Boolean(sources.knowledgeSelected);
   const knowledgeMaterials = knowledgeSelected ? (sources.knowledgeMaterials || []) : [];
+  const tenderKnowledgeMaterials = sources.tenderKnowledgeMaterials || [];
+  const useTenderKnowledge = tenderKnowledgeMaterials.length > 0;
   const outlineMaterials = outlineToMaterials(sources.outlineItems, requirement.sectionId);
+  const tenderMarkdownForSearch = resolveTenderMarkdownForRetrieval({
+    tenderMarkdown: sources.tenderMarkdown,
+    tenderFormatMarkdown: sources.tenderFormatMarkdown,
+    tenderKnowledgeMaterials,
+  });
+  const originalMarkdownForSearch = useTenderKnowledge ? '' : (sources.tenderOriginalMarkdown || '');
 
   const tenderResult = retrieveFillContext({
     item: queryItem,
     parents,
-    tenderMarkdown: sources.tenderMarkdown || '',
+    tenderMarkdown: tenderMarkdownForSearch,
     generatedMaterials: outlineMaterials,
     knowledgeItems: [],
     knowledgeContents: [],
   });
-  const originalResult = sources.tenderOriginalMarkdown
+  const originalResult = originalMarkdownForSearch
     ? retrieveFillContext({
       item: queryItem,
       parents,
-      tenderMarkdown: sources.tenderOriginalMarkdown,
+      tenderMarkdown: originalMarkdownForSearch,
       generatedMaterials: [],
       knowledgeItems: [],
       knowledgeContents: [],
@@ -319,24 +368,24 @@ export function retrieveSectionEvidence(
       enterpriseMinScore: 5,
     });
     knowledgeHits = retagHits(knowledgeResult.hits.filter((hit) => hit.role === 'enterprise' || hit.kind === 'enterprise'), 'knowledge');
-    if (sources.knowledgeExplicitlySelected) {
-      const seen = new Set(knowledgeHits.map((hit) => hit.id));
-      for (const material of knowledgeMaterials) {
-        const id = String(material.id || '').trim();
-        const quote = String(material.content || material.resume || '').trim();
-        if (!id || !quote || seen.has(id)) continue;
-        knowledgeHits.push({
-          source: 'knowledge',
-          id,
-          heading: String(material.title || '').trim() || id,
-          quote,
-          score: 4,
-          role: 'enterprise',
-        });
-        seen.add(id);
-        if (knowledgeHits.length >= 8) break;
-      }
-    }
+  }
+
+  let tenderKnowledgeHits: SectionEvidenceHit[] = [];
+  if (useTenderKnowledge) {
+    const tenderKnowledgeResult = retrieveFillContext({
+      item: queryItem,
+      parents,
+      tenderMarkdown: '',
+      knowledgeItems: tenderKnowledgeMaterials,
+      knowledgeContents: tenderKnowledgeMaterials,
+      generatedMaterials: [],
+      enterpriseLimit: 6,
+      enterpriseMinScore: 5,
+    });
+    tenderKnowledgeHits = retagHits(
+      tenderKnowledgeResult.hits.filter((hit) => hit.role === 'enterprise' || hit.kind === 'enterprise'),
+      'tender-knowledge',
+    ).map((hit) => ({ ...hit, role: 'requirement' }));
   }
 
   const tenderHits = retagHits(tenderResult.hits.filter((hit) => hit.kind !== 'enterprise' && hit.kind !== 'generated'), 'tender');
@@ -356,13 +405,64 @@ export function retrieveSectionEvidence(
     }]
     : [];
 
-  const hits = mergeHits([tenderHits, originalHits, outlineTreeHits, outlineHits, knowledgeHits, generatedHits]);
+  const linkedRequirementHits: SectionEvidenceHit[] = (sources.linkedRequirements || requirement.linkedRequirements || []).flatMap((item) => {
+    const quote = String(item.quote || item.title || '').trim();
+    if (!quote) return [];
+    return [{
+      source: 'tender' as const,
+      id: String(item.id || `linked-${item.title || quote.slice(0, 12)}`),
+      heading: String(item.title || item.sourceHeading || '已挂接要求'),
+      quote,
+      score: 100,
+      role: 'requirement',
+    }];
+  });
+  const lexicalRequirementHits: SectionEvidenceHit[] = (linkedRequirementHits.length || useTenderKnowledge)
+    ? []
+    : (sources.requirementChunks || []).flatMap((item) => {
+      const quote = String(item.quote || '').trim();
+      const heading = String(item.title || item.sourceHeading || '').trim();
+      if (!quote) return [];
+      const hay = `${heading} ${quote}`;
+      const matched = requirement.queries.some((query) => query && hay.includes(query));
+      if (!matched) return [];
+      return [{
+        source: 'tender' as const,
+        id: String(item.id || `req-${heading || quote.slice(0, 12)}`),
+        heading: heading || '招标要求',
+        quote,
+        score: 70,
+        role: 'requirement',
+      }];
+    });
+
+  const hits = mergeHits([
+    linkedRequirementHits,
+    tenderKnowledgeHits,
+    lexicalRequirementHits,
+    tenderHits,
+    originalHits,
+    outlineTreeHits,
+    outlineHits,
+    knowledgeHits,
+    generatedHits,
+  ]).filter((hit, index, all) => {
+    if (!useTenderKnowledge) return true;
+    const tenderLike = hit.source === 'tender' || hit.source === 'tender-original' || hit.source === 'tender-knowledge';
+    if (!tenderLike || hit.role === 'format-instruction') return true;
+    const key = compact(hit.quote);
+    if (!key) return true;
+    return all.findIndex((other) => (other.source === 'tender' || other.source === 'tender-original' || other.source === 'tender-knowledge') && other.role !== 'format-instruction' && compact(other.quote) === key) === index;
+  });
   return {
     requirement,
     queries: requirement.queries,
     hits,
     knowledgeQueried: knowledgeSelected,
     knowledgeHitCount: knowledgeHits.length,
+    knowledgeEmptyLog: knowledgeEmptyLogMessage(knowledgeMaterials.length, knowledgeHits.length, knowledgeSelected),
+    tenderKnowledgeQueried: useTenderKnowledge,
+    tenderKnowledgeHitCount: tenderKnowledgeHits.length,
   };
 }
 
@@ -392,14 +492,16 @@ export function renderSectionEvidenceMarkdown(result: SectionRetrievalResult): s
     return [
       '# 检索结果',
       '未检索到可引用的依据。没有依据的位置必须标「待补充」，不得编造。',
-      result.knowledgeQueried ? '已检索用户选择的知识库文档。' : '本次未选择知识库，没有检索知识库。',
+      result.knowledgeQueried ? '已检索用户选择的企业知识库。' : '本次未选择企业知识库，没有检索企业素材。',
+      result.tenderKnowledgeQueried ? ('已自动检索本项目招标文件知识库，命中 ' + String(result.tenderKnowledgeHitCount || 0) + ' 条招标要求。') : '',
     ].join('\n');
   }
   const labels: Record<SectionEvidenceSource, string> = {
-    tender: '招标解析稿',
-    'tender-original': '招标原稿解析',
+    tender: '招标要求',
+    'tender-original': '招标要求',
+    'tender-knowledge': '招标要求',
     outline: '已锁定目录',
-    knowledge: '知识库',
+    knowledge: '企业素材',
     generated: '已生成小节',
   };
   const groups = new Map<SectionEvidenceSource, SectionEvidenceHit[]>();
@@ -409,19 +511,145 @@ export function renderSectionEvidenceMarkdown(result: SectionRetrievalResult): s
     groups.set(hit.source, list);
   }
   const parts = ['# 检索结果', '下列摘录是填写本节的唯一事实依据。只能引用这里出现的内容，没有依据就标「待补充」。'];
-  if (result.knowledgeQueried) parts.push(`已检索知识库，命中 ${result.knowledgeHitCount} 条。`);
-  else parts.push('本次未选择知识库，没有检索知识库。');
-  for (const source of ['tender', 'tender-original', 'outline', 'knowledge', 'generated'] as SectionEvidenceSource[]) {
+  if (result.tenderKnowledgeQueried) {
+    parts.push('已自动检索本项目招标文件知识库，命中 ' + String(result.tenderKnowledgeHitCount || 0) + ' 条招标要求。');
+  }
+  if (result.knowledgeQueried) {
+    parts.push('已检索企业知识库，命中 ' + String(result.knowledgeHitCount) + ' 条企业素材。');
+    if (result.knowledgeEmptyLog) parts.push(result.knowledgeEmptyLog);
+  } else parts.push('本次未选择企业知识库，没有检索企业素材。');
+  for (const source of ['tender-knowledge', 'tender', 'tender-original', 'outline', 'knowledge', 'generated'] as SectionEvidenceSource[]) {
     const hits = groups.get(source);
     if (!hits?.length) continue;
     parts.push(`## ${labels[source]}`);
     for (const hit of hits) {
-      parts.push(`### ${hit.heading || hit.id}\n来源: ${source} / ${hit.id}\n${hit.quote}`);
+      parts.push(`### ${hit.heading || hit.id}\n来源: ${source} / ${hit.id}\n${describeKnowledgeImagesForPrompt(hit.quote)}`);
     }
   }
   return parts.join('\n\n');
 }
 
 export function buildEvidenceCorpusFromHits(hits: SectionEvidenceHit[]): string {
-  return hits.map((hit) => `${hit.heading}\n${hit.quote}`).join('\n\n');
+  return hits.map((hit) => `${hit.heading}\n${describeKnowledgeImagesForPrompt(hit.quote)}`).join('\n\n');
+}
+
+export async function retrieveSectionEvidenceAsync(
+  requirement: SectionFillRequirement,
+  sources: RetrieveSectionEvidenceSources = {},
+  extras: {
+    prisma?: PrismaClient | null;
+    fetchImpl?: typeof fetch;
+    sharedKnowledge?: {
+      hits?: Array<{ id: string; heading?: string; quote?: string; score?: number; role?: string; kind?: string }>;
+      usedItems?: Array<{ id: string; title?: string; content: string; resume?: string }>;
+      stats?: VectorRetrievalStats;
+      vectorLog?: string;
+      emptyLog?: string;
+    };
+  } = {},
+): Promise<SectionRetrievalResult & { vectorStats?: VectorRetrievalStats; vectorLog?: string }> {
+  const result = retrieveSectionEvidence(requirement, sources);
+  const tenderKnowledgeMaterials = sources.tenderKnowledgeMaterials || [];
+  const useTenderKnowledge = tenderKnowledgeMaterials.length > 0;
+  if (!sources.knowledgeSelected && !useTenderKnowledge) return result;
+  let working = result;
+  if (useTenderKnowledge) {
+    const queryText = buildVectorQueryText([
+      requirement.title,
+      requirement.description,
+      ...requirement.parentTitles,
+      ...requirement.queries,
+      ...requirement.needs,
+    ]);
+    const lexicalTender = result.hits.filter((hit) => hit.source === 'tender-knowledge');
+    const notTenderKb = result.hits.filter((hit) => hit.source !== 'tender-knowledge');
+    const supplementedTender = await supplementKnowledgeHitsWithVector({
+      queryText,
+      lexicalHits: lexicalTender.map((hit) => ({
+        id: hit.id,
+        heading: hit.heading,
+        quote: hit.quote,
+        score: hit.score,
+        role: hit.role,
+        kind: 'enterprise',
+      })),
+      materials: tenderKnowledgeMaterials,
+      limit: 6,
+      prisma: extras.prisma,
+      fetchImpl: extras.fetchImpl,
+    });
+    const tenderKnowledgeHits = retagHits(supplementedTender.hits, 'tender-knowledge').map((hit) => ({ ...hit, role: 'requirement' as const }));
+    working = {
+      ...result,
+      hits: mergeHits([notTenderKb, tenderKnowledgeHits]),
+      tenderKnowledgeQueried: true,
+      tenderKnowledgeHitCount: tenderKnowledgeHits.length,
+      vectorStats: supplementedTender.stats,
+      vectorLog: formatVectorRetrievalLog(supplementedTender.stats),
+    };
+  }
+  if (!sources.knowledgeSelected) return working;
+  if (extras.sharedKnowledge) {
+    const others = working.hits.filter((hit) => hit.source !== 'knowledge');
+    const usedItems = extras.sharedKnowledge.usedItems || [];
+    const knowledgeHits = usedItems.length
+      ? usedItems.map((item, index) => ({
+        source: 'knowledge' as const,
+        id: item.id,
+        heading: String(item.title || '').trim() || item.id,
+        quote: String(item.content || item.resume || '').trim(),
+        score: Math.max(1, 80 - index),
+        role: 'enterprise',
+      }))
+      : retagHits((extras.sharedKnowledge.hits || []).map((hit) => ({
+        id: hit.id,
+        heading: hit.heading || hit.id,
+        quote: hit.quote || '',
+        score: hit.score || 0,
+        role: hit.role,
+        kind: hit.kind || 'enterprise',
+      })), 'knowledge');
+    return {
+      ...working,
+      hits: mergeHits([others, knowledgeHits]),
+      knowledgeHitCount: knowledgeHits.length,
+      knowledgeEmptyLog: extras.sharedKnowledge.emptyLog || knowledgeEmptyLogMessage((sources.knowledgeMaterials || []).length, knowledgeHits.length, true),
+      vectorStats: extras.sharedKnowledge.stats,
+      vectorLog: [working.vectorLog, extras.sharedKnowledge.vectorLog].filter(Boolean).join('\n'),
+    };
+  }
+  const knowledgeMaterials = sources.knowledgeMaterials || [];
+  const lexical = working.hits.filter((hit) => hit.source === 'knowledge');
+  const others = working.hits.filter((hit) => hit.source !== 'knowledge');
+  const cap = sources.knowledgeExplicitlySelected ? 8 : 6;
+  const supplemented = await supplementKnowledgeHitsWithVector({
+    queryText: buildVectorQueryText([
+      requirement.title,
+      requirement.description,
+      ...requirement.parentTitles,
+      ...requirement.queries,
+      ...requirement.needs,
+    ]),
+    lexicalHits: lexical.map((hit) => ({
+      id: hit.id,
+      heading: hit.heading,
+      quote: hit.quote,
+      score: hit.score,
+      role: hit.role,
+      kind: 'enterprise',
+    })),
+    materials: knowledgeMaterials,
+    limit: cap,
+    prisma: extras.prisma,
+    fetchImpl: extras.fetchImpl,
+  });
+  const knowledgeHits = retagHits(supplemented.hits, 'knowledge');
+  return {
+    ...working,
+    hits: mergeHits([others, knowledgeHits]),
+    knowledgeHitCount: knowledgeHits.length,
+    knowledgeEmptyLog: knowledgeEmptyLogMessage(knowledgeMaterials.length, knowledgeHits.length, true),
+    vectorStats: supplemented.stats || working.vectorStats,
+    vectorLog: [working.vectorLog, formatVectorRetrievalLog(supplemented.stats)].filter(Boolean).join('\n'),
+  };
 }

@@ -10,7 +10,7 @@ import { collectVisibleOutlineTitles } from '../utils/outlineFormatLock';
 import { memoryStore } from '../../technical-plan/testSupport/memoryStore';
 import { buildDocxResult } from '../../export/docxBuilder';
 import { checkExportReadiness } from '../../export/format';
-import { outlineSignature } from '../../../../shared/outlineContract.mjs';
+import { isFillOnlySection, outlineSignature } from '../../../../shared/outlineContract.mjs';
 
 test('真实测试4原稿：目录生成→持久化→两种正文生成→重载→Word 的标题逐项一致', async () => {
   const source = await fs.readFile(new URL('../../technical-plan/fixtures/test4-format.md', import.meta.url), 'utf8');
@@ -55,7 +55,7 @@ test('真实测试4原稿：目录生成→持久化→两种正文生成→重�
   }
 });
 
-test('Pi Agent honors selected knowledge items', async () => {
+test('Pi Agent does not pad unrelated selected knowledge into a section', async () => {
   const payloads: any[] = [];
   const result = await generate({
     count: 1,
@@ -83,9 +83,10 @@ test('Pi Agent honors selected knowledge items', async () => {
       async runTask(payload: any) {
         payloads.push(payload);
         const evidence = String((payload.files || []).find((file: any) => file.path === 'evidence.md')?.content || '');
-        assert.match(evidence, /\u9009\u4e2d\u8d44\u6599\u6b63\u6587/);
+        assert.doesNotMatch(evidence, /\u9009\u4e2d\u8d44\u6599\u6b63\u6587/);
         assert.doesNotMatch(evidence, /\u672a\u9009\u8d44\u6599\u6b63\u6587/);
-        return { success: true, output_content: '\u5df2\u6309\u9009\u4e2d\u8d44\u6599\u751f\u6210' };
+        assert.match(evidence, /未检索到与本节相关的内容/);
+        return { success: true, output_content: '将仅依据招标文件和其他上下文生成本节。' };
       },
     },
   });
@@ -126,7 +127,7 @@ test('固定原稿作为一个完整表单生成，两种模式均引用所选�
   }
 });
 
-async function generate(options: { formFills?: unknown; failFinalSave?: boolean; onTaskUpdate?: (patch: any) => void; count?: number; outline?: any[]; snapshot?: any; content?: string; outlineContent?: string; emptyFirst?: boolean; payload?: any; existing?: string; failChat?: boolean; failSectionIds?: string[]; oversizedShrink?: boolean; paused?: () => boolean; onChat?: () => void; onRequest?: (request: any) => void; noGlobalFacts?: boolean; mode?: 'pi-agent' | 'legacy-llm'; agentService?: any; knowledgeBaseService?: any; isModelConfigured?: () => boolean; tenderMarkdown?: string; expansionPatch?: (target: number, current: string, attempt: number) => any; tableCleanupReplacements?: Array<{ table_id: string; replacement_text: string }>; } = {}) {
+async function generate(options: { formFills?: unknown; failFinalSave?: boolean; onTaskUpdate?: (patch: any) => void; count?: number; outline?: any[]; snapshot?: any; content?: string; outlineContent?: string; emptyFirst?: boolean; payload?: any; existing?: string; failChat?: boolean; failSectionIds?: string[]; oversizedShrink?: boolean; paused?: () => boolean; onChat?: () => void; onRequest?: (request: any) => void; noGlobalFacts?: boolean; mode?: 'pi-agent' | 'legacy-llm'; agentService?: any; knowledgeBaseService?: any; isModelConfigured?: () => boolean; tenderMarkdown?: string; expansionPatch?: (target: number, current: string, attempt: number) => any; tableCleanupReplacements?: Array<{ table_id: string; replacement_text: string }>; concurrency?: number; } = {}) {
   let state: any = {
     outlineData: { outline: options.outline || Array.from({ length: options.count || 2 }, (_, i) => ({ id: `s${i}`, title: `服务${i}`, description: '服务安排', ...(options.outlineContent ? { content: options.outlineContent } : {}) })) },
     projectOverview: '招标项目概述：物业服务项目',
@@ -138,6 +139,17 @@ async function generate(options: { formFills?: unknown; failFinalSave?: boolean;
   if (options.existing !== undefined) state.contentGenerationSections = Object.fromEntries(state.outlineData.outline.map((item: any) => [item.id, {
     id: item.id, title: item.title, status: 'success', content: options.existing,
   }]));
+  if (options.existingById) {
+    state.contentGenerationSections = {
+      ...(state.contentGenerationSections || {}),
+      ...Object.fromEntries(Object.entries(options.existingById).map(([id, value]: [string, any]) => [id, {
+        id,
+        title: id,
+        status: 'success',
+        ...(typeof value === 'string' ? { content: value } : value),
+      }])),
+    };
+  }
   let task: any = { status: 'running' };
   const requests: any[] = [];
   let chatCalls = 0;
@@ -151,7 +163,7 @@ async function generate(options: { formFills?: unknown; failFinalSave?: boolean;
     projectId: 1, payload: options.payload || {}, previousState: state,
     prisma: { project: { findUnique: async () => ({}) } },
     aiService: {
-      getConfig: () => ({ concurrency_limit: 3 }),
+      getConfig: () => ({ concurrency_limit: options.concurrency ?? 3 }),
       chat: async (request: any) => {
         requests.push(request);
         options.onRequest?.(request);
@@ -172,6 +184,9 @@ async function generate(options: { formFills?: unknown; failFinalSave?: boolean;
         options.onRequest?.(request);
         if (request.logTitle.includes('编排')) return request.normalizer({});
         if (request.logTitle.startsWith('固定表单填写-')) return request.normalizer(options.formFills || { fills: [] });
+        if (String(request.logTitle || '').includes('官方格式空位填写') || String(request.logTitle || '').includes('填写官方空位')) {
+          return request.normalizer({ fills: [] });
+        }
         if (request.logTitle.includes('去表格')) {
           if (!options.tableCleanupReplacements) throw new Error(`unexpected request: ${request.logTitle}`);
           return request.normalizer({ replacements: options.tableCleanupReplacements });
@@ -267,8 +282,13 @@ test('full generation completes every eligible leaf and persists its running-to-
     assert.equal(task.status, 'success', `${mode} task should complete`);
     assert.equal(task.progress, 100, `${mode} task should report completion`);
     for (const id of ['format-part-1-node-1', 'format-part-1-node-2', 'format-part-1-field-1']) {
+      const item = id === 'format-part-1-field-1'
+        ? { id, title: '项目名称', contentMode: 'template-fill', hiddenFromOutline: true }
+        : { id, title: id, contentMode: 'ai-generate' };
       assert.equal(state.contentGenerationSections[id]?.status, 'success', `${mode} ${id} should persist success`);
-      assert.ok(state.contentGenerationSections[id]?.content.trim(), `${mode} ${id} should persist content`);
+      if (!isFillOnlySection(item)) {
+        assert.ok(state.contentGenerationSections[id]?.content.trim(), `${mode} ${id} should persist content`);
+      }
       assert.ok(sectionEvents.some(event => event.id === id && event.status === 'running'), `${mode} ${id} should report running`);
       assert.ok(sectionEvents.some(event => event.id === id && event.status === 'success'), `${mode} ${id} should report success`);
     }
@@ -442,12 +462,34 @@ test('keeps hidden legacy fixed fields and tables in generation and excludes the
   assert.equal(task.status, 'success');
   assert.equal(state.contentGenerationSections['format-part-1-field-1'].status, 'success');
   assert.equal(state.contentGenerationSections['format-part-1-table-1'].status, 'success');
-  const generationPrompts = requests.filter(request => request.logTitle?.startsWith('正文生成'))
-    .map(request => request.messages.map((message: any) => message.content).join('\n'));
-  assert.equal(generationPrompts.length, 2);
-  assert.ok(generationPrompts.some(prompt => prompt.includes('单个字段')));
-  assert.ok(generationPrompts.some(prompt => prompt.includes('fixed table')));
+  const generationPrompts = requests.filter(request => request.logTitle?.startsWith('正文生成'));
+  assert.equal(generationPrompts.length, 0);
+  const logs = (task.logs || []).join('\n');
+  assert.match(logs, /官方填空栏/);
+  assert.match(logs, /不另写全文/);
   assert.equal(requests.some(request => request.logTitle?.includes('最低字数扩写')), false);
+});
+
+test('可见官方空表不能跳过撰写，继续生成会写出正文且不覆盖已有非空小节', async () => {
+  const outline = [
+    { id: 'format-part-2-node-1', title: '技术评分标准索引表', contentMode: 'template-fill', templateFillKind: 'table' },
+    { id: 'format-part-2-node-4', title: '技术方案', contentMode: 'ai-generate' },
+  ];
+  const { task, state, requests } = await generate({
+    outline,
+    existingById: {
+      'format-part-2-node-1': { status: 'success', content: '' },
+      'format-part-2-node-4': { status: 'success', content: '已有技术方案正文，不得覆盖。' },
+    },
+    content: '技术评分标准索引表填写结果',
+    snapshot: { minWords: 0 },
+  } as any);
+  assert.equal(task.status, 'success');
+  assert.match(String(state.contentGenerationSections['format-part-2-node-1'].content || ''), /技术评分标准索引表填写结果/);
+  assert.equal(state.contentGenerationSections['format-part-2-node-1'].status, 'success');
+  assert.equal(state.contentGenerationSections['format-part-2-node-4'].content, '已有技术方案正文，不得覆盖。');
+  assert.ok(requests.some((request) => String(request.logTitle || '').startsWith('正文生成') && String(request.logTitle || '').includes('format-part-2-node-1')));
+  assert.equal(requests.some((request) => String(request.logTitle || '').includes('format-part-2-node-4') && String(request.logTitle || '').startsWith('正文生成')), false);
 });
 
 test('已有成功状态但正文为空时不能用目录占位内容冒充已生成', async () => {
@@ -460,6 +502,70 @@ test('已有成功状态但正文为空时不能用目录占位内容冒充已�
   assert.equal(task.status, 'success');
   assert.equal(requests.filter((request) => request.logTitle?.startsWith('正文生成')).length, 2);
   assert.ok(Object.values(state.contentGenerationSections).every((section: any) => section.status === 'success' && section.content.trim()));
+});
+
+
+
+test('填空最后一节未写完时不得把进度显示成满格，全部填完且无撰写目标时要离开填空阶段', async () => {
+  const outline = [
+    { id: 'form-a', title: '声明函甲', contentMode: 'template-fill', templateFillKind: 'form', sourceTemplate: { kind: 'extracted-markdown', body: '名称：____' } },
+    { id: 'form-b', title: '声明函乙', contentMode: 'template-fill', templateFillKind: 'form', sourceTemplate: { kind: 'extracted-markdown', body: '名称：____' } },
+  ];
+  const result = await generate({
+    outline,
+    formFills: { fills: [{ value: '示例公司' }] },
+    snapshot: { minWords: 0 },
+    concurrency: 1,
+  });
+  assert.equal(result.task.status, 'success');
+  assert.notEqual(result.task.stats?.content?.phase, 'filling');
+  const fillingUpdates = result.taskUpdates.filter((update) => update?.stats?.content?.phase === 'filling' && update?.status === 'running');
+  assert.ok(fillingUpdates.length > 0, 'should have filling updates');
+  for (const update of fillingUpdates) {
+    const completed = Number(update.stats.content.run_completed || 0);
+    const total = Number(update.stats.content.run_total || 0);
+    if (total > 0 && completed < total) {
+      assert.ok((update.progress ?? 0) < 100, `unfinished filling must not report 100% (completed ${completed}/${total}, progress ${update.progress})`);
+    }
+  }
+  const leftFillingWhileRunning = result.taskUpdates.some((update) => (
+    update?.status === 'running'
+    && update?.stats?.content?.phase
+    && update.stats.content.phase !== 'filling'
+  ));
+  assert.equal(leftFillingWhileRunning || result.task.stats?.content?.phase === 'done', true);
+});
+
+test('撰写未全部写完时暂停不得进入扩写，进度和阶段与已写完节数一致', async () => {
+  let started = 0;
+  let paused = false;
+  const { state, task, requests, taskUpdates } = await generate({
+    count: 21,
+    concurrency: 1,
+    snapshot: { minWords: 10000 },
+    paused: () => paused,
+    onChat: () => {
+      started += 1;
+      if (started >= 15) paused = true;
+    },
+  });
+  assert.equal(task.status, 'paused');
+  assert.ok(['writing', 'generating'].includes(String(task.stats?.content?.phase || '')), String(task.stats?.content?.phase));
+  assert.notEqual(task.stats?.content?.phase, 'expanding');
+  const successCount = Object.values(state.contentGenerationSections || {}).filter((section: any) => (
+    section?.status === 'success' && String(section?.content || '').trim()
+  )).length;
+  assert.ok(successCount > 0 && successCount < 21, `expected partial success, got ${successCount}`);
+  assert.equal(task.stats?.content?.run_total, 21);
+  assert.equal(task.stats?.content?.run_completed, successCount);
+  assert.equal(task.stats?.content?.run_current, successCount);
+  assert.equal(requests.some((request) => String(request.logTitle || '').startsWith('正文扩写')), false);
+  assert.equal(taskUpdates.some((update) => update?.stats?.content?.phase === 'expanding'), false);
+  const title = String(task.stats?.content?.run_current_title || '');
+  assert.equal(title.includes('format-part-'), false);
+  assert.match(title, /服务/);
+  const logs = (task.logs || []).join('\n');
+  assert.equal(/format-part-/.test(logs), false);
 });
 
 test('暂停等待已发出请求完成再保存暂停状态', async () => {
@@ -540,8 +646,8 @@ test('正文生成默认可由 Pi Agent 执行：先检索再把命中依据写�
     snapshot: { minWords: 0 },
     mode: 'pi-agent',
     isModelConfigured: () => true,
-    tenderMarkdown: '# 投标人须知\n\n开标一览表应填写投标总价，控制价为 80 万元。\n',
-    outline: [{ id: 's0', title: '开标一览表', description: '按招标要求填写报价', templateFillKind: 'table' }],
+    tenderMarkdown: '# 投标人须知\n\n售后服务方案应说明质保金额，控制价为 80 万元。\n',
+    outline: [{ id: 's0', title: '售后服务方案', description: '按招标要求撰写售后服务方案', contentMode: 'ai-generate' }],
     agentService: {
       runTask: async (payload: any) => {
         agentPayloads.push(payload);
@@ -556,7 +662,7 @@ test('正文生成默认可由 Pi Agent 执行：先检索再把命中依据写�
   assert.equal(task.status, 'success');
   assert.equal(agentPayloads.length, 1);
   const files = Object.fromEntries((agentPayloads[0].files || []).map((file: any) => [file.path, file.content]));
-  assert.match(String(files['section-requirement.md'] || ''), /开标一览表|投标总价/);
+  assert.match(String(files['section-requirement.md'] || ''), /售后服务方案|质保金额|80 万元/);
   assert.match(String(files['evidence.md'] || ''), /80 万元/);
   assert.equal(Boolean(files['tender.md'] || files['knowledge.md']), false);
   assert.equal(state.contentGenerationSections.s0.content, '投标总价：80 万元。');
@@ -574,7 +680,7 @@ test('未配置 Pi Agent 文本模型时给出中文提示，并且不覆盖已�
   assert.match(result.message, /尚未配置 Pi Agent 可用的文本模型/);
 });
 
-test('未选择知识库时 Pi Agent 填写路径不检索知识库', async () => {
+test('未选择企业知识库时 Pi Agent 填写路径不检索企业素材', async () => {
   const agentPayloads: any[] = [];
   const { state, task } = await generate({
     count: 1,
@@ -592,7 +698,7 @@ test('未选择知识库时 Pi Agent 填写路径不检索知识库', async () =
   });
   assert.equal(task.status, 'success');
   const evidence = String((agentPayloads[0].files || []).find((file: any) => file.path === 'evidence.md')?.content || '');
-  assert.match(evidence, /没有检索知识库/);
+  assert.match(evidence, /没有检索企业素材/);
   assert.doesNotMatch(evidence, /15 分钟内应急响应/);
   assert.match(state.contentGenerationSections.s0.content, /服务质量保障/);
 });
@@ -675,42 +781,51 @@ test('扩写过程按字数上报进度，未达标时不会停在 5% 占位或 
   }
 });
 
-test('内容矫正开始后不再重新进入扩写，去表格后即使低于最低字数也直接结束', async () => {
+test('检查开始后不再重新进入扩写，并且不会去表格', async () => {
   const tableCell = '项'.repeat(80);
   const existing = `${'服'.repeat(40)}\n\n<table><tr><td>${tableCell}</td></tr></table>`;
   const startingWords = countContentWords(existing);
-  const replacement = '简述。';
   const result = await generate({
     count: 1,
     existing,
     payload: {
-      resume: true,
+      retryContentCorrection: true,
       generationOptions: { tableRequirement: 'none', enableConsistencyAudit: false, contentGenerationMode: 'legacy-llm' },
     },
-    snapshot: { minWords: startingWords, maxWords: startingWords + 20 },
-    tableCleanupReplacements: [{ table_id: 'T001', replacement_text: replacement }],
+    snapshot: { minWords: startingWords + 400, maxWords: startingWords + 800 },
   });
   assert.equal(result.task.status, 'success');
-  assert.ok(result.requests.some((request) => String(request.logTitle || '').includes('去表格')), '应该执行内容矫正中的去表格');
+  assert.equal(result.requests.some((request) => String(request.logTitle || '').includes('去表格')), false, '检查阶段不应去表格');
   const phases = result.taskUpdates
     .map((update) => update?.stats?.content?.phase)
     .filter((phase: string | undefined): phase is string => Boolean(phase));
   const compact = phases.filter((phase: string, index: number) => index === 0 || phase !== phases[index - 1]);
-  const firstCorrection = compact.findIndex((phase: string) => ['original-auditing', 'auditing', 'table-cleaning'].includes(phase));
-  assert.ok(firstCorrection >= 0, `应该进入内容矫正，实际阶段顺序：${compact.join(' -> ')}`);
-  assert.equal(
-    compact.slice(firstCorrection).includes('expanding'),
-    false,
-    `矫正开始后不应再进入扩写，实际阶段顺序：${compact.join(' -> ')}`,
-  );
-  const firstTableClean = result.taskUpdates.findIndex((update) => update?.stats?.content?.phase === 'table-cleaning');
-  assert.ok(firstTableClean >= 0, '应该进入去表格阶段');
-  assert.equal(
-    result.taskUpdates.slice(firstTableClean).some((update) => update?.stats?.content?.phase === 'expanding'),
-    false,
-    '去表格开始后不应再把阶段切回扩写',
-  );
-  const finalWords = countContentWords(result.state.contentGenerationSections.s0.content);
-  assert.ok(finalWords < startingWords, `去表格后字数应下降，当前 ${finalWords}/${startingWords}`);
-  assert.ok(!result.state.contentGenerationSections.s0.content.includes('<table>'));
+  assert.equal(compact.includes('expanding'), false, `检查重试不应进入扩写，实际阶段顺序：${compact.join(' -> ')}`);
+  assert.equal(compact.includes('table-cleaning'), false, `检查阶段不应进入去表格，实际阶段顺序：${compact.join(' -> ')}`);
+  assert.ok(result.state.contentGenerationSections.s0.content.includes('<table>'), '检查后应保留原表格');
+  assert.equal(countContentWords(result.state.contentGenerationSections.s0.content), startingWords);
+});
+
+test('扩写与检查都使用锁定的正式目录，只扩写可扩写技术章节', async () => {
+  const outline = [
+    { id: 'letter', title: '投标函', contentMode: 'template-fill', templateFillKind: 'form', sectionType: 'short-field', sourceTemplate: { kind: 'extracted-markdown', body: '投标人名称：____' } },
+    { id: 'plan', title: '技术方案', contentMode: 'ai-generate', sectionType: 'expandable-prose' },
+    { id: 'must', title: '评分响应', contentMode: 'point-to-point', sectionType: 'required-prose' },
+  ];
+  const result = await generate({
+    outline,
+    existing: '原'.repeat(40),
+    formFills: { fills: [] },
+    payload: { resume: true },
+    snapshot: { minWords: 200, maxWords: 400 },
+  });
+  assert.equal(result.task.status, 'success');
+  const expansionTitles = result.requests
+    .filter((request) => String(request.logTitle || '').includes('扩写'))
+    .map((request) => String(request.logTitle || ''));
+  assert.ok(expansionTitles.some((title) => title.includes('plan') || title.includes('技术方案')));
+  assert.equal(expansionTitles.some((title) => title.includes('letter') || title.includes('投标函')), false);
+  assert.equal(expansionTitles.some((title) => title.includes('must') || title.includes('评分响应')), false);
+  assert.ok(countContentWords(result.state.contentGenerationSections.plan.content) >= 40);
+  assert.equal(countContentWords(result.state.contentGenerationSections.must.content), 40);
 });

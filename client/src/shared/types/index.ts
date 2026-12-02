@@ -35,17 +35,12 @@ export type {
   ConfigSaveResult,
   FileParserConfig,
   FileParserProvider,
-  ImageModelTestResult,
-  ImageModelConfig,
-  ImageModelProvider,
-  ImageModelProfiles,
-  ImageModelSize,
-  ImageModelStatus,
   ModelListResult,
   TextModelConfig,
   TextModelProvider,
   TextModelProfiles,
   UpdateChannel,
+  VectorEndpointConfig,
 } from './config';
 export type { AppMenuItem, SectionId } from './navigation';
 export type {

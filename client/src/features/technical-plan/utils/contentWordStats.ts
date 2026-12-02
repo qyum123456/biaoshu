@@ -6,6 +6,67 @@ export function countContentVisibleWords(content: string): number {
 }
 
 /**
+ * Official Word usually has one slot per chapter. Prefixes such as
+ *「商务评审相关附件1」are stripped so a hidden fill field and a visible
+ * chapter that share that slot are counted once.
+ */
+export function officialSlotTitleKey(title: string): string {
+  let text = String(title || '')
+    .replace(/[\u0000-\u001f]/g, '')
+    .replace(/[\s\u3000]+/g, '')
+    .replace(/^第[一二三四五六七八九十百千万零〇]+[章节篇部]/u, '')
+    .replace(/^[一二三四五六七八九十百千万零〇]+[、.．]/u, '')
+    .replace(/^[第]?\d+(?:\.\d+)*[章节篇部、.．\s]*/u, '')
+    .replace(/[：:。；;，,、（）()【】［］[\]{}]/g, '')
+    .toLowerCase();
+  text = text.replace(/^(?:[\u4e00-\u9fff]{1,12}相关附件)(?:格式)?[0-9一二三四五六七八九十百千万零〇]+/u, '');
+  text = text.replace(/^(?:附件|附表|附录)(?:格式)?[0-9一二三四五六七八九十百千万零〇]*/u, '');
+  text = text.replace(/基本情况/gu, '基本信息');
+  const strippedFormat = text.replace(/(?:格式|样本|模板)$/u, '');
+  if (strippedFormat !== text && /(?:表|清单|书|函|承诺|一览)$/u.test(strippedFormat)) text = strippedFormat;
+  return text;
+}
+
+export function collectWordCountLeaves<T extends { children?: T[] }>(
+  items: T[] | undefined,
+  isLeaf: (item: T) => boolean = (item) => !item.children?.length,
+): T[] {
+  const leaves: T[] = [];
+  const visit = (nodes: T[] | undefined) => {
+    for (const item of nodes || []) {
+      if (isLeaf(item)) leaves.push(item);
+      else visit(item.children);
+    }
+  };
+  visit(items);
+  return leaves;
+}
+
+/**
+ * 右上角总字数：按正式导出的原稿槽位去重后加总。
+ * 同一官方标题下的可见章节优先于同名隐藏填空栏，避免把不会重复写入 Word 的正文计两遍。
+ */
+export function sumOfficialSlotWords<T extends { title?: string; hiddenFromOutline?: boolean; children?: T[] }>(
+  items: T[] | undefined,
+  getContent: (item: T) => string,
+  isLeaf: (item: T) => boolean = (item) => !item.children?.length,
+): number {
+  const selected = new Map<string, { hidden: boolean; words: number }>();
+  for (const item of collectWordCountLeaves(items, isLeaf)) {
+    const words = countContentVisibleWords(getContent(item));
+    if (!words) continue;
+    const key = officialSlotTitleKey(String(item.title || ''));
+    if (!key) continue;
+    const hidden = item.hiddenFromOutline === true;
+    const existing = selected.get(key);
+    if (!existing || (existing.hidden && !hidden)) {
+      selected.set(key, { hidden, words });
+    }
+  }
+  return [...selected.values()].reduce((sum, item) => sum + item.words, 0);
+}
+
+/**
  * 右侧总字数荣：只把可见目录最外层各章的展示字数加总。
  * 父节点字数已是子节之和，因此不会把章与子节重复计算。
  */

@@ -49,7 +49,7 @@ test('会按查询词检索招标解析内容，命中可进入填写依据', ()
   const evidence = renderSectionEvidenceMarkdown(result);
   assert.match(evidence, /壹佰万元整/);
   assert.doesNotMatch(evidence, /999 万元/);
-  assert.match(evidence, /没有检索知识库/);
+  assert.match(evidence, /没有检索企业素材/);
 });
 
 test('选择知识库时检索所选文档全部条目，而不是忽略检索', () => {
@@ -146,7 +146,7 @@ test('选中的知识库即使标题不同也能作为证据，未选中的库�
   assert.doesNotMatch(renderSectionEvidenceMarkdown(result), /公司年会将在十二月举办/);
 });
 
-test('用户明确勾选的知识库条目即使与标题用词不同也会进入依据', () => {
+test('选中知识库但没有相关命中时不拿低相关条目硬凑', () => {
   const requirement = deriveSectionFillRequirements({
     item: { id: 's0', title: '服务0' },
   });
@@ -155,9 +155,105 @@ test('用户明确勾选的知识库条目即使与标题用词不同也会进�
     knowledgeSelected: true,
     knowledgeExplicitlySelected: true,
     knowledgeMaterials: [
-      { id: 'doc-a::item-1', title: '选中资料', content: '选中资料正文' },
+      { id: 'doc-a::item-1', title: '年会节目单', content: '公司年会将在十二月举办，节目包括合唱和小品。' },
+      { id: 'doc-a::item-2', title: '选中资料', content: '选中资料正文' },
     ],
   });
   assert.equal(result.knowledgeQueried, true);
-  assert.ok(result.hits.some((hit) => hit.source === 'knowledge' && hit.quote.includes('选中资料正文')));
+  assert.equal(result.knowledgeHitCount, 0);
+  assert.equal(result.hits.some((hit) => hit.source === 'knowledge'), false);
+  assert.equal(result.hits.some((hit) => hit.score === 4 && hit.source === 'knowledge'), false);
+  assert.match(String(result.knowledgeEmptyLog || ''), /未检索到与本节相关的内容/);
+});
+
+
+test('结构化挂接的招标要求优先于词面检索', () => {
+  const requirement = deriveSectionFillRequirements({
+    item: { id: 's-service', title: '售后服务方案', contentMode: 'ai-generate' },
+    linkedRequirements: [
+      { id: 'req-ops', title: '运维保障', quote: '须提供7×24小时运维保障，故障响应不超过30分钟。', kind: 'scoring', weight: '20分', sourceHeading: '评标办法' },
+    ],
+  });
+  assert.ok(requirement.needs.some((need) => need.includes('运维保障')));
+  const result = retrieveSectionEvidence(requirement, {
+    tenderMarkdown: '# 采购需求\n\n售后服务需承诺上门维修。\n',
+    outlineItems: [
+      { id: 's-tech', title: '技术方案' },
+      { id: 's-service', title: '售后服务方案' },
+    ],
+    linkedRequirements: requirement.linkedRequirements,
+    requirementChunks: [
+      { id: 'chunk-unrelated', title: '付款方式', quote: '合同签订后支付预付款。', kind: '需求' },
+    ],
+    knowledgeSelected: false,
+  });
+  const linked = result.hits.find((hit) => hit.id === 'req-ops');
+  assert.ok(linked, '应优先返回已挂接的评分或要求');
+  assert.match(linked.quote, /7×24小时运维保障/);
+  assert.ok(linked.score >= (result.hits.find((hit) => hit.quote.includes('上门维修'))?.score || 0));
+  assert.ok(result.hits.some((hit) => hit.id === 'locked-outline' && hit.quote.includes('售后服务方案')));
+  assert.equal(result.hits.some((hit) => String(hit.quote).includes('预付款')), false);
+});
+
+test('正文生成自动带上招标文件知识库，并与企业素材分开检索、标注来源', () => {
+  const requirement = deriveSectionFillRequirements({
+    item: { id: 's-service', title: '售后服务方案', description: '说明运维与应急安排' },
+  });
+  const result = retrieveSectionEvidence(requirement, {
+    tenderMarkdown: `# 2 采购需求
+中标人应每月巡检不少于两次，故障响应不超过 30 分钟。
+
+# 8 投标文件格式
+## 8.1 售后服务方案
+请按格式填写售后服务方案。
+`,
+    tenderFormatMarkdown: `# 8 投标文件格式
+## 8.1 售后服务方案
+请按格式填写售后服务方案。
+`,
+    tenderKnowledgeMaterials: [
+      { id: 'tender::ops', title: '运维保障要求', content: '中标人应每月巡检不少于两次，故障响应不超过 30 分钟。' },
+    ],
+    knowledgeSelected: false,
+    knowledgeMaterials: [
+      { id: 'kb-extra', title: '巡检手册', content: '我方每日巡检两次，并在 15 分钟内应急响应。' },
+    ],
+  });
+  assert.equal(result.tenderKnowledgeQueried, true);
+  assert.ok(result.hits.some((hit) => hit.source === 'tender-knowledge' && hit.quote.includes('每月巡检不少于两次')));
+  assert.equal(result.knowledgeQueried, false);
+  assert.equal(result.hits.some((hit) => hit.source === 'knowledge'), false);
+  const sameQuoteCount = result.hits.filter((hit) => String(hit.quote).includes('每月巡检不少于两次')).length;
+  assert.equal(sameQuoteCount, 1);
+  const evidence = renderSectionEvidenceMarkdown(result);
+  assert.match(evidence, /招标要求/);
+  assert.match(evidence, /每月巡检不少于两次/);
+  assert.doesNotMatch(evidence, /15 分钟内应急响应/);
+  assert.match(evidence, /没有检索企业素材/);
+  assert.match(evidence, /已自动检索本项目招标文件知识库/);
+});
+
+test('选择企业知识库时与招标文件知识库的命中分源列出，且不把企业库自动带上', () => {
+  const requirement = deriveSectionFillRequirements({
+    item: { id: 's-service', title: '服务质量保障', description: '说明巡检和应急响应' },
+  });
+  const result = retrieveSectionEvidence(requirement, {
+    tenderMarkdown: '# 技术要求\n\n投标人应提供服务质量保障措施。\n',
+    tenderKnowledgeMaterials: [
+      { id: 'tender::req', title: '服务质量', content: '投标人应提供服务质量保障措施，故障响应不超过 30 分钟。' },
+    ],
+    knowledgeSelected: true,
+    knowledgeMaterials: [
+      { id: 'kb-extra', title: '巡检手册', content: '我方每日巡检两次，并在 15 分钟内应急响应。' },
+    ],
+  });
+  assert.equal(result.tenderKnowledgeQueried, true);
+  assert.equal(result.knowledgeQueried, true);
+  assert.ok(result.hits.some((hit) => hit.source === 'tender-knowledge' && hit.quote.includes('故障响应不超过 30 分钟')));
+  assert.ok(result.hits.some((hit) => hit.source === 'knowledge' && hit.quote.includes('15 分钟内应急响应')));
+  const evidence = renderSectionEvidenceMarkdown(result);
+  assert.match(evidence, /招标要求/);
+  assert.match(evidence, /企业素材/);
+  assert.match(evidence, /故障响应不超过 30 分钟/);
+  assert.match(evidence, /15 分钟内应急响应/);
 });

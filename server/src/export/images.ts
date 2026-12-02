@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { imageSize } from 'image-size';
+import { isKnowledgeImageSrc, parseKnowledgeImageUri, resolveKnowledgeImageFile } from './kbImages';
 
 export interface LoadedImage {
   buffer: Buffer;
@@ -33,6 +34,7 @@ export function describeImageSourceForLog(source: string): Record<string, unknow
   const value = String(source || '').trim();
   if (!value) return { kind: 'empty' };
   if (/^data:/i.test(value)) return { kind: 'data-url' };
+  if (/^kb-image:/i.test(value)) return { kind: 'kb-image' };
   try {
     const url = new URL(value);
     if (url.protocol === 'http:' || url.protocol === 'https:') {
@@ -54,9 +56,25 @@ export function normalizeImageForDocx(loaded: LoadedImage): LoadedImage {
   throw new Error('WebP 图片暂不支持导出（服务端未启用 sharp 转码）');
 }
 
-export async function loadImage(source: string, context: { baseDir?: string } = {}): Promise<LoadedImage | null> {
+export interface ImageLoadContext {
+  baseDir?: string;
+  knowledgeBaseRoot?: string;
+  documentImageDirs?: Map<string, string> | Record<string, string>;
+}
+
+export async function loadImage(source: string, context: ImageLoadContext = {}): Promise<LoadedImage | null> {
   const url = String(source || '').trim();
   if (!url) return null;
+
+  if (isKnowledgeImageSrc(url)) {
+    const parsed = parseKnowledgeImageUri(url);
+    const filePath = parsed ? resolveKnowledgeImageFile(parsed, {
+      knowledgeBaseRoot: context.knowledgeBaseRoot,
+      documentImageDirs: context.documentImageDirs,
+    }) : null;
+    if (!filePath) return null;
+    return { buffer: fs.readFileSync(filePath), type: imageTypeFromPath(filePath) };
+  }
 
   const dataUrlMatch = /^data:([^;,]+);base64,(.+)$/i.exec(url);
   if (dataUrlMatch) {
@@ -99,7 +117,7 @@ function delay(ms: number): Promise<void> {
 
 export async function loadImageWithRetry(
   source: string,
-  context: { baseDir?: string } = {},
+  context: ImageLoadContext = {},
   options: { retryAttempts?: number; retryDelayMs?: number; onRetry?: (attempt: number, error: unknown) => void } = {},
 ): Promise<LoadedImage | null> {
   const retryAttempts = Math.max(0, Number(options.retryAttempts ?? REMOTE_IMAGE_RETRY_ATTEMPTS) || 0);

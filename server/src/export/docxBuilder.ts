@@ -103,6 +103,8 @@ interface NumberingReferenceConfig {
 interface ExportContext {
   outlineDisplayIds?: Map<string, string>;
   baseDir?: string;
+  knowledgeBaseRoot?: string;
+  documentImageDirs?: Map<string, string> | Record<string, string>;
   onProgress?: (p: BuildProgress) => void;
   warnings: string[];
   stats: { leafCount: number; mermaidCount: number };
@@ -1011,7 +1013,7 @@ async function imageRunFromNode(node: ImageNode, context: ExportContext, options
   try {
     loaded = Object.prototype.hasOwnProperty.call(options, 'loadedImage')
       ? (options.loadedImage as LoadedImage | null)
-      : await loadImageWithRetry(node.url, { baseDir: context.baseDir }, options.loadRetry || {});
+      : await loadImageWithRetry(node.url, { baseDir: context.baseDir, knowledgeBaseRoot: context.knowledgeBaseRoot, documentImageDirs: context.documentImageDirs }, options.loadRetry || {});
   } catch (error) {
     const message = `图片无法导出：${imageLabel}，${compactText((error as Error).message || '下载失败', 120)}`;
     addWarning(context, message);

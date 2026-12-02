@@ -98,6 +98,10 @@ export type KnowledgeDocumentStatus = 'pending' | 'copying' | 'converting' | 'ex
 export interface KnowledgeFolder {
   id: string;
   name: string;
+  kind?: string;
+  project_id?: number | null;
+  project_name?: string;
+  project_code?: string;
   sort_order?: number;
   created_at: string;
   updated_at: string;
@@ -121,6 +125,9 @@ export interface KnowledgeDocument {
   created_at: string;
   updated_at: string;
   error?: string;
+  vector_index_status?: string;
+  vector_index_error?: string;
+  vector_indexed_count?: number;
 }
 
 export interface KnowledgeBaseIndex {

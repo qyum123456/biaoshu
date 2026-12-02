@@ -51,6 +51,10 @@ import { PrismaBidDocumentStorage } from '../../bid-document/prismaStorage';
 import { buildOutlineFromConfirmedBidDocument, getBidDocumentOutlineReadiness } from '../../bid-document/outlineAdapter';
 import { adaptBidAnalysisStructure } from '../../bid-document/extraction/bidAnalysisAdapter';
 import { buildOutlineFromFixedFormatHint, extractOfficialBidFormatHeadings, hasLockableOfficialFormat } from '../utils/outlineFormatLock';
+import { officialFormatTreeToHeadings, nonFormatMarkdownFromIndex } from '../../technical-plan/tenderBlockIndex';
+import { readTenderBlockIndexFile, resolveWorkspaceTenderMarkdownPath } from '../../technical-plan/tenderBlockIndexPersistence';
+import type { OfficialFormatTreeNode } from '../utils/tenderStructuredExtract';
+import { describeTenderKnowledgeSync, syncProjectTenderKnowledgeBase } from '../../knowledge-base/tenderProjectKnowledge';
 
 interface TechnicalPlanWorkspaceStore {
   loadTechnicalPlan(): Promise<Record<string, unknown>>;
@@ -270,7 +274,12 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
       logs = [...logs, '原始 Word 模板尚未完成结构确认，本次继续使用普通目录生成；导出时对未明确的格式和填写位置给出提示。'];
     }
   }
-  const officialHeadingCount = extractOfficialBidFormatHeadings(tenderMarkdownForOutline).length;
+  const storedExtract = (storedPlan as Record<string, unknown>).tenderStructuredExtract as { officialFormatTree?: OfficialFormatTreeNode[]; officialHeadingCount?: number; officialFormatSource?: string } | undefined;
+  const officialHeadingsFromExtract = officialFormatTreeToHeadings(storedExtract?.officialFormatTree);
+  if (storedExtract?.officialFormatTree?.length) {
+    logs = [...logs, `将确认招标文件解析已抽出的正式投标文件格式（来源：${storedExtract.officialFormatSource || '解析结果'}），并标注章节类型。`];
+  }
+  const officialHeadingCount = Math.max(officialHeadingsFromExtract.length, extractOfficialBidFormatHeadings(tenderMarkdownForOutline).length, Number(storedExtract?.officialHeadingCount || 0), storedExtract?.officialFormatTree?.length || 0);
   const lockableOfficialFormat = hasLockableOfficialFormat({
     officialHeadingCount,
     hintPartCount: fixedFormatContext.structureHint?.documentParts?.length || 0,
@@ -278,7 +287,7 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
   });
   // 目录只锁定解析完成的“投标文件格式”正式结构；已确认 Word 模板只用于导出套版，不能另长一棵目录。
   if (!isExpansionWorkflow && lockableOfficialFormat) {
-    const outline = { ...buildOutlineFromFixedFormatHint(fixedFormatContext.structureHint || { documentParts: [], attachments: [], globalRequirements: [], unresolvedItems: [] }, { tenderMarkdown: tenderMarkdownForOutline }), project_overview: overview };
+    const outline = { ...buildOutlineFromFixedFormatHint(fixedFormatContext.structureHint || { documentParts: [], attachments: [], globalRequirements: [], unresolvedItems: [] }, { tenderMarkdown: tenderMarkdownForOutline, officialHeadings: officialHeadingsFromExtract.length ? officialHeadingsFromExtract : undefined }), project_overview: overview };
     const lockedFromOfficialHeadings = officialHeadingCount > 0;
     if (confirmedBidDocument) {
       logs = [...logs, '已确认的原始 Word 模板将用于导出套版；目录仍按招标文件“投标文件格式”章节的正式条目锁定。'];
@@ -288,7 +297,23 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
       || (payload as Record<string, unknown>).outlineWordControlOptions
       || (storedPlan as Record<string, unknown>).outlineWordControlOptions,
     );
-    await persistOutline(workspaceStore, updateTask, { status: 'success', progress: 100, logs: [...logs, lockedFromOfficialHeadings ? '已按招标文件“投标文件格式”章节的正式条目锁定目录。' : '已按招标文件提取的固定投标文件格式锁定目录。'] }, {
+    let lockLogs = [...logs, lockedFromOfficialHeadings ? '已按招标文件“投标文件格式”章节的正式条目锁定目录。' : '已按招标文件提取的固定投标文件格式锁定目录。'];
+    try {
+      const tenderMarkdownAbs = resolveWorkspaceTenderMarkdownPath(ctx.projectId, storedPlan);
+      const existingIndex = tenderMarkdownAbs ? await readTenderBlockIndexFile(tenderMarkdownAbs) : null;
+      const remainingMarkdown = existingIndex?.officialFormat.locked ? nonFormatMarkdownFromIndex(existingIndex) : undefined;
+      const syncResult = await syncProjectTenderKnowledgeBase({
+        prisma: ctx.prisma,
+        projectId: ctx.projectId,
+        tenderMarkdown: tenderMarkdownForOutline,
+        tenderFileName: String((storedPlan as Record<string, unknown>).tenderFileName || (storedPlan as { tenderFile?: { fileName?: unknown } }).tenderFile?.fileName || ''),
+        ...(remainingMarkdown !== undefined ? { remainingMarkdown, excludedFormat: true } : {}),
+      });
+      lockLogs = [...lockLogs, describeTenderKnowledgeSync(syncResult)];
+    } catch (syncError) {
+      lockLogs = [...lockLogs, `本项目招标文件知识库未建成：${syncError instanceof Error ? syncError.message : String(syncError)}。`];
+    }
+    await persistOutline(workspaceStore, updateTask, { status: 'success', progress: 100, logs: lockLogs }, {
       outlineMode: 'format-locked',
       outlineExpansionMode: 'original-only',
       mirrorProcurement: false,

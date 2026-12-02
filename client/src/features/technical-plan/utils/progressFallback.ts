@@ -44,8 +44,27 @@ export function isActiveProgressStatus(status?: string): boolean {
   return status === 'running' || status === 'pausing';
 }
 
+export function isLockedAgainstRunningStatus(status?: string): boolean {
+  return status === 'paused' || status === 'success' || status === 'error';
+}
+
 export function hasRunningTechnicalPlanTask(state: TechnicalPlanState): boolean {
   return TECHNICAL_PLAN_TASK_FIELDS.some((field) => isActiveProgressStatus(state[field]?.status));
+}
+
+export function mergeIncomingBackgroundTask(
+  current?: BackgroundTaskState,
+  incoming?: BackgroundTaskState,
+): BackgroundTaskState | undefined {
+  if (!incoming) return current;
+  if (!current) return incoming;
+  if (isLockedAgainstRunningStatus(current.status) && incoming.status === 'running') {
+    return current;
+  }
+  if (current.status === 'pausing' && incoming.status === 'running') {
+    return { ...current, logs: incoming.logs || current.logs };
+  }
+  return incoming;
 }
 
 export function trimTaskLogs(task?: BackgroundTaskState): BackgroundTaskState | undefined {
@@ -76,12 +95,15 @@ function contentStatSnapshot(task?: BackgroundTaskState): { phase: string; words
 const CONTENT_PHASE_RANK: Record<string, number> = {
   planning: 1,
   restoring: 2,
-  generating: 3,
-  generation: 3,
-  'outline-expanding': 4,
-  expanding: 5,
-  'original-auditing': 6,
+  filling: 3,
+  writing: 4,
+  generating: 4,
+  generation: 4,
+  'outline-expanding': 5,
+  expanding: 6,
+  'original-auditing': 7,
   auditing: 7,
+  checking: 7,
   'table-cleaning': 8,
   'illustration-planning': 9,
   'illustration-generating': 10,
@@ -95,6 +117,7 @@ export function contentPhaseRank(phase?: string): number {
 export function isPolledTaskFresher(polled?: BackgroundTaskState, current?: BackgroundTaskState): boolean {
   if (!polled) return false;
   if (!current) return true;
+  if (isLockedAgainstRunningStatus(current.status) && polled.status === 'running') return false;
   const polledTs = timestampMs(polled.updated_at);
   const currentTs = timestampMs(current.updated_at);
   if (polledTs !== currentTs) return polledTs > currentTs;

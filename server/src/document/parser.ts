@@ -42,6 +42,12 @@ export function isLocallySupported(filePath: string): boolean {
   return LOCAL_SUPPORTED_SET.has(path.extname(filePath).toLowerCase());
 }
 
+export interface MineruArtifactSet {
+  zipBuffer?: Buffer;
+  layoutFiles: Array<{ name: string; entryName: string; json: unknown }>;
+  contentListFiles: Array<{ name: string; entryName: string; json: unknown }>;
+}
+
 export interface ParseDocumentResult {
   markdown: string;
   parserLabel: string;
@@ -49,6 +55,7 @@ export interface ParseDocumentResult {
   hash: string;
   fallbackToLocal: boolean;
   images?: Array<{ name: string; data: Buffer }>;
+  mineruArtifacts?: MineruArtifactSet;
 }
 
 // 多文件导入场景下带原始文件名的解析结果（multipart 收集层产出，各域 import 方法消费）。
@@ -126,8 +133,9 @@ async function parseLocally(
   return { markdown: stripLooseImages(raw), images };
 }
 
-export async function parseDocument(filePath: string, options: { keepImages?: boolean; preferMineru?: boolean } = {}): Promise<ParseDocumentResult> {
-  const keepImages = options.keepImages === true;
+export async function parseDocument(filePath: string, options: { keepImages?: boolean; preferMineru?: boolean; retainMineruArtifacts?: boolean } = {}): Promise<ParseDocumentResult> {
+  const retainMineruArtifacts = options.retainMineruArtifacts === true;
+  const keepImages = options.keepImages === true || retainMineruArtifacts;
   const ext = path.extname(filePath).toLowerCase();
   const settings = await currentFileParserSettings();
   const token = settings.mineruToken.trim();
@@ -144,6 +152,7 @@ export async function parseDocument(filePath: string, options: { keepImages?: bo
         formula: settings.formula,
         table: settings.table,
         language: settings.language,
+        retainZip: retainMineruArtifacts,
       });
       const markdown = keepImages ? stripLooseImages(parsed.markdown) : stripMarkdownImages(parsed.markdown);
       const { hash, chars } = await computeHashAndChars(markdown);
@@ -154,6 +163,9 @@ export async function parseDocument(filePath: string, options: { keepImages?: bo
         hash,
         fallbackToLocal: false,
         images: keepImages ? parsed.images : undefined,
+        mineruArtifacts: retainMineruArtifacts
+          ? { zipBuffer: parsed.zipBuffer, layoutFiles: parsed.layoutFiles || [], contentListFiles: parsed.contentListFiles || [] }
+          : undefined,
       };
     } catch (error) {
       if (!LOCAL_SUPPORTED_SET.has(ext)) throw error;

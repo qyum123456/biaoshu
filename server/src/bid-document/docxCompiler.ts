@@ -1,6 +1,25 @@
 import { createHash } from 'node:crypto';
 import AdmZip from 'adm-zip';
 import { Document, Packer, Paragraph } from 'docx';
+import {
+  isCoverOrFrontMatterTitle,
+  isStandaloneKnowledgeImageLine,
+  resolveKnowledgeImagesFromContent,
+  splitGeneratedTextAndKnowledgeImages,
+  stripKnowledgeImageMarkdown,
+  type KnowledgeImageResolveContext,
+} from '../export/kbImages';
+import {
+  appendXmlPreservingSectPr,
+  ensureDocumentDrawingNamespaces,
+  officialFillImagesFromResolved,
+  officialImageKey,
+  officialImageParagraphXml,
+  officialImageParagraphsXml,
+  registerOfficialImages,
+  type OfficialFillImage,
+  type RegisteredOfficialImage,
+} from './officialKnowledgeImages';
 
 export type DocxAnchorKind = 'paragraph' | 'table-cell';
 
@@ -25,6 +44,7 @@ export interface DocxTemplateAnchorCandidate extends DocxTemplateAnchor {
 export interface DocxTemplateFill {
   anchor: DocxTemplateAnchor;
   value: string;
+  images?: OfficialFillImage[];
 }
 
 export interface DocxTemplateScope {
@@ -249,12 +269,42 @@ function ensureEastAsiaFont(rPrXml: string): string {
   return rPrXml.replace(/<w:rPr\b([^>]*)>/, `<w:rPr$1><w:rFonts w:ascii="${ascii}" w:hAnsi="${ascii}" w:eastAsia="${ascii}"/>`);
 }
 
-function bestTypographyXml(xml: string, paragraph: XmlElement): { pPrXml: string; rPrXml: string } {
+function overlayPropertyXml(baseXml: string, overlayXml: string): string {
+  const base = String(baseXml || '').trim();
+  const overlay = String(overlayXml || '').trim();
+  if (!overlay) return base;
+  if (!base) return overlay;
+  const tag = overlay.match(/^<w:(rPr|pPr)\b/)?.[1] || base.match(/^<w:(rPr|pPr)\b/)?.[1];
+  if (!tag) return overlay || base;
+  const open = overlay.match(new RegExp(`^<w:${tag}\\b[^>]*>`))?.[0]
+    || base.match(new RegExp(`^<w:${tag}\\b[^>]*>`))?.[0]
+    || `<w:${tag}>`;
+  const strip = (value: string) => value
+    .replace(new RegExp(`^<w:${tag}\\b[^>]*>`), '')
+    .replace(new RegExp(`</w:${tag}>\\s*$`), '');
+  let inner = strip(base);
+  const overlayInner = strip(overlay);
+  const childRe = /<w:([A-Za-z0-9]+)\b(?:[^>]*?\/>|[^>]*>[\s\S]*?<\/w:\1>)/g;
+  for (const match of overlayInner.matchAll(childRe)) {
+    const name = match[1];
+    const piece = match[0];
+    const existing = new RegExp(`<w:${name}\\b(?:[^>]*?\\/>|[^>]*>[\\s\\S]*?<\\/w:${name}>)`);
+    if (existing.test(inner)) inner = inner.replace(existing, piece);
+    else inner += piece;
+  }
+  return `${open}${inner}</w:${tag}>`;
+}
+
+function isOfficialDisplayFont(value: string | undefined): boolean {
+  return /方正|小标宋|楷体|仿宋|华文行楷|华文中宋|黑体/u.test(String(value || ''));
+}
+
+function directTypographyXml(xml: string, paragraph: XmlElement): { pPrXml: string; rPrXml: string } {
   const pPrXml = paragraphPropertiesXml(xml, paragraph);
-  const pPrRpr = paragraph.children.find(child => child.name === 'w:pPr')?.children.find(child => child.name === 'w:rPr');
-  let bestRpr = pPrRpr ? xml.slice(pPrRpr.start, pPrRpr.end) : '';
+  const typographyRuns = descendants(paragraph, 'w:r');
+  let bestRpr = typographyRuns[0] ? runPropertiesXml(xml, typographyRuns[0]) : '';
   let bestScore = typographyScore(bestRpr, pPrXml);
-  for (const run of descendants(paragraph, 'w:r')) {
+  for (const run of typographyRuns) {
     const rPrXml = runPropertiesXml(xml, run);
     const score = typographyScore(rPrXml, pPrXml) + (textOf(xml, run).trim() ? 0.2 : 0);
     if (score > bestScore) {
@@ -262,16 +312,80 @@ function bestTypographyXml(xml: string, paragraph: XmlElement): { pPrXml: string
       bestRpr = rPrXml;
     }
   }
-  return { pPrXml, rPrXml: ensureEastAsiaFont(bestRpr) };
+  return { pPrXml, rPrXml: bestRpr };
+}
+
+function styleTypographyForParagraph(
+  pPrXml: string,
+  styles?: Array<{ styleId: string; rPrXml: string; pPrXml: string }>,
+): { styleId: string; rPrXml: string; pPrXml: string } | undefined {
+  const styleId = paragraphStyleId(pPrXml);
+  if (!styleId || !styles?.length) return undefined;
+  return styles.find((item) => item.styleId === styleId);
+}
+
+function bestTypographyXml(
+  xml: string,
+  paragraph: XmlElement,
+  styles?: Array<{ styleId: string; rPrXml: string; pPrXml: string }>,
+): { pPrXml: string; rPrXml: string } {
+  const direct = directTypographyXml(xml, paragraph);
+  const style = styleTypographyForParagraph(direct.pPrXml, styles);
+  if (!style) return direct;
+  return {
+    pPrXml: overlayPropertyXml(style.pPrXml, direct.pPrXml),
+    rPrXml: overlayPropertyXml(style.rPrXml, direct.rPrXml),
+  };
+}
+
+function preserveStructuralParagraphProperties(originalPprXml: string, nextPprXml: string): string {
+  const original = String(originalPprXml || '');
+  if (!original) return nextPprXml;
+  let next = String(nextPprXml || '').trim() || original;
+  if (!/<w:pPr\b/.test(next)) next = '<w:pPr></w:pPr>';
+  if (!next.endsWith('</w:pPr>')) next = `${next.replace(/\s*$/, '')}</w:pPr>`;
+  for (const tag of ['sectPr', 'pageBreakBefore', 'framePr', 'tabs']) {
+    const pattern = new RegExp(`<w:${tag}\\b[^>]*?/>|<w:${tag}\\b[\\s\\S]*?</w:${tag}>`);
+    const piece = original.match(pattern)?.[0];
+    if (!piece) continue;
+    if (pattern.test(next)) next = next.replace(pattern, piece);
+    else next = next.replace(/<\/w:pPr>\s*$/, `${piece}</w:pPr>`);
+  }
+  return next;
+}
+
+function lockOfficialTableFixedLayout(tableXml: string): string {
+  if (!/<w:gridCol\b[^>]*w:w="\d+"/.test(tableXml)) return tableXml;
+  if (/<w:tblLayout\b[^>]*w:type="fixed"/.test(tableXml)) return tableXml;
+  if (/<w:tblLayout\b/.test(tableXml)) {
+    return tableXml.replace(/<w:tblLayout\b[^>]*?\/>|<w:tblLayout\b[\s\S]*?<\/w:tblLayout>/, '<w:tblLayout w:type="fixed"/>');
+  }
+  if (!/<w:tblPr\b/.test(tableXml)) return tableXml;
+  return tableXml.replace(/<w:tblPr\b[^>]*>/, (open) => `${open}<w:tblLayout w:type="fixed"/>`);
+}
+
+function lockOfficialTableWidthsInXml(xml: string): string {
+  const { body } = bodyBlocks(xml);
+  const edits: TextEdit[] = [];
+  for (const table of descendants(body, 'w:tbl')) {
+    const current = xml.slice(table.start, table.end);
+    const next = lockOfficialTableFixedLayout(current);
+    if (next !== current) edits.push({ start: table.start, end: table.end, value: next });
+  }
+  if (!edits.length) return xml;
+  edits.sort((a, b) => b.start - a.start);
+  let output = xml;
+  for (const edit of edits) output = output.slice(0, edit.start) + edit.value + output.slice(edit.end);
+  return output;
 }
 
 function paragraphHasTypography(xml: string, paragraph: XmlElement): boolean {
   return typographyScore(bestTypographyXml(xml, paragraph).rPrXml) >= 4;
 }
 
-function isDisplayHeadingParagraph(xml: string, paragraph: XmlElement): boolean {
-  const pPrXml = paragraphPropertiesXml(xml, paragraph);
-  const { rPrXml } = bestTypographyXml(xml, paragraph);
+function isDisplayHeadingParagraph(xml: string, paragraph: XmlElement, styles?: Array<{ styleId: string; rPrXml: string; pPrXml: string }>): boolean {
+  const pPrXml = bestTypographyXml(xml, paragraph, styles).pPrXml || paragraphPropertiesXml(xml, paragraph);
+  const { rPrXml } = bestTypographyXml(xml, paragraph, styles);
   const jc = (pPrXml.match(/<w:jc\b[^>]*w:val="([^"]+)"/) || [])[1] || '';
   const size = Number((rPrXml.match(/<w:sz\b[^>]*w:val="(\d+)"/) || pPrXml.match(/<w:sz\b[^>]*w:val="(\d+)"/) || [])[1] || 0);
   const font = `${rPrXml}${pPrXml}`;
@@ -288,8 +402,8 @@ function isOutlineHeadingParagraph(xml: string, paragraph: XmlElement, headingSt
   return /^(?:Heading\d+|标题\d+)$/i.test(styleId);
 }
 
-function isStructuralOutlineHeading(xml: string, paragraph: XmlElement, headingStyleIds?: Set<string>): boolean {
-  return isOutlineHeadingParagraph(xml, paragraph, headingStyleIds) && !isDisplayHeadingParagraph(xml, paragraph);
+function isStructuralOutlineHeading(xml: string, paragraph: XmlElement, headingStyleIds?: Set<string>, styles?: Array<{ styleId: string; rPrXml: string; pPrXml: string }>): boolean {
+  return isOutlineHeadingParagraph(xml, paragraph, headingStyleIds) && !isDisplayHeadingParagraph(xml, paragraph, styles);
 }
 
 function isFormatSelfDraftInstruction(text: string): boolean {
@@ -332,7 +446,7 @@ function looksLikeOfficialSectionBoundary(xml: string, block: XmlElement, text: 
   return looksLikeNextSectionHeading(text, headingText);
 }
 
-function findOfficialSectionLayout(xml: string, blocks: XmlElement[], headingIndex: number, headingText: string): OfficialSectionLayout {
+function findOfficialSectionLayout(xml: string, blocks: XmlElement[], headingIndex: number, headingText: string, styles?: Array<{ styleId: string; rPrXml: string; pPrXml: string }>): OfficialSectionLayout {
   const leftoverIndexes: number[] = [];
   const instructionIndexes: number[] = [];
   const officialBodyTexts: string[] = [];
@@ -357,7 +471,7 @@ function findOfficialSectionLayout(xml: string, blocks: XmlElement[], headingInd
       continue;
     }
     const sameTitle = titlesEquivalent(text, headingText) || normalizeTemplateTitle(text) === normalizeTemplateTitle(headingText);
-    if (sameTitle && visualTitleIndex == null && (isDisplayHeadingParagraph(xml, block) || !isOutlineHeadingParagraph(xml, block))) {
+    if (sameTitle && visualTitleIndex == null && (isDisplayHeadingParagraph(xml, block, styles) || !isOutlineHeadingParagraph(xml, block))) {
       visualTitleIndex = index;
       bodyEndIndex = index;
       continue;
@@ -410,6 +524,7 @@ function pickTypographyParagraph(
   bodyBlockIndex: number,
   mode: 'replace' | 'after',
   headingStyleIds?: Set<string>,
+  styles?: Array<{ styleId: string; rPrXml: string; pPrXml: string }>,
 ): XmlElement {
   const candidates: XmlElement[] = [];
   if (mode === 'after') {
@@ -418,13 +533,13 @@ function pickTypographyParagraph(
       if (block.name === 'w:tbl') break;
       if (block.name !== 'w:p' || !isSimpleParagraph(block)) continue;
       if (!textOf(xml, block).trim() && !hasConcreteRunTypography(xml, block)) continue;
-      if (paragraphUsesHeadingStyle(xml, block, headingStyleIds) || isStructuralOutlineHeading(xml, block, headingStyleIds) || isDisplayHeadingParagraph(xml, block)) continue;
+      if (paragraphUsesHeadingStyle(xml, block, headingStyleIds, styles) || isStructuralOutlineHeading(xml, block, headingStyleIds, styles) || isDisplayHeadingParagraph(xml, block, styles)) continue;
       candidates.push(block);
       if (textOf(xml, block).trim()) break;
     }
-    if (!paragraphUsesHeadingStyle(xml, paragraph, headingStyleIds)
-      && !isStructuralOutlineHeading(xml, paragraph, headingStyleIds)
-      && !isDisplayHeadingParagraph(xml, paragraph)
+    if (!paragraphUsesHeadingStyle(xml, paragraph, headingStyleIds, styles)
+      && !isStructuralOutlineHeading(xml, paragraph, headingStyleIds, styles)
+      && !isDisplayHeadingParagraph(xml, paragraph, styles)
       && (isShortOfficialLabel(textOf(xml, paragraph)) || hasConcreteRunTypography(xml, paragraph) || !paragraphStyleId(paragraphPropertiesXml(xml, paragraph)))) {
       candidates.unshift(paragraph);
     }
@@ -433,7 +548,7 @@ function pickTypographyParagraph(
     if (!hasConcreteRunTypography(xml, paragraph)) {
       const previous = blocks[bodyBlockIndex - 1];
       if (previous?.name === 'w:p' && isSimpleParagraph(previous) && hasConcreteRunTypography(xml, previous)
-        && !paragraphUsesHeadingStyle(xml, previous, headingStyleIds)) {
+        && !paragraphUsesHeadingStyle(xml, previous, headingStyleIds, styles)) {
         candidates.unshift(previous);
       }
     }
@@ -475,17 +590,18 @@ function replaceParagraphTextInPlace(xml: string, paragraph: XmlElement, text: s
   return slice;
 }
 
-function paragraphXmlWithText(xml: string, paragraph: XmlElement, text: string, styleParagraph: XmlElement = paragraph, separateParagraphs = false, typographyPalette?: OfficialTypographyPalette): string {
+function paragraphXmlWithText(xml: string, paragraph: XmlElement, text: string, styleParagraph: XmlElement = paragraph, separateParagraphs = false, typographyPalette?: OfficialTypographyPalette, styles?: Array<{ styleId: string; rPrXml: string; pPrXml: string }>): string {
   if (typographyPalette) {
-    const applied = applyTypographyToParagraphXml(xml, paragraph, text, styleParagraph, separateParagraphs, typographyPalette);
+    const applied = applyTypographyToParagraphXml(xml, paragraph, text, styleParagraph, separateParagraphs, typographyPalette, styles);
     if (applied) return applied;
   }
   if (!separateParagraphs && styleParagraph === paragraph) {
     const inPlace = replaceParagraphTextInPlace(xml, paragraph, text);
     if (inPlace) return inPlace;
   }
-  const typography = bestTypographyXml(xml, styleParagraph);
-  const pPrXml = typography.pPrXml;
+  const typography = bestTypographyXml(xml, styleParagraph, styles);
+  const originalPpr = paragraphPropertiesXml(xml, paragraph);
+  const pPrXml = separateParagraphs ? typography.pPrXml : preserveStructuralParagraphProperties(originalPpr, typography.pPrXml);
   const runPropertiesXmlValue = typography.rPrXml;
   const closingTag = paragraph.selfClosing ? `</${paragraph.name}>` : xml.slice(paragraph.closeStart, paragraph.end);
   const lines = text.split('\n');
@@ -494,6 +610,8 @@ function paragraphXmlWithText(xml: string, paragraph: XmlElement, text: string, 
     return `${openTag(xml, paragraph)}${pPrXml}${run}${closingTag}`;
   };
   if (separateParagraphs) return lines.map(renderLine).join('');
+  const inPlace = replaceParagraphTextInPlace(xml, paragraph, text);
+  if (inPlace && descendants(paragraph, 'w:sectPr').length) return inPlace;
   const runs = lines.map((line, index) => {
     const breakXml = index ? '<w:br/>' : '';
     return `<w:r>${runPropertiesXmlValue}${breakXml}<w:t xml:space="preserve">${encodeXml(line)}</w:t></w:r>`;
@@ -516,6 +634,8 @@ const FIELD_COMMENTARY_PATTERN = /本编号|本名称|严格依照|依照招标|
 
 export function canonicalTemplateTitle(value: string): string {
   let text = normalizeTemplateTitle(value);
+  // Require the trailing number so a standalone title such as「技术评审相关附件」is kept.
+  text = text.replace(/^(?:[\u4e00-\u9fff]{1,12}相关附件)(?:格式)?[0-9一二三四五六七八九十百千万零〇]+/u, '');
   text = text.replace(/^(?:附件|附表|附录)(?:格式)?[0-9一二三四五六七八九十百千万零〇]*/u, '');
   text = text.replace(/基本情况/gu, '基本信息');
   const strippedFormat = text.replace(/(?:格式|样本|模板)$/u, '');
@@ -527,6 +647,23 @@ export function titlesEquivalent(left: string, right: string): boolean {
   const a = canonicalTemplateTitle(left);
   const b = canonicalTemplateTitle(right);
   return Boolean(a && b && a === b);
+}
+
+function titleKeyInSet(title: string, titles: Iterable<string> | undefined): boolean {
+  const wanted = normalizeTemplateTitle(title);
+  const canon = canonicalTemplateTitle(title);
+  for (const candidate of titles || []) {
+    const current = String(candidate || '');
+    if (!current) continue;
+    if (normalizeTemplateTitle(current) === wanted) return true;
+    if (canon && titlesEquivalent(current, title)) return true;
+  }
+  return false;
+}
+
+export function isAllowedOfficialTitle(title: string, allowed?: Set<string>, fixed?: Set<string>): boolean {
+  if (!allowed) return true;
+  return titleKeyInSet(title, allowed) || titleKeyInSet(title, fixed);
 }
 
 /** Match common aliases used for the official bid-file-format section. */
@@ -662,8 +799,8 @@ function headingStyleIdsFromPalette(palette: OfficialTypographyPalette): Set<str
   return new Set(palette.headings.map((item) => item.styleId).filter((item): item is string => Boolean(item)));
 }
 
-function paragraphUsesHeadingStyle(xml: string, paragraph: XmlElement, headingStyleIds?: Set<string>): boolean {
-  if (isDisplayHeadingParagraph(xml, paragraph)) return true;
+function paragraphUsesHeadingStyle(xml: string, paragraph: XmlElement, headingStyleIds?: Set<string>, styles?: Array<{ styleId: string; rPrXml: string; pPrXml: string }>): boolean {
+  if (isDisplayHeadingParagraph(xml, paragraph, styles)) return true;
   const styleId = paragraphStyleId(paragraphPropertiesXml(xml, paragraph));
   return Boolean(styleId && headingStyleIds?.has(styleId));
 }
@@ -864,7 +1001,7 @@ export function extractOfficialTypographyPalette(
   const start = Math.max(0, startBlockIndex);
 
   const collectParagraph = (paragraph: XmlElement, inTable: boolean, tableRowIndex = 0, tableHeader = false) => {
-    const typography = bestTypographyXml(xml, paragraph);
+    const typography = bestTypographyXml(xml, paragraph, styles);
     const typo = runTypographyFromXml(typography.rPrXml, typography.pPrXml, fallback);
     const layout = layoutFromPpr(typography.pPrXml);
     const text = textOf(xml, paragraph).trim();
@@ -875,7 +1012,7 @@ export function extractOfficialTypographyPalette(
       else tableDataRuns.push(typo);
       return;
     }
-    const display = isDisplayHeadingParagraph(xml, paragraph) || (layout.jc === 'center' && (typo?.size || 0) >= 28);
+    const display = isDisplayHeadingParagraph(xml, paragraph, styles) || isOfficialDisplayFont(typo?.eastAsia || typo?.ascii) || (layout.jc === 'center' && (typo?.size || 0) >= 28);
     if (style?.headingLevel || display) {
       if (typo) headingSamples.push({ typo, layout, styleId, level: style?.headingLevel });
       return;
@@ -1030,9 +1167,9 @@ function paragraphTypographyRole(
   xml: string,
   paragraph: XmlElement,
   palette: OfficialTypographyPalette,
-  options?: { inTable?: boolean; tableHeader?: boolean; insertAfter?: boolean; sourceText?: string },
+  options?: { inTable?: boolean; tableHeader?: boolean; insertAfter?: boolean; sourceText?: string; styles?: Array<{ styleId: string; rPrXml: string; pPrXml: string }> },
 ): { role: OfficialTypographyRole; typography: OfficialRunTypography; layout?: OfficialParagraphLayout; lockLayout?: boolean } {
-  const current = bestTypographyXml(xml, paragraph);
+  const current = bestTypographyXml(xml, paragraph, options?.styles);
   const typo = runTypographyFromXml(current.rPrXml, current.pPrXml, palette.body);
   const layout = layoutFromPpr(current.pPrXml);
   const text = (options?.sourceText ?? textOf(xml, paragraph)).trim();
@@ -1046,7 +1183,7 @@ function paragraphTypographyRole(
   if (specialFont && typo && typo.size && typographyFontName(current.rPrXml).eastAsia) {
     return { role: 'special', typography: typo, layout };
   }
-  const display = isDisplayHeadingParagraph(xml, paragraph) || (layout.jc === 'center' && (typo?.size || 0) >= 28);
+  const display = isDisplayHeadingParagraph(xml, paragraph, options?.styles) || isOfficialDisplayFont(typo?.eastAsia || typo?.ascii) || (layout.jc === 'center' && (typo?.size || 0) >= 28);
   const headingStyle = Boolean(heading && styleId && heading.styleId === styleId);
   if (isStructuralOutlineHeading(xml, paragraph) && !options?.insertAfter) {
     // Keep official outline headings as structure; do not lock them to body 宋体 12pt.
@@ -1057,6 +1194,9 @@ function paragraphTypographyRole(
   }
   if (isShortOfficialLabel(text) || (typo && typo.eastAsia !== palette.body.eastAsia && typo.size >= 28 && typo.size !== palette.body.size && text.length <= 40)) {
     return { role: 'field', typography: typo || palette.body, layout };
+  }
+  if (isOfficialDisplayFont(typo?.eastAsia || typo?.ascii) && !options?.insertAfter) {
+    return { role: 'special', typography: typo || palette.body, layout };
   }
   const lockLayout = Boolean(options?.insertAfter && (display || headingStyle || !layout.ind && !layout.spacing));
   return {
@@ -1074,6 +1214,7 @@ function applyTypographyToParagraphXml(
   styleParagraph: XmlElement,
   separateParagraphs: boolean,
   palette?: OfficialTypographyPalette,
+  styles?: Array<{ styleId: string; rPrXml: string; pPrXml: string }>,
 ): string {
   if (!palette) {
     return '';
@@ -1081,8 +1222,9 @@ function applyTypographyToParagraphXml(
   const roleInfo = paragraphTypographyRole(xml, styleParagraph, palette, {
     insertAfter: separateParagraphs,
     sourceText: textOf(xml, styleParagraph),
+    styles,
   });
-  const typography = bestTypographyXml(xml, styleParagraph);
+  const typography = bestTypographyXml(xml, styleParagraph, styles);
   let rPrXml = mergeRunProperties(typography.rPrXml, roleInfo.typography, roleInfo.role === 'body' || roleInfo.lockLayout ? 'lock' : 'complete');
   rPrXml = ensureEastAsiaFont(rPrXml);
   let pPrXml = typography.pPrXml;
@@ -1094,6 +1236,13 @@ function applyTypographyToParagraphXml(
     pPrXml = sanitizeBodyParagraphProperties(pPrXml, palette);
   } else if (roleInfo.role === 'body' && roleInfo.lockLayout && roleInfo.layout && Object.keys(roleInfo.layout).length) {
     pPrXml = officialParagraphPropertiesXml(roleInfo.layout, typography.pPrXml);
+  }
+  if (!separateParagraphs) {
+    pPrXml = preserveStructuralParagraphProperties(paragraphPropertiesXml(xml, paragraph), pPrXml);
+  }
+  if (!separateParagraphs && descendants(paragraph, 'w:sectPr').length) {
+    const inPlace = replaceParagraphTextInPlace(xml, paragraph, text);
+    if (inPlace) return completeParagraphRunTypography(inPlace, rPrXml);
   }
   if (!separateParagraphs && styleParagraph === paragraph && !roleInfo.lockLayout && roleInfo.role !== 'body') {
     const inPlace = replaceParagraphTextInPlace(xml, paragraph, text);
@@ -1148,16 +1297,17 @@ function applyOfficialTypographyToXml(
   startBlockIndex: number,
   endBlockIndex: number,
   palette: OfficialTypographyPalette,
+  styles?: Array<{ styleId: string; rPrXml: string; pPrXml: string }>,
 ): string {
   const edits: TextEdit[] = [];
   const start = Math.max(0, startBlockIndex);
   const end = Math.min(blocks.length - 1, endBlockIndex);
   const visitParagraph = (paragraph: XmlElement, inTable: boolean, tableHeader: boolean) => {
     if (!isSimpleParagraph(paragraph) && !inTable) return;
-    if (!inTable && isStructuralOutlineHeading(xml, paragraph, headingStyleIdsFromPalette(palette))) return;
-    const roleInfo = paragraphTypographyRole(xml, paragraph, palette, { inTable, tableHeader });
+    if (!inTable && isStructuralOutlineHeading(xml, paragraph, headingStyleIdsFromPalette(palette), styles)) return;
+    const roleInfo = paragraphTypographyRole(xml, paragraph, palette, { inTable, tableHeader, styles });
     if (roleInfo.role === 'special') return;
-    const typography = bestTypographyXml(xml, paragraph);
+    const typography = bestTypographyXml(xml, paragraph, styles);
     const rPrXml = mergeRunProperties(
       typography.rPrXml,
       roleInfo.typography,
@@ -1167,6 +1317,10 @@ function applyOfficialTypographyToXml(
     for (const run of runs) {
       const existing = runPropertiesXml(xml, run);
       const fonts = typographyFontName(existing);
+      const effectiveFont = cjkFontFrom(existing) || typographyFontName(typography.rPrXml).eastAsia || typographyFontName(typography.rPrXml).ascii;
+      const runHasDirectFont = Boolean(cjkFontFrom(existing) || fonts.ascii || fonts.hAnsi);
+      if (!inTable && !runHasDirectFont && isOfficialDisplayFont(effectiveFont)) continue;
+      if (isOfficialDisplayFont(cjkFontFrom(existing) || fonts.eastAsia) && roleInfo.role !== 'body') continue;
       const size = typographySize(existing);
       const needs = !existing || !fonts.eastAsia || !size || isWesternDefaultFont(fonts.ascii) || isWesternDefaultFont(fonts.hAnsi)
         || (roleInfo.role === 'body' && cjkFontFrom(existing) && cjkFontFrom(existing) !== roleInfo.typography.eastAsia && isWesternDefaultFont(fonts.ascii || 'Garamond'));
@@ -1309,7 +1463,7 @@ function isCommentaryProse(value: string): boolean {
 
 /** Keep only the official short fact; drop generated commentary that may follow it. */
 export function extractBareFact(label: string, raw: string): string | undefined {
-  const text = String(raw || '').replace(/\r\n?/g, '\n').trim();
+  const text = stripKnowledgeImageMarkdown(String(raw || '').replace(/\r\n?/g, '\n')).trim();
   if (!text) return undefined;
   const lines = text.split('\n').map((line) => line.trim()).filter(Boolean);
   if (!lines.length) return undefined;
@@ -2273,7 +2427,9 @@ export function applyOfficialSlotPatches(buffer: Buffer, options: { fixedFieldVa
   const zip = new AdmZip(inserted.buffer);
   let xml = documentXml(zip);
   const painted = bodyBlocks(xml);
-  xml = applyOfficialTypographyToXml(xml, painted.blocks, 0, painted.blocks.length - 1, typography);
+  const stylesXml = zip.getEntry('word/styles.xml')?.getData().toString('utf8');
+  xml = applyOfficialTypographyToXml(xml, painted.blocks, 0, painted.blocks.length - 1, typography, parseDocumentStyles(stylesXml));
+  xml = lockOfficialTableWidthsInXml(xml);
   zip.updateFile('word/document.xml', Buffer.from(xml, 'utf8'));
   return { buffer: zip.toBuffer(), patchedInlineCount: fills.length, filledIndexRowCount: tables.filledRowCount };
 }
@@ -2314,16 +2470,56 @@ export function detectFormatScopeCandidates(evidenceText: string): FormatScopeCa
   return [...result.values()];
 }
 
-function flattenAutoOutline(items: unknown, output: Array<{ title: string; content: string }>): void {
-  if (!Array.isArray(items)) return;
+interface AutoOutlineFillItem {
+  title: string;
+  content: string;
+  hiddenFromOutline?: boolean;
+}
+
+function autoOutlineTitleKey(title: string): string {
+  return canonicalTemplateTitle(title) || normalizeTemplateTitle(title);
+}
+
+function collectAutoOutlineItems(items: unknown, output: AutoOutlineFillItem[] = []): AutoOutlineFillItem[] {
+  if (!Array.isArray(items)) return output;
   for (const raw of items) {
     if (!raw || typeof raw !== 'object') continue;
     const item = raw as Record<string, unknown>;
     const title = String(item.title || '').trim();
     const content = String(item.content || '').trim();
-    if (title && content) output.push({ title, content });
-    flattenAutoOutline(item.children, output);
+    if (title && content) {
+      output.push({
+        title,
+        content,
+        hiddenFromOutline: item.hiddenFromOutline === true,
+      });
+    }
+    collectAutoOutlineItems(item.children, output);
   }
+  return output;
+}
+
+function uniqueAutoOutlineItems(items: AutoOutlineFillItem[]): AutoOutlineFillItem[] {
+  const selected = new Map<string, AutoOutlineFillItem>();
+  for (const item of items) {
+    const key = autoOutlineTitleKey(item.title);
+    if (!key) continue;
+    const existing = selected.get(key);
+    if (!existing) {
+      selected.set(key, item);
+      continue;
+    }
+    // Official Word usually has one heading per title. A hidden fill field and a
+    // visible generated chapter often share that title; keep the visible body.
+    if (existing.hiddenFromOutline && !item.hiddenFromOutline) {
+      selected.set(key, item);
+    }
+  }
+  return [...selected.values()];
+}
+
+function flattenAutoOutline(items: unknown, output: AutoOutlineFillItem[]): void {
+  output.push(...uniqueAutoOutlineItems(collectAutoOutlineItems(items)));
 }
 
 function normalizeFieldLabel(value: string): string {
@@ -2551,12 +2747,17 @@ function sanitizeBrokenOfficialDateText(value: string): string {
     .replace(/【待补充：年】\s*年\s*【待补充：月】\s*月\s*【待补充：日】\s*日/gu, '××年××月××日');
 }
 
-function normalizeGeneratedText(value: string): string {
+function normalizeGeneratedText(value: string, options: { keepKnowledgeImages?: boolean } = {}): string {
   const prepared = String(value || '').replace(/\r\n?/g, '\n');
-  const stripped = stripGeneratedTablesFromText(prepared);
+  const strippedSource = options.keepKnowledgeImages ? prepared : stripKnowledgeImageMarkdown(prepared);
+  const stripped = stripGeneratedTablesFromText(strippedSource);
   const lines = stripped.split('\n');
   const cleaned: string[] = [];
   for (const raw of lines) {
+    if (options.keepKnowledgeImages && isStandaloneKnowledgeImageLine(raw)) {
+      cleaned.push(raw.trim());
+      continue;
+    }
     let line = raw
       .replace(/^\s{0,3}#{1,6}\s+/u, '')
       .replace(/\*\*(.*?)\*\*/gu, '$1')
@@ -2831,7 +3032,7 @@ export function resolveFormatScopeRange(source: Buffer, formatHeadings?: FormatS
  * package (headers, footers, tables, images, sections and relationships) is
  * otherwise retained byte-for-byte.
  */
-export function compileAutoDocxTemplate(source: Buffer, outline: unknown, options: { allowedTitles?: Set<string>; fixedTitles?: Set<string>; formatHeadings?: FormatScopeCandidate[]; fixedFieldValues?: FixedFieldValueMap; fixedTableSources?: FixedTableSource[]; indexTableSources?: FixedTableSource[]; instructionalFills?: OfficialInstructionalFill[] } = {}): AutoDocxCompileResult {
+export function compileAutoDocxTemplate(source: Buffer, outline: unknown, options: { allowedTitles?: Set<string>; fixedTitles?: Set<string>; formatHeadings?: FormatScopeCandidate[]; fixedFieldValues?: FixedFieldValueMap; fixedTableSources?: FixedTableSource[]; indexTableSources?: FixedTableSource[]; instructionalFills?: OfficialInstructionalFill[]; knowledgeImageContext?: KnowledgeImageResolveContext } = {}): AutoDocxCompileResult {
   const inspection = inspectDocxTemplate(source);
   const sourceZip = new AdmZip(source);
   const templateXml = documentXml(sourceZip);
@@ -2866,6 +3067,7 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
   const fixedTitles = options.fixedTitles || new Set<string>();
   const unmatchedFixedTitles = [...fixedTitles].filter(title => !fixedAnchors.has(title));
   const usedAnchors = new Set<string>();
+  const placedTitleKeys = new Set<string>();
   const fills: DocxTemplateFill[] = [];
   const unmatchedTitles: string[] = [];
   const items: Array<{ title: string; content: string }> = [];
@@ -2875,8 +3077,28 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
     generatedTableSources.push(...parseGeneratedTableSources(item.content, item.title));
   }
 
+  const officialImagesForItem = (item: { title: string; content: string }): OfficialFillImage[] => {
+    if (isShortOfficialLabel(item.title) || isCoverOrFrontMatterTitle(item.title)) return [];
+    return officialFillImagesFromResolved(resolveKnowledgeImagesFromContent(item.content, options.knowledgeImageContext));
+  };
+
+  const generatedBodyFill = (anchor: DocxTemplateAnchor, body: string, item: { title: string; content: string }): DocxTemplateFill => {
+    const images = officialImagesForItem(item);
+    return { anchor, value: body, images: images.length ? images : undefined };
+  };
+
   const markUsed = (...anchors: Array<{ id: string } | undefined>) => {
     for (const anchor of anchors) if (anchor) usedAnchors.add(anchor.id);
+  };
+
+  const markTitlePlaced = (title: string) => {
+    const key = autoOutlineTitleKey(title);
+    if (key) placedTitleKeys.add(key);
+  };
+
+  const titleAlreadyPlaced = (title: string): boolean => {
+    const key = autoOutlineTitleKey(title);
+    return Boolean(key && placedTitleKeys.has(key));
   };
 
   const findHeading = (title: string): DocxTemplateAnchorCandidate | undefined => {
@@ -2922,16 +3144,17 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
   for (const item of items) {
     const wanted = normalizeTemplateTitle(item.title);
     if (!wanted) continue;
-    if (options.allowedTitles && !options.allowedTitles.has(wanted) && !fixedTitles.has(wanted)) {
+    if (options.allowedTitles && !isAllowedOfficialTitle(item.title, options.allowedTitles, fixedTitles)) {
       unmatchedTitles.push(item.title);
       continue;
     }
     const heading = findHeading(item.title);
     if (!heading) {
+      if (titleAlreadyPlaced(item.title)) continue;
       if (!isShortOfficialLabel(item.title)) unmatchedTitles.push(item.title);
       continue;
     }
-    const officialLayout = findOfficialSectionLayout(templateXml, templateBlocks, heading.bodyBlockIndex, heading.text || item.title);
+    const officialLayout = findOfficialSectionLayout(templateXml, templateBlocks, heading.bodyBlockIndex, heading.text || item.title, parseDocumentStyles(stylesXml));
     const visualTitle = officialLayout.visualTitleIndex != null
       ? paragraphs.find((anchor) => anchor.bodyBlockIndex === officialLayout.visualTitleIndex)
       : undefined;
@@ -2967,18 +3190,21 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
     const indexLike = looksLikeIndexTableContent(item.content);
     const stripped = stripGeneratedTablesFromText(item.content);
     const proseSource = indexLike ? stripIndexTableDumpLines(stripped) : stripped;
-    const prose = normalizeGeneratedText(proseSource);
+    const prose = normalizeGeneratedText(proseSource, { keepKnowledgeImages: true });
 
     const placeGeneratedAfterOfficialTitle = (value: string) => {
-      const body = value || normalizeGeneratedText(item.content);
-      if (!body) {
+      const body = value || normalizeGeneratedText(item.content, { keepKnowledgeImages: true });
+      const images = officialImagesForItem(item);
+      if (!body && !images.length) {
         markUsed(heading, visualTitle, ...leftoverAnchors);
+        markTitlePlaced(item.title);
         return true;
       }
       const leftover = leftoverAnchors.find((anchor) => !usedAnchors.has(anchor.id));
       if (leftover) {
         markUsed(heading, visualTitle, leftover, ...leftoverAnchors);
-        fills.push({ anchor: { ...leftover, mode: 'replace', allowNonBlank: true, expectedText: leftover.text }, value: body });
+        fills.push(generatedBodyFill({ ...leftover, mode: 'replace', allowNonBlank: true, expectedText: leftover.text }, body, item));
+        markTitlePlaced(item.title);
         return true;
       }
       const insertionAnchor = visualTitle || heading;
@@ -2987,12 +3213,14 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
         && !String(anchor.text || '').trim());
       if (blankAfterTitle) {
         markUsed(heading, visualTitle, blankAfterTitle);
-        fills.push({ anchor: blankAfterTitle, value: body });
+        fills.push(generatedBodyFill(blankAfterTitle, body, item));
+        markTitlePlaced(item.title);
         return true;
       }
       if (insertionAnchor.canInsertAfter && !usedAnchors.has(insertionAnchor.id)) {
         markUsed(heading, visualTitle, insertionAnchor);
-        fills.push({ anchor: { ...insertionAnchor, mode: 'after' as const }, value: body });
+        fills.push(generatedBodyFill({ ...insertionAnchor, mode: 'after' as const }, body, item));
+        markTitlePlaced(item.title);
         return true;
       }
       return false;
@@ -3017,13 +3245,14 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
     }
 
     if (officialLayout.kind === 'self-draft' || officialLayout.kind === 'empty') {
-      if (placeGeneratedAfterOfficialTitle(prose || normalizeGeneratedText(item.content))) continue;
+      if (placeGeneratedAfterOfficialTitle(prose || normalizeGeneratedText(item.content, { keepKnowledgeImages: true }))) continue;
+      if (titleAlreadyPlaced(item.title)) continue;
       unmatchedTitles.push(item.title);
       continue;
     }
 
     if (officialLayout.kind === 'instructions') {
-      const body = prose || normalizeGeneratedText(item.content);
+      const body = prose || normalizeGeneratedText(item.content, { keepKnowledgeImages: true });
       if (!body || generatedProseDuplicatesOfficial(body, officialLayout.officialBodyTexts)) {
         markUsed(heading, visualTitle, ...instructionAnchors);
         continue;
@@ -3031,7 +3260,7 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
       const lastInstruction = [...instructionAnchors].reverse().find((anchor) => anchor.canInsertAfter && !usedAnchors.has(anchor.id));
       if (lastInstruction) {
         markUsed(heading, visualTitle, lastInstruction, ...instructionAnchors);
-        fills.push({ anchor: { ...lastInstruction, mode: 'after' as const }, value: body });
+        fills.push(generatedBodyFill({ ...lastInstruction, mode: 'after' as const }, body, item));
         continue;
       }
       if (placeGeneratedAfterOfficialTitle(body)) continue;
@@ -3047,14 +3276,17 @@ export function compileAutoDocxTemplate(source: Buffer, outline: unknown, option
       && !String(anchor.text || '').trim());
     if (blank) {
       markUsed(heading, visualTitle, blank);
-      fills.push({ anchor: blank, value: prose || normalizeGeneratedText(item.content) });
+      fills.push(generatedBodyFill(blank, prose || normalizeGeneratedText(item.content, { keepKnowledgeImages: true }), item));
+      markTitlePlaced(item.title);
       continue;
     }
     if (titleAnchor.canInsertAfter && !usedAnchors.has(titleAnchor.id)) {
       markUsed(heading, visualTitle, titleAnchor);
-      fills.push({ anchor: { ...titleAnchor, mode: 'after' as const }, value: prose || normalizeGeneratedText(item.content) });
+      fills.push(generatedBodyFill({ ...titleAnchor, mode: 'after' as const }, prose || normalizeGeneratedText(item.content, { keepKnowledgeImages: true }), item));
+      markTitlePlaced(item.title);
       continue;
     }
+    if (titleAlreadyPlaced(item.title)) continue;
     unmatchedTitles.push(item.title);
   }
 
@@ -3159,6 +3391,60 @@ export interface CompileAnchoredDocxOptions {
   typography?: OfficialTypographyPalette;
 }
 
+
+function lookupRegisteredOfficialImage(
+  registered: RegisteredOfficialImage[],
+  segment: { documentId: string; fileName: string },
+): RegisteredOfficialImage | undefined {
+  const key = officialImageKey({ documentId: segment.documentId, fileName: segment.fileName });
+  return registered.find((image) => officialImageKey(image) === key)
+    || registered.find((image) => image.fileName === segment.fileName);
+}
+
+function officialGeneratedBodyXml(
+  xml: string,
+  paragraph: XmlElement,
+  text: string,
+  styleParagraph: XmlElement,
+  separateParagraphs: boolean,
+  typographyPalette: OfficialTypographyPalette | undefined,
+  typographyStyles: Array<{ styleId: string; rPrXml: string; pPrXml: string }> | undefined,
+  registeredImages: RegisteredOfficialImage[],
+): string {
+  const segments = splitGeneratedTextAndKnowledgeImages(text);
+  const used = new Set<RegisteredOfficialImage>();
+  const parts: string[] = [];
+  const pushText = (value: string, alreadyEmitted: boolean) => {
+    if (!String(value || '').trim()) return;
+    parts.push(paragraphXmlWithText(
+      xml,
+      paragraph,
+      value,
+      styleParagraph,
+      separateParagraphs || alreadyEmitted,
+      typographyPalette,
+      typographyStyles,
+    ));
+  };
+  if (!segments.some((segment) => segment.kind === 'image')) {
+    pushText(String(text || ''), false);
+    const leftover = officialImageParagraphsXml(registeredImages);
+    return appendXmlPreservingSectPr(parts.join(''), leftover);
+  }
+  for (const segment of segments) {
+    if (segment.kind === 'text') {
+      pushText(segment.text, parts.length > 0);
+      continue;
+    }
+    const image = lookupRegisteredOfficialImage(registeredImages, segment);
+    if (!image) continue;
+    used.add(image);
+    parts.push(officialImageParagraphXml(image));
+  }
+  const leftover = registeredImages.filter((image) => !used.has(image));
+  return appendXmlPreservingSectPr(parts.join(''), officialImageParagraphsXml(leftover));
+}
+
 export function compileAnchoredDocx(
   source: Buffer,
   fills: DocxTemplateFill[],
@@ -3172,11 +3458,28 @@ export function compileAnchoredDocx(
   const used = new Set<string>();
   const edits: TextEdit[] = [];
   const typographyPalette = options?.typography || extractOfficialTypographyPaletteFromDocx(source, scope?.startBlockIndex);
+  const typographyStyles = parseDocumentStyles(zip.getEntry('word/styles.xml')?.getData().toString('utf8'));
+
+  const imagesByFill = new Map<DocxTemplateFill, ReturnType<typeof registerOfficialImages>>();
+  const imagesToRegister: OfficialFillImage[] = [];
+  for (const fill of fills) {
+    if (fill.anchor.kind !== 'paragraph' || !fill.images?.length) continue;
+    imagesToRegister.push(...fill.images);
+  }
+  const registeredImages = registerOfficialImages(zip, imagesToRegister);
+  let registeredOffset = 0;
+  for (const fill of fills) {
+    if (fill.anchor.kind !== 'paragraph' || !fill.images?.length) continue;
+    const count = fill.images.length;
+    imagesByFill.set(fill, registeredImages.slice(registeredOffset, registeredOffset + count));
+    registeredOffset += count;
+  }
 
   for (const fill of fills) {
     const { anchor, value } = fill;
+    const fillImages = anchor.kind === 'paragraph' ? (imagesByFill.get(fill) || []) : [];
     if (anchor.sourceFileHash !== hash) throw new Error(`Template hash does not match anchor ${anchor.id}`);
-    if (!String(value || '').trim() && !options?.allowEmptyValue) throw new Error(`Fill value is empty for anchor ${anchor.id}`);
+    if (!String(value || '').trim() && !fillImages.length && !options?.allowEmptyValue) throw new Error(`Fill value is empty for anchor ${anchor.id}`);
     if (used.has(anchor.id)) throw new Error(`Template anchor is assigned more than once: ${anchor.id}`);
     const resolved = resolveAnchor(xml, anchor);
     if (resolved.currentText !== anchor.expectedText) throw new Error(`Template anchor content changed since review: ${anchor.id}`);
@@ -3198,19 +3501,38 @@ export function compileAnchoredDocx(
       resolved.bodyBlockIndex,
       mode === 'after' ? 'after' : 'replace',
       headingStyleIdsFromPalette(typographyPalette),
+      typographyStyles,
     );
-    if (mode === 'after') {
-      edits.push({ start: resolved.element.end, end: resolved.element.end, value: paragraphXmlWithText(xml, resolved.paragraph, value, typographyParagraph, true, typographyPalette) });
-    } else {
+    if (anchor.kind !== 'paragraph') {
+      const cellText = stripKnowledgeImageMarkdown(String(value || ''));
+      const cellXml = String(cellText || '').trim()
+        ? paragraphXmlWithText(xml, resolved.paragraph, cellText, typographyParagraph, false, typographyPalette, typographyStyles)
+        : xml.slice(resolved.paragraph.start, resolved.paragraph.end);
       edits.push({
         start: resolved.element.start,
         end: resolved.element.end,
-        value: anchor.kind === 'paragraph'
-          ? paragraphXmlWithText(xml, resolved.paragraph, value, typographyParagraph, false, typographyPalette)
-          : xml.slice(resolved.element.start, resolved.paragraph.start)
-            + paragraphXmlWithText(xml, resolved.paragraph, value, typographyParagraph, false, typographyPalette)
-            + xml.slice(resolved.paragraph.end, resolved.element.end),
+        value: xml.slice(resolved.element.start, resolved.paragraph.start) + cellXml + xml.slice(resolved.paragraph.end, resolved.element.end),
       });
+    } else {
+      const bodyXml = officialGeneratedBodyXml(
+        xml,
+        resolved.paragraph,
+        value,
+        typographyParagraph,
+        mode === 'after',
+        typographyPalette,
+        typographyStyles,
+        fillImages,
+      );
+      if (mode === 'after') {
+        edits.push({ start: resolved.element.end, end: resolved.element.end, value: bodyXml });
+      } else {
+        edits.push({
+          start: resolved.element.start,
+          end: resolved.element.end,
+          value: bodyXml || xml.slice(resolved.element.start, resolved.element.end),
+        });
+      }
     }
   }
 
@@ -3273,7 +3595,9 @@ export function compileAnchoredDocx(
     previousStart = edit.start;
   }
   const painted = bodyBlocks(outputXml);
-  outputXml = applyOfficialTypographyToXml(outputXml, painted.blocks, 0, painted.blocks.length - 1, typographyPalette);
+  outputXml = applyOfficialTypographyToXml(outputXml, painted.blocks, 0, painted.blocks.length - 1, typographyPalette, typographyStyles);
+  outputXml = lockOfficialTableWidthsInXml(outputXml);
+  outputXml = ensureDocumentDrawingNamespaces(outputXml);
   zip.updateFile('word/document.xml', Buffer.from(outputXml, 'utf8'));
   return zip.toBuffer();
 }
@@ -3486,7 +3810,9 @@ function writeDocumentBodyXml(shell: Buffer, innerXml: string, palette: Official
     : '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>';
   let next = `${xml.slice(0, body.openEnd)}${innerXml}${sectionXml}${xml.slice(body.closeStart)}`;
   const painted = bodyBlocks(next);
-  next = applyOfficialTypographyToXml(next, painted.blocks, 0, painted.blocks.length - 1, palette);
+  const stylesXml = zip.getEntry('word/styles.xml')?.getData().toString('utf8');
+  next = applyOfficialTypographyToXml(next, painted.blocks, 0, painted.blocks.length - 1, palette, parseDocumentStyles(stylesXml));
+  next = lockOfficialTableWidthsInXml(next);
   zip.updateFile('word/document.xml', Buffer.from(next, 'utf8'));
   return zip.toBuffer();
 }

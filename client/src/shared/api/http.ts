@@ -40,12 +40,33 @@ http.interceptors.request.use((config) => {
   return config;
 });
 
+export function readHttpErrorMessage(error: unknown, fallback = '请求失败'): string {
+  const anyErr = error as { message?: string; response?: { status?: number; data?: { message?: string; error?: string; code?: string } } };
+  const data = anyErr?.response?.data;
+  const status = Number(anyErr?.response?.status || 0);
+  const rawMessage = typeof data?.message === 'string' ? data.message.trim() : '';
+  const rawError = typeof data?.error === 'string' ? data.error.trim() : '';
+  const code = typeof data?.code === 'string' ? data.code : '';
+  const looksLike415 = status === 415
+    || code === 'FST_ERR_CTP_INVALID_MEDIA_TYPE'
+    || /^Unsupported Media Type/i.test(rawError)
+    || /^Unsupported Media Type/i.test(rawMessage)
+    || /^Request failed with status code 415$/i.test(String(anyErr?.message || ''));
+  if (looksLike415) {
+    return '请求格式不被服务器接受（HTTP 415）。请刷新页面后重试。';
+  }
+  if (rawMessage) return rawMessage;
+  if (rawError) return rawError;
+  if (typeof anyErr?.message === 'string' && anyErr.message.trim()) return anyErr.message.trim();
+  return fallback;
+}
+
 http.interceptors.response.use(
   (res) => res,
   (error) => {
-    const serverMessage = error?.response?.data?.error;
-    if (typeof serverMessage === 'string' && serverMessage.trim()) {
-      error.message = serverMessage.trim();
+    const friendly = readHttpErrorMessage(error, '');
+    if (friendly) {
+      error.message = friendly;
     }
     if (error?.response?.status === 401) {
       localStorage.removeItem(TOKEN_KEY);

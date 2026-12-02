@@ -7,6 +7,7 @@ export interface OutlineItem {
   knowledge_item_ids?: string[];
   outlineAttribute?: OutlineRootAttribute;
   contentMode?: OutlineContentMode;
+  sectionType?: SectionType;
   contentModeNote?: string;
   hiddenFromOutline?: boolean;
   templateFillKind?: string;
@@ -23,6 +24,7 @@ export type OutlineMode = 'aligned' | 'format-locked';
 export type OutlineExpansionMode = 'original-only' | 'ai-complement';
 export type OutlineRootAttribute = 'general' | 'business' | 'qualification' | 'technical' | 'other';
 export type OutlineContentMode = 'ai-generate' | 'template-fill' | 'point-to-point' | 'other';
+export type SectionType = 'fixed-table' | 'short-field' | 'required-prose' | 'expandable-prose';
 
 export interface OutlineWordControlOptions {
   minWordsWan: number;

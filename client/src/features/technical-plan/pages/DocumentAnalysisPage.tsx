@@ -5,7 +5,7 @@ import type { FileParserProvider } from '../../../shared/types';
 import type { TechnicalPlanOriginalPlanFile, TechnicalPlanState, TechnicalPlanTenderFile, TechnicalPlanTenderSourceFile, TechnicalPlanWorkflowKind } from '../types';
 import WorkflowRefreshButton from '../components/WorkflowRefreshButton';
 
-type TechnicalPlanUploadBusy = 'tender' | 'originalPlan' | null;
+type TechnicalPlanUploadBusy = 'tender' | 'originalPlan' | 'rebuild' | null;
 
 const parserLabels: Record<FileParserProvider, string> = {
   local: '本地解析',
@@ -211,6 +211,39 @@ function DocumentAnalysisPage({
     }
   };
 
+  const rebuildTenderArtifacts = async () => {
+    if (!tenderFile) {
+      showToast('请先导入招标文件，再补建索引。', 'error');
+      return;
+    }
+    const ok = await confirmWipeAction({
+      title: '补建索引，保留已有目录和正文',
+      description: '将基于已导入的招标文件补建分块索引、版面产物，并按最新规则更新本项目招标库切条。不会清空已生成的目录和正文。若要替换招标文件本身，请仍使用「替换」，那会清空目录与正文。',
+      confirmText: '开始补建',
+    });
+    if (!ok) return;
+    try {
+      setBusy('rebuild');
+      setParseStartedAt(Date.now());
+      setPendingFileNames([tenderFile.fileName || '招标文件']);
+      const result = await window.yibiao?.technicalPlan.rebuildTenderArtifacts();
+      if (!result?.success) {
+        showToast(result?.message || '补建索引失败', 'error');
+        return;
+      }
+      if (result.state) {
+        onFileImported(result.state, result.markdown || tenderMarkdown);
+      }
+      showToast(result.message || '已补建索引，已有目录和正文均保留。', 'success');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '补建索引失败', 'error');
+    } finally {
+      setBusy(null);
+      setParseStartedAt(null);
+      setPendingFileNames([]);
+    }
+  };
+
   const importOriginalPlanDocument = async () => {
     if (hasGeneratedOutline) {
       const ok = await confirmWipeAction({
@@ -305,7 +338,7 @@ function DocumentAnalysisPage({
               <strong>招标文件</strong>
             </div>
             <div className="technical-document-upload-content">
-              {busy === 'tender' ? (
+              {busy === 'tender' || busy === 'rebuild' ? (
                 <div className="technical-document-parse-progress" role="status" aria-live="polite">
                   <span className="technical-document-parse-spinner" aria-hidden="true" />
                   <div>
@@ -326,6 +359,11 @@ function DocumentAnalysisPage({
               <button type="button" className="primary-action" onClick={() => void importTenderDocument()} disabled={isBusy}>
                 {busy === 'tender' ? '解析中...' : tenderFile ? '替换' : '上传'}
               </button>
+              {tenderFile ? (
+                <button type="button" className="secondary-action" onClick={() => void rebuildTenderArtifacts()} disabled={isBusy} title="补建索引，保留已有目录和正文">
+                  {busy === 'rebuild' ? '补建中...' : '补建索引，保留已有目录和正文'}
+                </button>
+              ) : null}
             </div>
           </article>
 

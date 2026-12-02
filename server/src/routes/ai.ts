@@ -9,7 +9,6 @@ import { getAiService } from '../ai/service';
 // POST /api/ai/chat             → 文本对话（上游流式内部聚合，返回完整 content 字符串）
 // POST /api/ai/request-json     → JSON 结构化请求（带重试 + 修复，返回解析后对象）
 // POST /api/ai/list-models      → 拉取上游模型列表（body 为表单 config 覆盖，可选）
-// POST /api/ai/test-image-model → 生图模型连通性测试（body 为表单 config，含真实 key）
 export async function aiRoutes(app: FastifyInstance, _opts: FastifyPluginOptions): Promise<void> {
   const prisma = (app as unknown as { prisma: PrismaClient }).prisma;
   const ai = getAiService();
@@ -74,13 +73,4 @@ export async function aiRoutes(app: FastifyInstance, _opts: FastifyPluginOptions
     }
   });
 
-  app.post('/ai/test-image-model', async (req, reply) => {
-    const body = (req as FastifyRequest & { body: unknown }).body as any;
-    try {
-      // 表单 config（含真实 key）由前端提供；服务端只做代理测试，不落盘。
-      return await ai.testImageModel(stampProjectId(body || {}, req));
-    } catch (error: any) {
-      return sendError(reply, error);
-    }
-  });
 }

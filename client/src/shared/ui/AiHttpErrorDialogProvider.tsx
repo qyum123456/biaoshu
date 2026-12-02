@@ -18,8 +18,6 @@ function formatTitle(error: AiHttpErrorPayload | null) {
 function formatSource(source?: string) {
   if (!source) return 'AI 服务';
   if (source === 'text-model') return '文本模型';
-  if (source === 'google-image-model') return 'Google 生图模型';
-  if (source === 'openai-compatible-image-model') return '生图模型';
   if (source === 'opencode-agent') return 'OpenCode Agent';
   return source;
 }

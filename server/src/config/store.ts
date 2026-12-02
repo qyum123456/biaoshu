@@ -1,7 +1,7 @@
 // 配置持久化：AppConfig（平台级，含真实 AI key，管理员维护）+ UserConfig（个人偏好）。
 // GET 合并两者并归一化；非管理员下发时脱敏 key；保存时空 key 不覆盖现有 key。
 import type { PrismaClient } from '@prisma/client';
-import { normalizeConfig, withAnalyticsIdentity, defaultConfig } from './normalize';
+import { normalizeConfig, withAnalyticsIdentity, defaultConfig, type VectorModelConfig } from './normalize';
 
 // 进程内缓存 AppConfig（避免每次 GET 都查库；save 时失效）。多实例部署需改 Redis，本期单实例够用。
 let appConfigCache: any = null;
@@ -25,13 +25,9 @@ function redactSecrets(config: any): any {
       if (redacted.text_model_profiles[provider]) redacted.text_model_profiles[provider].api_key = '';
     }
   }
-  if (redacted.image_model_profiles) {
-    for (const provider of Object.keys(redacted.image_model_profiles)) {
-      if (redacted.image_model_profiles[provider]) redacted.image_model_profiles[provider].api_key = '';
-    }
-  }
-  if (redacted.image_model) redacted.image_model.api_key = '';
   if (redacted.file_parser) redacted.file_parser.mineru_token = '';
+  if (redacted.embedding_model) redacted.embedding_model.api_key = '';
+  if (redacted.rerank_model) redacted.rerank_model.api_key = '';
   redacted.api_key = '';
   return redacted;
 }
@@ -109,25 +105,10 @@ export async function saveAppConfig(prisma: PrismaClient, incoming: any): Promis
     }
   }
 
-  const mergedImageProfiles: any = { ...(currentNorm.image_model_profiles || {}) };
-  if (src.image_model_profiles && typeof src.image_model_profiles === 'object') {
-    for (const provider of Object.keys(src.image_model_profiles)) {
-      const cur = currentNorm.image_model_profiles?.[provider] || {};
-      const inc = src.image_model_profiles[provider] || {};
-      mergedImageProfiles[provider] = {
-        ...cur,
-        ...inc,
-        api_key: inc.api_key ? inc.api_key : cur.api_key,
-      };
-    }
-  }
-
-  // 活动投影（扁平 text 字段 / image_model）必须与合并后的 profiles 一致，
+  // 活动投影（扁平 text 字段）必须与合并后的 profiles 一致，
   // 否则 normalizeConfig 会从陈旧的扁平字段反推 active profile 从而覆盖 profile 里的 key。
   const activeTextProvider = src.text_model_provider || currentNorm.text_model_provider;
   const activeTextProfile = mergedTextProfiles[activeTextProvider] || currentNorm.text_model_profiles?.[activeTextProvider] || {};
-  const activeImageProvider = src.image_model?.provider || currentNorm.image_model?.provider;
-  const activeImageProfile = mergedImageProfiles[activeImageProvider] || currentNorm.image_model_profiles?.[activeImageProvider] || {};
 
   const currentParser = currentNorm.file_parser || {};
   const incomingParser = src.file_parser || {};
@@ -138,12 +119,24 @@ export async function saveAppConfig(prisma: PrismaClient, incoming: any): Promis
     mineru_token: incomingParser.mineru_token ? incomingParser.mineru_token : currentParser.mineru_token,
   };
 
+  const mergeEndpoint = (current: any, incoming: any) => {
+    const cur = current || {};
+    const inc = incoming || {};
+    if (!incoming) return cur;
+    return {
+      ...cur,
+      ...inc,
+      api_key: inc.api_key ? inc.api_key : cur.api_key,
+    };
+  };
+  const embedding_model = mergeEndpoint(currentNorm.embedding_model, src.embedding_model);
+  const rerank_model = mergeEndpoint(currentNorm.rerank_model, src.rerank_model);
+
+
   const merged = {
     ...currentNorm,
     ...src,
     text_model_profiles: mergedTextProfiles,
-    image_model_profiles: mergedImageProfiles,
-    image_model: activeImageProfile,
     api_key: activeTextProfile.api_key,
     base_url: activeTextProfile.base_url,
     model_name: activeTextProfile.model_name,
@@ -151,6 +144,8 @@ export async function saveAppConfig(prisma: PrismaClient, incoming: any): Promis
     concurrency_limit: activeTextProfile.concurrency_limit,
     request_mode: activeTextProfile.request_mode,
     file_parser,
+    embedding_model,
+    rerank_model,
     agent_mode_scenarios: { ...(currentNorm.agent_mode_scenarios || {}), ...(src.agent_mode_scenarios || {}) },
     analytics_client_id: src.analytics_client_id || currentNorm.analytics_client_id,
     analytics_created_at: src.analytics_created_at || currentNorm.analytics_created_at,
@@ -164,13 +159,32 @@ export async function saveAppConfig(prisma: PrismaClient, incoming: any): Promis
   }
   await (prisma as any).appConfig.update({ where: { id: 1 }, data: { data: nextConfig as any } });
   appConfigCache = nextConfig;
-  return { success: true, message: '配置已保存', config: nextConfig };
+  const previousEmbed = currentNorm.embedding_model || {};
+  const nextEmbed = nextConfig.embedding_model || {};
+  const embeddingIdentityChanged = String(previousEmbed.model_name || '') !== String(nextEmbed.model_name || '')
+    || String(previousEmbed.base_url || '') !== String(nextEmbed.base_url || '');
+  if (embeddingIdentityChanged) {
+    try {
+      await (prisma as any).$executeRawUnsafe(
+        `INSERT INTO vector_index_meta (id, model_name, dimension, status, message, updated_at)
+         VALUES (1, COALESCE((SELECT model_name FROM vector_index_meta WHERE id = 1), ''),
+                 COALESCE((SELECT dimension FROM vector_index_meta WHERE id = 1), 0),
+                 'needs_reindex', $1, CURRENT_TIMESTAMP)
+         ON CONFLICT (id) DO UPDATE SET status = 'needs_reindex', message = EXCLUDED.message, updated_at = CURRENT_TIMESTAMP`,
+        '向量化模型已变更，需重建知识库向量索引；已生成的标书正文不会被改写',
+      );
+    } catch {
+      // 扩展或表尚未就绪时忽略，回填/迁移后再处理。
+    }
+  }
+  return { success: true, message: embeddingIdentityChanged
+    ? '配置已保存。向量化模型已变更，已有向量将在下次索引或「重建向量索引」时按新模型重算，不会改写已生成的标书正文。'
+    : '配置已保存', config: nextConfig };
 }
 
 // 个人偏好白名单：只允许偏好类字段，绝不写 key/profile 的密钥。
 const USER_FIELD_WHITELIST = [
   'text_model_provider',
-  'image_model',
   'export_format',
   'default_export_template_id',
   'agent_mode_scenarios',
@@ -184,10 +198,7 @@ export async function saveUserConfig(prisma: PrismaClient, userId: number, incom
   const patch: any = {};
   for (const key of USER_FIELD_WHITELIST) {
     if (Object.prototype.hasOwnProperty.call(src, key)) {
-      if (key === 'image_model' && src.image_model) {
-        // 个人只能选 image provider，不携带 key
-        patch.image_model = { provider: src.image_model.provider };
-      } else if (key === 'file_parser' && src.file_parser) {
+      if (key === 'file_parser' && src.file_parser) {
         patch.file_parser = { provider: src.file_parser.provider };
       } else {
         patch[key] = src[key];
@@ -279,3 +290,13 @@ export async function saveSystemSettings(
   appConfigCache = nextConfig;
   return { systemName: nextConfig.system_name, logoDataUrl: nextConfig.logo_data_url ?? null };
 }
+
+export function getLiveVectorModelConfig(): VectorModelConfig {
+  const normalized = normalizeConfig(appConfigCache || defaultConfig);
+  return {
+    embedding_model: normalized.embedding_model,
+    rerank_model: normalized.rerank_model,
+  };
+}
+
+export type { VectorModelConfig, VectorEndpointConfig } from './normalize';

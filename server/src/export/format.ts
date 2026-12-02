@@ -1,6 +1,6 @@
 // 导出格式纯工具与类型（移植自 client/electron/services/exportService.cjs 的常量与无副作用函数）。
 import type { AlignmentType } from 'docx';
-import { collectContentGenerationLeaves, collectLeafItems } from '../../../shared/outlineContract.mjs';
+import { collectContentGenerationLeaves, collectLeafItems, isFillOnlySection, isWholeForm } from '../../../shared/outlineContract.mjs';
 // docx 耦合的常量（如 ORDERED_LIST_WORD_STYLES 引用 LevelFormat）放在 docxBuilder.ts。
 
 // ── 中文字号 → half-pt（docx size 单位是 half-point）────────────────────────
@@ -180,6 +180,9 @@ export function checkExportReadiness(
   const incompleteIds = required
     .filter((item) => {
       const section = sections?.[item.id];
+      if (isFillOnlySection(item) && !isWholeForm(item)) {
+        return section?.status !== 'success';
+      }
       return section?.status !== 'success' || !String(section.content || '').trim() || !String(item.content || '').trim();
     })
     .map((item) => item.id);

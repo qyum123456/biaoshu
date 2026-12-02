@@ -13,6 +13,8 @@
 //   - 文本/AI 服务通过 ContentAiService 注入；不再 require electron services。
 import { createHash } from 'node:crypto';
 import { isWholeForm } from '../../../../shared/outlineContract.mjs';
+import { isGeneratedSectionComplete } from './bodyGenerationPhases';
+import { describeKnowledgeImagesForPrompt } from '../../export/kbImages';
 import { countVisibleAnalysisChars } from './visibleTextCount';
 import { splitUserTextByContextLimit } from '../../document/userTextSplitter';
 import { AI_QUEUE_SCOPE_PAUSED } from '../../ai/requestQueue';
@@ -278,7 +280,6 @@ const DEFAULT_TEXT_CONCURRENCY_LIMIT = (() => {
   const raw = Number(process.env.AI_TEXT_CONCURRENCY_LIMIT);
   return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 24;
 })();
-const DEFAULT_IMAGE_CONCURRENCY_LIMIT = 2;
 const INTERRUPTED_SECTION_ERROR = '上次生成被中断，请继续生成。';
 const MAX_OUTLINE_EXPANSION_ROUNDS = 3;
 const OUTLINE_EXPANSION_STEPS_PER_ROUND = 6;
@@ -818,11 +819,6 @@ export function normalizeContentConcurrency(value: unknown): number {
   return Math.max(1, Number.isFinite(concurrency) ? Math.round(concurrency) : DEFAULT_TEXT_CONCURRENCY_LIMIT);
 }
 
-export function normalizeImageConcurrency(value: unknown): number {
-  const concurrency = Number(value);
-  return Math.max(1, Number.isFinite(concurrency) ? Math.round(concurrency) : DEFAULT_IMAGE_CONCURRENCY_LIMIT);
-}
-
 export function isDeveloperModeEnabled(aiService: ContentAiService | undefined): boolean {
   try {
     return Boolean(aiService?.isDeveloperMode?.());
@@ -1180,10 +1176,11 @@ export interface ChapterContentPlanContext {
   tableTotalSections?: number;
   knowledgeItems?: ContentKnowledgeItem[];
   tenderContextText?: string;
+  tenderRequirementText?: string;
 }
 
 export function buildChapterContentPlanMessages(ctx: ChapterContentPlanContext): ChatMessage[] {
-  const { chapter, parentChapters, siblingChapters, projectOverview, bidAnalysisFactsText, globalFactTitlesText, regenerateRequirement, tableRequirement, maxTables, tableTotalSections, knowledgeItems, tenderContextText } = ctx;
+  const { chapter, parentChapters, siblingChapters, projectOverview, bidAnalysisFactsText, globalFactTitlesText, regenerateRequirement, tableRequirement, maxTables, tableTotalSections, knowledgeItems, tenderContextText, tenderRequirementText } = ctx;
   const chapterId = chapter?.id || 'unknown';
   const chapterTitle = chapter?.title || '未命名章节';
   const chapterDescription = chapter?.description || '';
@@ -1218,8 +1215,11 @@ ${renderKnowledgeItemsForPrompt(knowledgeItems)}`,
   });
 
   messages.push({ role: 'user', content: `招标文件关键信息（用于判断正文需要引用哪些事实）：\n${formatBidKeyInfoForPrompt(projectOverview, bidAnalysisFactsText)}` });
+  if (String(tenderRequirementText || '').trim()) {
+    messages.push({ role: 'user', content: `【招标要求】下列摘录来自本项目招标文件知识库，是本节需要响应的招标要求。请据此响应，不要把未检索到的内容当作事实，也不要编造依据中没有的承诺、参数或人员。\n${tenderRequirementText}` });
+  }
   if (String(tenderContextText || '').trim()) {
-    messages.push({ role: 'user', content: `当前填写节点的检索结果（优先使用招标要求依据和企业资料；填写格式说明只用于版式，不得当作事实来源）：\n${tenderContextText}` });
+    messages.push({ role: 'user', content: `当前填写节点的其他检索结果（填写格式说明只用于版式，不得当作事实来源）：\n${tenderContextText}` });
   }
   if (String(globalFactTitlesText || '').trim()) {
     messages.push({ role: 'user', content: `Step04 全局事实变量标题清单（编排时只能选择标题，不要输出具体变量内容）：\n${globalFactTitlesText}` });
@@ -1277,7 +1277,7 @@ JSON 格式：
 
 export function formatKnowledgeContentsForPrompt(contents: unknown[] | null | undefined): string {
   return (contents || [])
-    .map((content) => `<knowledge_content>\n${String(content || '').trim()}\n</knowledge_content>`)
+    .map((content) => `<knowledge_content>\n${describeKnowledgeImagesForPrompt(String(content || '')).trim()}\n</knowledge_content>`)
     .join('\n\n');
 }
 
@@ -1294,10 +1294,11 @@ export interface ChapterContentContext {
   generationTarget?: number;
   preserveOriginalMaterialForWordControl?: boolean;
   tenderContextText?: string;
+  tenderRequirementText?: string;
 }
 
 export function buildChapterContentMessages(ctx: ChapterContentContext): ChatMessage[] {
-  const { chapter, projectOverview, selectedFactsText, regenerateRequirement, contentPlan, knowledgeContents, preSectionInstruction, bidderName, wordControl, generationTarget, preserveOriginalMaterialForWordControl, tenderContextText } = ctx;
+  const { chapter, projectOverview, selectedFactsText, regenerateRequirement, contentPlan, knowledgeContents, preSectionInstruction, bidderName, wordControl, generationTarget, preserveOriginalMaterialForWordControl, tenderContextText, tenderRequirementText } = ctx;
   const chapterId = chapter?.id || 'unknown';
   const chapterTitle = chapter?.title || '未命名章节';
   const chapterDescription = chapter?.description || '';
@@ -1347,8 +1348,11 @@ export function buildChapterContentMessages(ctx: ChapterContentContext): ChatMes
   if (String(projectOverview || '').trim()) {
     messages.push({ role: 'user', content: `项目概述信息：\n${projectOverview}` });
   }
+  if (String(tenderRequirementText || '').trim()) {
+    messages.push({ role: 'user', content: `【招标要求】下列摘录来自本项目招标文件知识库，是本节需要响应的招标要求。请据此响应，不要把未检索到的内容当作事实，也不要编造依据中没有的承诺、参数或人员。\n${tenderRequirementText}` });
+  }
   if (String(tenderContextText || '').trim()) {
-    messages.push({ role: 'user', content: `当前填写节点的检索结果（优先使用招标要求依据和企业资料；填写格式说明只用于版式，不得当作事实来源）：\n${tenderContextText}` });
+    messages.push({ role: 'user', content: `当前填写节点的其他检索结果（填写格式说明只用于版式，不得当作事实来源）：\n${tenderContextText}` });
   }
   if (templateFill) {
     messages.push({
@@ -1371,11 +1375,11 @@ export function buildChapterContentMessages(ctx: ChapterContentContext): ChatMes
   if (knowledgeContents?.length) {
     messages.push({
       role: 'user',
-      content: '参考正文素材使用规则：以下内容只作为可吸收的技术素材。请改写为当前项目语境下的投标技术方案正文，不要照抄，不要提到“知识库”“历史文档”“参考资料”或素材来源。',
+      content: '【企业素材】下列摘录来自用户选择的企业知识库，只作为可吸收的技术素材。请改写为当前项目语境下的投标技术方案正文，不要照抄，不要提到“知识库”“历史文档”“参考资料”或素材来源。这些不是招标要求。',
     });
     messages.push({
       role: 'user',
-      content: `参考正文素材：\n${formatKnowledgeContentsForPrompt(knowledgeContents)}`,
+      content: `【企业素材】\n${formatKnowledgeContentsForPrompt(knowledgeContents)}`,
     });
   }
 
@@ -1647,8 +1651,8 @@ workspace 文件：
 }
 
 export function buildAgentRestoredChapterContentFiles(ctx: RestoredChapterContentContext): Array<{ path: string; content: string }> {
-  const { chapter, projectOverview, selectedFactsText, regenerateRequirement, contentPlan, knowledgeContents, restoredContent } = ctx;
-  return [
+  const { chapter, projectOverview, selectedFactsText, regenerateRequirement, contentPlan, knowledgeContents, restoredContent, tenderContextText, tenderRequirementText } = ctx;
+  const files = [
     {
       path: 'chapter-context.md',
       content: `# 当前章节
@@ -1676,9 +1680,22 @@ ${contentPlan ? formatContentPlanForPrompt(contentPlan) : '无'}`,
     },
     {
       path: 'knowledge-contents.md',
-      content: knowledgeContents?.length ? formatKnowledgeContentsForPrompt(knowledgeContents) : '无',
+      content: knowledgeContents?.length ? '【企业素材】\n' + formatKnowledgeContentsForPrompt(knowledgeContents) : '无',
     },
   ];
+  if (String(tenderRequirementText || '').trim()) {
+    files.splice(2, 0, {
+      path: 'tender-requirements.md',
+      content: '【招标要求】下列摘录来自本项目招标文件知识库，是本节需要响应的招标要求。请据此响应，不要把未检索到的内容当作事实，也不要编造依据中没有的承诺、参数或人员。\n' + String(tenderRequirementText).trim(),
+    });
+  }
+  if (String(tenderContextText || '').trim()) {
+    files.push({
+      path: 'tender-context.md',
+      content: '当前填写节点的其他检索结果（填写格式说明只用于版式，不得当作事实来源）：\n' + String(tenderContextText).trim(),
+    });
+  }
+  return files;
 }
 
 // ---- 原方案还原归一化 / 校验（cjs:1157-1232） ----
@@ -3600,10 +3617,7 @@ export function progressFor(leaves: LeafContext[], sections: ContentSectionMap):
     return 0;
   }
 
-  const done = leaves.filter(({ item }) => {
-    const section = sections[item.id as string];
-    return section?.status === 'success' && Boolean(String(section.content || '').trim());
-  }).length;
+  const done = leaves.filter(({ item }) => isGeneratedSectionComplete(sections[item.id as string], item)).length;
   return Math.round((done / leaves.length) * 100);
 }
 
@@ -3612,10 +3626,7 @@ export function taskStatusFor(leaves: LeafContext[], sections: ContentSectionMap
     return 'error';
   }
 
-  if (leaves.some(({ item }) => {
-    const section = sections[item.id as string];
-    return section?.status !== 'success' || !String(section.content || '').trim();
-  })) {
+  if (leaves.some(({ item }) => !isGeneratedSectionComplete(sections[item.id as string], item))) {
     return 'error';
   }
 

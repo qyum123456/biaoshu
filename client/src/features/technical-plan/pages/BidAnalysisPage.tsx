@@ -4,7 +4,7 @@ import { useBidAnalysisCatalog, type BidAnalysisCatalogTask } from '../hooks/use
 import { MarkdownFullscreenViewer, MarkdownRenderer, useToast } from '../../../shared/ui';
 import { useConfirmAction } from '../hooks/useConfirmAction';
 import BidSectionSelectorDialog from '../components/BidSectionSelectorDialog';
-import type { BackgroundTaskState, BidAnalysisMode, BidAnalysisTasks, BidAnalysisTaskState, BidSectionExtractionStatus, BidSectionMode, DetectedBidSection, TechnicalPlanState } from '../types';
+import type { BackgroundTaskState, BidAnalysisMode, BidAnalysisTasks, BidAnalysisTaskState, BidSectionExtractionStatus, BidSectionMode, DetectedBidSection, TechnicalPlanState, TenderStructuredExtract } from '../types';
 import WorkflowRefreshButton from '../components/WorkflowRefreshButton';
 import { countVisibleAnalysisChars } from '../../../shared/utils/visibleTextCount';
 
@@ -23,6 +23,7 @@ interface BidAnalysisPageProps {
   task?: BackgroundTaskState;
   progress: number;
   hasGeneratedOutline: boolean;
+  structuredExtract?: TenderStructuredExtract | null;
   onProgressChange: (progress: number) => void;
   onConfigSaved: (state: TechnicalPlanState) => void;
 }
@@ -233,6 +234,42 @@ function JsonResultTable({ content }: { content: string }) {
   );
 }
 
+
+function countFormatNodes(nodes: Array<{ children?: unknown[] }> | undefined): number {
+  return (nodes || []).reduce((sum, node) => sum + 1 + countFormatNodes(node.children as Array<{ children?: unknown[] }> | undefined), 0);
+}
+
+function StructuredExtractPanel({ extract }: { extract?: TenderStructuredExtract | null }) {
+  if (!extract) {
+    return (
+      <section className="bid-analysis-structured-extract is-empty">
+        <strong>结构化解析结果</strong>
+        <p>完成招标文件解析后，这里会展示正式投标文件格式、评分与要求、可引用原文依据，而不只是一份 Markdown。</p>
+      </section>
+    );
+  }
+  const formatNodes = countFormatNodes(extract.officialFormatTree);
+  const requirementCount = extract.requirements?.length || 0;
+  const scoringCount = (extract.requirements || []).filter((item) => item.kind === 'scoring' || item.kind === 'criterion').length;
+  const chunkCount = extract.chunks?.length || 0;
+  const linkedCount = (extract.requirements || []).filter((item) => item.linkedSectionTitles?.length).length;
+  const identifiers = (extract.identifiers || []).slice(0, 6);
+  return (
+    <section className="bid-analysis-structured-extract">
+      <div>
+        <strong>结构化解析结果</strong>
+        <p>已从招标文件抽出三份带出处的结果，目录生成将确认这份正式格式骨架。</p>
+      </div>
+      <ul>
+        <li><b>{formatNodes}</b><span>正式格式节点（来源：{extract.officialFormatSource === 'tender-original' ? '招标原稿' : extract.officialFormatSource === 'word' ? 'Word 原文' : extract.officialFormatSource === 'tender' ? '解析稿' : '待确认'}）</span></li>
+        <li><b>{requirementCount}</b><span>评分与要求{scoringCount ? `，其中评分 ${scoringCount} 项` : ''}{linkedCount ? `，已挂接 ${linkedCount} 项` : ''}</span></li>
+        <li><b>{chunkCount}</b><span>可引用原文块</span></li>
+      </ul>
+      {identifiers.length ? <p>识别信息：{identifiers.join('；')}</p> : null}
+    </section>
+  );
+}
+
 function BidAnalysisPage({
   onRefresh,
   hasTenderFile,
@@ -248,6 +285,7 @@ function BidAnalysisPage({
   task,
   progress,
   hasGeneratedOutline,
+  structuredExtract,
   onProgressChange,
   onConfigSaved,
 }: BidAnalysisPageProps) {
@@ -706,6 +744,8 @@ function BidAnalysisPage({
           </button>
         </div>
       </section>
+
+      <StructuredExtractPanel extract={structuredExtract} />
 
       <section className="bid-analysis-workspace">
         <aside className="bid-analysis-task-pane" aria-label="解析任务列表">

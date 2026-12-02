@@ -87,6 +87,16 @@ test('export readiness excludes explicitly hidden generation nodes', () => {
   assert.deepEqual(result.incompleteIds, []);
 });
 
+test('已成功填写的官方空位不因没有小节正文而阻断导出', () => {
+  const result = checkExportReadiness(
+    [{ id: 'format-part-1-field-1', title: '投标人名称', contentMode: 'template-fill', hiddenFromOutline: true }],
+    { 'format-part-1-field-1': { status: 'success', content: '' } },
+    'success',
+  );
+  assert.equal(result.allowed, true);
+  assert.deepEqual(result.incompleteIds, []);
+});
+
 test('没有目录时拒绝导出', () => {
   const result = checkExportReadiness([], {}, 'success');
   assert.equal(result.allowed, false);

@@ -1,8 +1,9 @@
 import { Profiler, startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { isLibreOfficeRequiredMessage, MarkdownFullscreenViewer, MarkdownRenderer, useDocumentParseNotice, useToast } from '../../../shared/ui';
-import type { KnowledgeAnalysisSnapshot, KnowledgeBaseIndex, KnowledgeBaseMigrationStatus, KnowledgeDocument, KnowledgeItem } from '../types';
+import type { KnowledgeAnalysisSnapshot, KnowledgeBaseIndex, KnowledgeBaseMigrationStatus, KnowledgeDocument, KnowledgeFolder, KnowledgeItem } from '../types';
 import { knowledgeBaseApi } from '../../../shared/api/knowledge-base';
+import { isProjectTenderKnowledgeFolder } from '../folderKind';
 
 declare global {
   interface Window {
@@ -390,6 +391,9 @@ function KnowledgeBasePage() {
     });
     return grouped;
   }, [index.documents]);
+  const companyFolders = useMemo(() => index.folders.filter((folder) => !isProjectTenderKnowledgeFolder(folder)), [index.folders]);
+  const tenderFolders = useMemo(() => index.folders.filter(isProjectTenderKnowledgeFolder), [index.folders]);
+  const isActiveTenderFolder = isProjectTenderKnowledgeFolder(activeFolder);
   const documents = activeFolder ? documentsByFolder.get(activeFolder.id) || emptyDocuments : emptyDocuments;
   const visibleDocuments = documents.slice(0, Math.min(visibleDocumentCount, documents.length));
 
@@ -519,7 +523,8 @@ function KnowledgeBasePage() {
   };
 
   const startFolderDrag = (event: DragEvent<HTMLElement>, folderId: string) => {
-    if (migrationRunning || dragSaving) {
+    const folder = index.folders.find((item) => item.id === folderId);
+    if (migrationRunning || dragSaving || isProjectTenderKnowledgeFolder(folder)) {
       event.preventDefault();
       return;
     }
@@ -530,7 +535,7 @@ function KnowledgeBasePage() {
   };
 
   const startDocumentDrag = (event: DragEvent<HTMLElement>, document: KnowledgeDocument) => {
-    if (migrationRunning || dragSaving || !canMoveKnowledgeDocument(document)) {
+    if (migrationRunning || dragSaving || !canMoveKnowledgeDocument(document, index.folders.find((item) => item.id === document.folder_id))) {
       event.preventDefault();
       return;
     }
@@ -542,6 +547,9 @@ function KnowledgeBasePage() {
 
   const handleFolderDragOver = (event: DragEvent<HTMLElement>, folderId: string) => {
     if (!dragPayload || migrationRunning || dragSaving) return;
+    const targetFolder = index.folders.find((item) => item.id === folderId);
+    const sourceFolder = index.folders.find((item) => item.id === (dragPayload.kind === 'folder' ? dragPayload.folderId : dragPayload.folderId));
+    if (isProjectTenderKnowledgeFolder(targetFolder) || isProjectTenderKnowledgeFolder(sourceFolder)) return;
     if (dragPayload.kind === 'folder' && dragPayload.folderId === folderId) return;
     if (dragPayload.kind === 'document' && dragPayload.folderId === folderId) return;
     event.preventDefault();
@@ -551,6 +559,9 @@ function KnowledgeBasePage() {
   };
 
   const handleFolderDrop = async (event: DragEvent<HTMLElement>, folderId: string) => {
+    const targetFolder = index.folders.find((item) => item.id === folderId);
+    const sourceFolder = index.folders.find((item) => item.id === (dragPayload?.kind === 'folder' ? dragPayload.folderId : dragPayload?.folderId));
+    if (isProjectTenderKnowledgeFolder(targetFolder) || isProjectTenderKnowledgeFolder(sourceFolder)) return;
     if (!dragPayload || migrationRunning || dragSaving) return;
     event.preventDefault();
     const payload = dragPayload;
@@ -574,6 +585,9 @@ function KnowledgeBasePage() {
   };
 
   const handleDocumentDragOver = (event: DragEvent<HTMLElement>, document: KnowledgeDocument) => {
+    const targetFolder = index.folders.find((item) => item.id === document.folder_id);
+    const sourceFolder = index.folders.find((item) => item.id === dragPayload?.folderId);
+    if (isProjectTenderKnowledgeFolder(targetFolder) || isProjectTenderKnowledgeFolder(sourceFolder)) return;
     if (!dragPayload || dragPayload.kind !== 'document' || migrationRunning || dragSaving || dragPayload.documentId === document.id) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = 'move';
@@ -582,6 +596,9 @@ function KnowledgeBasePage() {
   };
 
   const handleDocumentDrop = async (event: DragEvent<HTMLElement>, document: KnowledgeDocument) => {
+    const targetFolder = index.folders.find((item) => item.id === document.folder_id);
+    const sourceFolder = index.folders.find((item) => item.id === dragPayload?.folderId);
+    if (isProjectTenderKnowledgeFolder(targetFolder) || isProjectTenderKnowledgeFolder(sourceFolder)) return;
     if (!dragPayload || dragPayload.kind !== 'document' || migrationRunning || dragSaving || dragPayload.documentId === document.id) return;
     event.preventDefault();
     const position = getDropPosition(event);
@@ -691,6 +708,10 @@ function KnowledgeBasePage() {
       showToast('请先创建文件夹', 'info');
       return;
     }
+    if (isProjectTenderKnowledgeFolder(activeFolder)) {
+      showToast('本项目招标文件知识库由系统自动维护，不能手动上传企业资料', 'info');
+      return;
+    }
 
     try {
       setLoading(true);
@@ -725,6 +746,11 @@ function KnowledgeBasePage() {
       showToast('知识库迁移中，请稍候', 'info');
       return;
     }
+    const folder = index.folders.find((item) => item.id === folderId);
+    if (isProjectTenderKnowledgeFolder(folder)) {
+      showToast('本项目招标文件知识库由系统自动维护，不能重命名', 'info');
+      return;
+    }
     const name = window.prompt('请输入新的文件夹名称', currentName)?.trim();
     if (!name || name === currentName) return;
 
@@ -746,8 +772,12 @@ function KnowledgeBasePage() {
       showToast('知识库迁移中，请稍候', 'info');
       return;
     }
+    const folder = index.folders.find((item) => item.id === folderId);
     const count = documentsByFolder.get(folderId)?.length || 0;
-    if (!window.confirm(`确定删除文件夹“${folderName}”吗？其中 ${count} 个文档也会一起删除。`)) return;
+    const confirmText = isProjectTenderKnowledgeFolder(folder)
+      ? `“${folderName}”是本项目招标文件知识库，删除后需重新解析招标文件才会重建。其中 ${count} 个文档也会一起删除。确定删除吗？`
+      : `确定删除文件夹“${folderName}”吗？其中 ${count} 个文档也会一起删除。`;
+    if (!window.confirm(confirmText)) return;
 
     try {
       const result = await window.yibiao?.knowledgeBase.deleteFolder(folderId);
@@ -1031,6 +1061,41 @@ function KnowledgeBasePage() {
     );
   }
 
+  const renderFolderCard = (folder: KnowledgeFolder) => {
+    const count = documentsByFolder.get(folder.id)?.length || 0;
+    const dragging = dragPayload?.kind === 'folder' && dragPayload.folderId === folder.id;
+    const dropTarget = folderDropTargetId === folder.id;
+    const isTender = isProjectTenderKnowledgeFolder(folder);
+    return (
+      <article
+        key={folder.id}
+        className={`knowledge-folder-card ${folder.id === activeFolder?.id ? 'is-active' : ''}${dragging ? ' is-dragging' : ''}${dropTarget ? ' is-drop-target' : ''}${isTender ? ' is-project-tender' : ''}`}
+        onDragOver={(event) => handleFolderDragOver(event, folder.id)}
+        onDrop={(event) => { void handleFolderDrop(event, folder.id); }}
+      >
+        <div className="knowledge-folder-row">
+          <span
+            className="knowledge-drag-handle"
+            draggable={!migrationRunning && !dragSaving && !isTender}
+            onDragStart={(event) => startFolderDrag(event, folder.id)}
+            onDragEnd={clearDragState}
+            title={isTender ? '本项目招标文件知识库不支持拖拽排序' : '拖拽排序'}
+            aria-hidden="true"
+          >⋮⋮</span>
+          <button type="button" className="knowledge-folder-main" onClick={() => startTransition(() => setActiveFolderId(folder.id))} disabled={migrationRunning}>
+            <span aria-hidden="true">F</span>
+            <strong>{folder.name}{isTender ? <em className="knowledge-folder-badge">本项目招标文件</em> : null}</strong>
+            <small>{dropTarget && dragPayload?.kind === 'document' && !isTender ? '松开移动到此文件夹' : `${count} 个文档`}</small>
+          </button>
+        </div>
+        <div className="knowledge-folder-actions">
+          <button type="button" onClick={() => void renameFolder(folder.id, folder.name)} disabled={migrationRunning || isTender}>重命名</button>
+          <button type="button" className="is-danger" onClick={() => void deleteFolder(folder.id, folder.name)} disabled={migrationRunning}>删除</button>
+        </div>
+      </article>
+    );
+  };
+
   return (
     <>
       <div className="page-stack knowledge-page">
@@ -1038,14 +1103,15 @@ function KnowledgeBasePage() {
         <div className="knowledge-breadcrumb">
           <span>知识库</span>
           <strong>{activeFolder?.name || '未选择文件夹'}</strong>
-          <small>{index.folders.length} 个文件夹 / {index.documents.length} 个文档</small>
+          {isActiveTenderFolder ? <em className="knowledge-folder-badge">本项目招标文件</em> : null}
+          <small>{companyFolders.length} 个企业知识库 / {tenderFolders.length} 个招标文件知识库 / {index.documents.length} 个文档</small>
         </div>
         <div className="knowledge-toolbar-actions">
           <button type="button" className="secondary-action knowledge-refresh-action" onClick={() => void refreshKnowledge()} disabled={refreshing || migrationRunning || listLoading} aria-busy={refreshing}>
             刷新
           </button>
           <button type="button" className="secondary-action" onClick={() => setShowCreateFolder((value) => !value)} disabled={migrationRunning || listLoading}>新建文件夹</button>
-          <button type="button" className="primary-action" onClick={uploadDocuments} disabled={loading || migrationRunning || !activeFolder}>
+          <button type="button" className="primary-action" onClick={uploadDocuments} disabled={loading || migrationRunning || !activeFolder || isActiveTenderFolder} title={isActiveTenderFolder ? '本项目招标文件知识库由系统自动维护，不能手动上传' : undefined}>
             {migrationRunning ? '迁移中...' : loading ? '处理中...' : '上传文档'}
           </button>
         </div>
@@ -1084,7 +1150,7 @@ function KnowledgeBasePage() {
         <aside className="knowledge-folder-panel">
           <div className="knowledge-panel-head">
             <strong>文件夹</strong>
-            <span>{index.folders.length} 个</span>
+            <span>企业 {companyFolders.length} / 招标文件 {tenderFolders.length}</span>
           </div>
           {listLoading ? (
             <div className="knowledge-empty-box">
@@ -1093,39 +1159,18 @@ function KnowledgeBasePage() {
             </div>
           ) : index.folders.length ? (
             <div className="knowledge-folder-list">
-              {index.folders.map((folder) => {
-                const count = documentsByFolder.get(folder.id)?.length || 0;
-                const dragging = dragPayload?.kind === 'folder' && dragPayload.folderId === folder.id;
-                const dropTarget = folderDropTargetId === folder.id;
-                return (
-                  <article
-                    key={folder.id}
-                    className={`knowledge-folder-card ${folder.id === activeFolder?.id ? 'is-active' : ''}${dragging ? ' is-dragging' : ''}${dropTarget ? ' is-drop-target' : ''}`}
-                    onDragOver={(event) => handleFolderDragOver(event, folder.id)}
-                    onDrop={(event) => { void handleFolderDrop(event, folder.id); }}
-                  >
-                    <div className="knowledge-folder-row">
-                      <span
-                        className="knowledge-drag-handle"
-                        draggable={!migrationRunning && !dragSaving}
-                        onDragStart={(event) => startFolderDrag(event, folder.id)}
-                        onDragEnd={clearDragState}
-                        title="拖拽排序"
-                        aria-hidden="true"
-                      >⋮⋮</span>
-                      <button type="button" className="knowledge-folder-main" onClick={() => startTransition(() => setActiveFolderId(folder.id))} disabled={migrationRunning}>
-                        <span aria-hidden="true">F</span>
-                        <strong>{folder.name}</strong>
-                        <small>{dropTarget && dragPayload?.kind === 'document' ? '松开移动到此文件夹' : `${count} 个文档`}</small>
-                      </button>
-                    </div>
-                    <div className="knowledge-folder-actions">
-                      <button type="button" onClick={() => void renameFolder(folder.id, folder.name)} disabled={migrationRunning}>重命名</button>
-                      <button type="button" className="is-danger" onClick={() => void deleteFolder(folder.id, folder.name)} disabled={migrationRunning}>删除</button>
-                    </div>
-                  </article>
-                );
-              })}
+              {companyFolders.length ? (
+                <div className="knowledge-folder-group">
+                  <div className="knowledge-folder-group-title">企业知识库</div>
+                  {companyFolders.map(renderFolderCard)}
+                </div>
+              ) : null}
+              {tenderFolders.length ? (
+                <div className="knowledge-folder-group">
+                  <div className="knowledge-folder-group-title">本项目招标文件知识库</div>
+                  {tenderFolders.map(renderFolderCard)}
+                </div>
+              ) : null}
             </div>
           ) : (
             <div className="knowledge-empty-box">
@@ -1138,8 +1183,10 @@ function KnowledgeBasePage() {
         <main className="knowledge-document-panel">
           <div className="knowledge-panel-head">
             <strong>{activeFolder?.name || '未选择文件夹'}</strong>
+            {isActiveTenderFolder ? <em className="knowledge-folder-badge">本项目招标文件</em> : null}
             <span>{documents.length} 个文档</span>
           </div>
+          {isActiveTenderFolder ? <p className="knowledge-folder-note">此知识库由解析招标文件并锁定「投标文件格式」后自动生成，只用于正文生成检索招标要求，不能当作企业素材上传或勾选。</p> : null}
 
           {listLoading ? (
             <div className="knowledge-empty-box large">
@@ -1150,7 +1197,7 @@ function KnowledgeBasePage() {
             <div className="knowledge-document-list">
               {visibleDocuments.map((document) => {
                 const retrying = retryingDocumentIds.has(document.id);
-                const canDragDocument = canMoveKnowledgeDocument(document) && !migrationRunning && !dragSaving;
+                const canDragDocument = canMoveKnowledgeDocument(document, activeFolder) && !migrationRunning && !dragSaving;
                 const dragging = dragPayload?.kind === 'document' && dragPayload.documentId === document.id;
                 const dropTarget = documentDropTarget?.documentId === document.id ? ` is-drop-${documentDropTarget.position}` : '';
                 return (
@@ -1182,6 +1229,12 @@ function KnowledgeBasePage() {
                     </div>
                     <div className="knowledge-document-meta">
                       <span>{document.message}</span>
+                      {document.status === 'success' ? (
+                        <span>
+                          向量：{document.vector_index_status === 'success' ? '已索引' : document.vector_index_status === 'partial' ? '部分成功' : document.vector_index_status === 'failed' ? '失败' : document.vector_index_status === 'skipped' ? '已跳过' : '未索引'}
+                          {document.vector_index_error ? `（${document.vector_index_error}）` : ''}
+                        </span>
+                      ) : null}
                       <span>{document.item_count || 0} 条知识</span>
                       <span>{document.candidate_item_count || 0} 个候选</span>
                       <span>{document.block_count || 0} 个 block</span>
@@ -1779,7 +1832,8 @@ function canOpenMarkdown(document: KnowledgeDocument) {
   return !['pending', 'copying'].includes(document.status);
 }
 
-function canMoveKnowledgeDocument(document: KnowledgeDocument) {
+function canMoveKnowledgeDocument(document: KnowledgeDocument, folder?: KnowledgeFolder | null) {
+  if (isProjectTenderKnowledgeFolder(folder)) return false;
   return ['ready_for_matching', 'success', 'error'].includes(document.status);
 }
 

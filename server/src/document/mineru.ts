@@ -55,25 +55,90 @@ export interface MineruImageAsset {
   data: Buffer;
 }
 
+export interface MineruJsonAsset {
+  name: string;
+  entryName: string;
+  json: unknown;
+}
+
 export interface MineruPackage {
   markdown: string;
   images: MineruImageAsset[];
+  zipBuffer?: Buffer;
+  layoutFiles: MineruJsonAsset[];
+  contentListFiles: MineruJsonAsset[];
+}
+
+function ignoredZipEntry(entryName: string): boolean {
+  const normalized = String(entryName || '').replace(/\\/g, '/');
+  return !normalized || /(^|\/)__MACOSX\//i.test(normalized) || /(^|\/)\.DS_Store$/i.test(normalized);
+}
+
+function parseZipJson(data: Buffer): unknown | undefined {
+  try {
+    return JSON.parse(data.toString('utf-8'));
+  } catch {
+    return undefined;
+  }
+}
+
+function looksLikeContentList(json: unknown): boolean {
+  const rows = Array.isArray(json)
+    ? json
+    : (json && typeof json === 'object' && Array.isArray((json as { content_list?: unknown }).content_list)
+      ? (json as { content_list: unknown[] }).content_list
+      : null);
+  if (!rows?.length || !rows[0] || typeof rows[0] !== 'object') return false;
+  const row = rows[0] as Record<string, unknown>;
+  return 'type' in row || 'page_idx' in row || 'bbox' in row || 'text' in row || 'table_body' in row;
+}
+
+function looksLikeLayout(json: unknown): boolean {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) return false;
+  const row = json as Record<string, unknown>;
+  return Array.isArray(row.pdf_info) || Array.isArray(row.layout_dets) || Array.isArray(row.para_blocks);
+}
+
+function classifyMineruJson(entryName: string, json: unknown): 'content_list' | 'layout' | 'other' {
+  const base = entryName.replace(/\\/g, '/').toLowerCase();
+  if (/(^|\/)content[_-]?list\.json$/.test(base) || /_content[_-]?list\.json$/.test(base)) return 'content_list';
+  if (/(^|\/)layout\.json$/.test(base) || /_layout\.json$/.test(base) || /(^|\/)middle\.json$/.test(base) || /_middle\.json$/.test(base)) {
+    return 'layout';
+  }
+  if (looksLikeContentList(json)) return 'content_list';
+  if (looksLikeLayout(json)) return 'layout';
+  return 'other';
 }
 
 export function packageFromMineruZip(buffer: Buffer): MineruPackage {
   const zip = new AdmZip(buffer);
-  const markdownEntry = zip.getEntries().find((item: any) => !item.isDirectory && /(^|\/)full\.md$/i.test(item.entryName));
+  const entries = zip.getEntries().filter((item: any) => !item.isDirectory && !ignoredZipEntry(String(item.entryName || '')));
+  const markdownEntry = entries.find((item: any) => /(^|\/)full\.md$/i.test(item.entryName))
+    || entries.find((item: any) => /(^|\/)[^/]+\.md$/i.test(item.entryName));
   if (!markdownEntry) {
     throw new Error('MinerU 结果中没有 full.md');
   }
   const images: MineruImageAsset[] = [];
   const seen = new Set<string>();
-  for (const entry of zip.getEntries()) {
-    if (entry.isDirectory || !/\.(png|jpe?g|gif|webp|bmp)$/i.test(entry.entryName)) continue;
-    const name = path.basename(entry.entryName);
-    if (!name || seen.has(name)) continue;
-    seen.add(name);
-    images.push({ name, data: entry.getData() });
+  const layoutFiles: MineruJsonAsset[] = [];
+  const contentListFiles: MineruJsonAsset[] = [];
+  for (const entry of entries) {
+    const entryName = String(entry.entryName || '');
+    if (/\.(png|jpe?g|gif|webp|bmp)$/i.test(entryName)) {
+      const name = path.basename(entryName);
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      images.push({ name, data: entry.getData() });
+      continue;
+    }
+    if (!/\.json$/i.test(entryName)) continue;
+    const json = parseZipJson(entry.getData());
+    if (json === undefined) continue;
+    const kind = classifyMineruJson(entryName, json);
+    if (kind === 'other') continue;
+    const asset = { name: path.basename(entryName), entryName, json };
+    if (kind === 'content_list') contentListFiles.push(asset);
+    else layoutFiles.push(asset);
   }
   let markdown = markdownEntry.getData().toString('utf-8').trim();
   const toKnowledgeImage = (target: string) => {
@@ -89,7 +154,7 @@ export function packageFromMineruZip(buffer: Buffer): MineruPackage {
     const next = toKnowledgeImage(src);
     return next ? `${prefix}${next}${suffix}` : match;
   });
-  return { markdown, images };
+  return { markdown, images, layoutFiles, contentListFiles };
 }
 
 export interface MineruParseOptions {
@@ -98,6 +163,7 @@ export interface MineruParseOptions {
   formula?: boolean;
   table?: boolean;
   language?: string;
+  retainZip?: boolean;
 }
 
 export async function parseFileWithMineru(
@@ -143,7 +209,10 @@ export async function parseFileWithMineru(
       if (!zipUrl) throw new Error('MinerU 未返回解析结果');
       const zipResponse = await fetch(zipUrl);
       if (!zipResponse.ok) throw new Error(`MinerU 结果下载失败（HTTP ${zipResponse.status}）`);
-      return packageFromMineruZip(Buffer.from(await zipResponse.arrayBuffer()));
+      const zipBuffer = Buffer.from(await zipResponse.arrayBuffer());
+      const packaged = packageFromMineruZip(zipBuffer);
+      if (options.retainZip) packaged.zipBuffer = zipBuffer;
+      return packaged;
     }
     if (state === 'failed') {
       throw new Error(String(item?.err_msg || 'MinerU 解析失败'));

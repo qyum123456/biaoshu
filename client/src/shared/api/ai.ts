@@ -26,14 +26,6 @@ export interface ListModelsResult {
   message: string;
   models: string[];
 }
-export interface TestImageModelResult {
-  success: boolean;
-  message: string;
-  image_url?: string;
-  image_data?: string;
-  mime_type?: string;
-}
-
 // axios 错误 → 带 server message 的 Error（与桌面 IPC 抛 Error.message 语义一致）。
 function normalizeError(err: unknown): Error {
   const anyErr = err as any;
@@ -74,12 +66,4 @@ export const aiApi = {
     }
   },
 
-  async testImageModel(config: unknown): Promise<TestImageModelResult> {
-    try {
-      const { data } = await http.post<TestImageModelResult>('/ai/test-image-model', config);
-      return data;
-    } catch (err) {
-      throw normalizeError(err);
-    }
-  },
 };

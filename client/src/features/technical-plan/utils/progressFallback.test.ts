@@ -6,6 +6,7 @@ import {
   hasRunningTechnicalPlanTask,
   isPolledTaskFresher,
   mergeContentSections,
+  mergeIncomingBackgroundTask,
   mergePolledTechnicalPlanState,
   shouldSkipStalePoll,
   trimTaskLogs,
@@ -171,4 +172,30 @@ test('同一时间戳下已进入矫正的任务不会被更早的扩写阶段�
     stats: { content: { phase: 'table-cleaning', current_words: 3000, minimum_words: 3000 } },
   }), current), true);
   assert.ok(contentPhaseRank('auditing') > contentPhaseRank('expanding'));
+});
+
+test('已成功的任务不能被迟到的 running 填空进度覆盖', () => {
+  const done = task({
+    status: 'success',
+    progress: 100,
+    updated_at: '2026-11-30T09:33:34.000Z',
+    stats: { content: { phase: 'done', run_current: 52, run_completed: 52, run_total: 52 } },
+  });
+  const stale = task({
+    status: 'running',
+    progress: 100,
+    updated_at: '2026-11-30T09:33:35.000Z',
+    stats: { content: { phase: 'filling', run_current: 52, run_completed: 51, run_total: 52, run_current_title: '附件五' } },
+  });
+  assert.equal(isPolledTaskFresher(stale, done), false);
+  const merged = mergeIncomingBackgroundTask(done, stale);
+  assert.equal(merged?.status, 'success');
+  assert.equal((merged?.stats as { content?: { phase?: string } } | undefined)?.content?.phase, 'done');
+
+  const loaded = state({ contentGenerationTask: done, contentGenerationSections: {
+    a: { id: 'a', title: '附件五', status: 'success', content: '声明', updated_at: '2026-11-30T09:33:34.000Z' },
+  } });
+  const prev = state({ contentGenerationTask: done, contentGenerationSections: loaded.contentGenerationSections });
+  const next = mergePolledTechnicalPlanState(prev, loaded, [stale], { pollStartedAt: 2000, lastSseAt: 1000 });
+  assert.equal(next.contentGenerationTask?.status, 'success');
 });

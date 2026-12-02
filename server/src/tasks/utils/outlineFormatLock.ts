@@ -1,5 +1,5 @@
 import type { BidAnalysisStructureHint } from '../../bid-document/extraction/bidAnalysisAdapter';
-import { visibleOutlineItems } from '../../../../shared/outlineContract.mjs';
+import { inferSectionType, markHiddenDuplicatesAsMirrors, visibleOutlineItems } from '../../../../shared/outlineContract.mjs';
 import { sourceFormSlots } from '../../technical-plan/sourceForm';
 
 type OutlineContentMode = 'ai-generate' | 'template-fill' | 'other';
@@ -134,7 +134,7 @@ function outlineItem(
 ): Record<string, unknown> {
   const contentMode = formatNodeKind(kind, title);
   const nodeKind = cleanString(kind).toLocaleLowerCase();
-  return {
+  const item: Record<string, unknown> = {
     id,
     title,
     description: instructions || title,
@@ -149,6 +149,8 @@ function outlineItem(
           : nodeKind === 'attachment' ? 'attachment'
             : undefined),
   };
+  if (extra.sectionType == null) item.sectionType = inferSectionType(item);
+  return item;
 }
 
 export function parseFormatRef(value: unknown): FormatRef | null {
@@ -487,14 +489,31 @@ function countUsefulHeadings(markdownLines: string[], start: number, chapterPart
   return count;
 }
 
-export function extractOfficialBidFormatHeadings(tenderMarkdown: string): OfficialFormatHeading[] {
+export interface OfficialFormatSectionRange {
+  startLineIndex: number;
+  endLineIndex: number;
+}
+
+function prepareOfficialFormatLines(tenderMarkdown: string): string[] {
   // PDF extraction can put a short form-title suffix on a separate line.
   // Join only a numbered heading ending in 的 with a standalone form suffix;
   // arbitrary following body paragraphs must never become part of a title.
-  const lines = String(tenderMarkdown || '').replace(
+  return String(tenderMarkdown || '').replace(
     /^((?:#{1,6}\s+)?[（(][一二三四五六七八九十]+[）)][^\r\n]+的)[ \t]*\r?\n(?:[ \t]*\r?\n)*(?:#{1,6}\s+)?(承诺书|声明函|证明材料)[ \t]*(?=\r?\n|$)/gm,
     '$1$2',
   ).split(/\r?\n/);
+}
+
+function rankFormatChapter(candidate: { numbering: FormatNumberingStyle; chapterParts: number[] }): number {
+  if (candidate.numbering === 'chinese') return 3;
+  if (candidate.numbering === 'dotted' && candidate.chapterParts.length === 1) return 3;
+  // A bare “投标文件格式” heading can be the official chapter, but a numbered
+  // 第X章 / “7 投标文件格式” title always wins over it and over 须知 subsections.
+  if (candidate.numbering === 'plain') return 1;
+  return 0;
+}
+
+function selectOfficialFormatSectionStart(lines: string[]): { lineIndex: number; chapterParts: number[]; numbering: FormatNumberingStyle } | null {
   const candidates: Array<{ lineIndex: number; chapterParts: number[]; numbering: FormatNumberingStyle; score: number }> = [];
   lines.forEach((line, lineIndex) => {
     const start = matchFormatSectionStart(line);
@@ -502,21 +521,55 @@ export function extractOfficialBidFormatHeadings(tenderMarkdown: string): Offici
     const score = countUsefulHeadings(lines, lineIndex, start.chapterParts, start.numbering);
     if (score > 0) candidates.push({ lineIndex, chapterParts: start.chapterParts, numbering: start.numbering, score });
   });
-  if (!candidates.length) return [];
-  const formatChapterRank = (candidate: { numbering: FormatNumberingStyle; chapterParts: number[] }): number => {
-    if (candidate.numbering === 'chinese') return 3;
-    if (candidate.numbering === 'dotted' && candidate.chapterParts.length === 1) return 3;
-    // A bare “投标文件格式” heading can be the official chapter, but a numbered
-    // 第X章 / “7 投标文件格式” title always wins over it and over 须知 subsections.
-    if (candidate.numbering === 'plain') return 1;
-    return 0;
-  };
+  if (!candidates.length) return null;
   candidates.sort((a, b) => {
-    const chapterDelta = formatChapterRank(b) - formatChapterRank(a);
+    const chapterDelta = rankFormatChapter(b) - rankFormatChapter(a);
     if (chapterDelta) return chapterDelta;
     return b.score - a.score || b.lineIndex - a.lineIndex;
   });
-  const selected = candidates[0];
+  return candidates[0];
+}
+
+function officialFormatEndLine(lines: string[], selected: { lineIndex: number; chapterParts: number[] }): number {
+  let endLine = lines.length;
+  for (let index = selected.lineIndex + 1; index < lines.length; index += 1) {
+    if (isNextChapter(lines[index], selected.chapterParts)) {
+      endLine = index;
+      break;
+    }
+  }
+  return endLine;
+}
+
+export function locateOfficialBidFormatSection(tenderMarkdown: string): OfficialFormatSectionRange | null {
+  const lines = prepareOfficialFormatLines(tenderMarkdown);
+  const selected = selectOfficialFormatSectionStart(lines);
+  if (!selected) return null;
+  return { startLineIndex: selected.lineIndex, endLineIndex: officialFormatEndLine(lines, selected) };
+}
+
+export function splitTenderMarkdownByOfficialFormat(tenderMarkdown: string): {
+  remainingMarkdown: string;
+  formatMarkdown: string;
+  range: OfficialFormatSectionRange | null;
+} {
+  const lines = prepareOfficialFormatLines(tenderMarkdown);
+  const selected = selectOfficialFormatSectionStart(lines);
+  if (!selected) {
+    return { remainingMarkdown: '', formatMarkdown: '', range: null };
+  }
+  const range = { startLineIndex: selected.lineIndex, endLineIndex: officialFormatEndLine(lines, selected) };
+  return {
+    remainingMarkdown: [...lines.slice(0, range.startLineIndex), ...lines.slice(range.endLineIndex)].join('\n').trim(),
+    formatMarkdown: lines.slice(range.startLineIndex, range.endLineIndex).join('\n').trim(),
+    range,
+  };
+}
+
+export function extractOfficialBidFormatHeadings(tenderMarkdown: string): OfficialFormatHeading[] {
+  const lines = prepareOfficialFormatLines(tenderMarkdown);
+  const selected = selectOfficialFormatSectionStart(lines);
+  if (!selected) return [];
   const rawHeadings: RawHeading[] = [];
   let lastNumbered: RawHeading | undefined;
   let endLine = lines.length;
@@ -1065,13 +1118,15 @@ export function hasLockableOfficialFormat(options: {
 
 export function buildOutlineFromFixedFormatHint(
   hint: BidAnalysisStructureHint,
-  options?: { tenderMarkdown?: string },
+  options?: { tenderMarkdown?: string; officialHeadings?: OfficialFormatHeading[] },
 ): { outline: Array<Record<string, unknown>> } {
-  const official = options?.tenderMarkdown ? extractOfficialBidFormatHeadings(options.tenderMarkdown) : [];
+  const official = options?.officialHeadings?.length
+    ? options.officialHeadings
+    : (options?.tenderMarkdown ? extractOfficialBidFormatHeadings(options.tenderMarkdown) : []);
   const outline = official.length
     ? assembleFromOfficialHeadings(official, hint)
     : assembleFromHintOnly(hint);
-  return { outline: deduplicateSiblingOutlineItems(outline) };
+  return { outline: markHiddenDuplicatesAsMirrors(deduplicateSiblingOutlineItems(outline)) };
 }
 
 export function collectVisibleOutlineTitles(outline: Array<Record<string, unknown>>, depth = 1): Array<{ depth: number; title: string }> {

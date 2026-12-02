@@ -17,7 +17,9 @@ import {
 import { runKnowledgeExtraction, emitProgress } from '../knowledge-base/extraction';
 import { claimSingleKnowledgeExtraction, registerActiveExtraction, releaseSingleKnowledgeExtraction, startSingleKnowledgeExtraction, unregisterActiveExtraction } from '../knowledge-base/registry';
 import { getAiService } from '../ai/service';
-import { buildMerged } from '../config/store';
+import { buildMerged, getLiveVectorModelConfig } from '../config/store';
+import { backfillKnowledgeEmbeddings, getVectorIndexMeta, isPgVectorReady } from '../knowledge-base/vectorStore';
+import { listKnowledgeDocumentVectorIndexes } from '../knowledge-base/vectorDocumentIndex';
 import type { JwtPayload } from '../auth/middleware';
 import { getProjectIdHeader } from '../auth/middleware';
 
@@ -161,6 +163,9 @@ export async function knowledgeBaseRoutes(app: FastifyInstance, _opts: FastifyPl
     if (!folder) {
       return reply.code(404).send({ success: false, message: '请先选择知识库文件夹', documents: [] });
     }
+    if (String((folder as { kind?: string }).kind || '') === 'project_tender') {
+      return reply.code(400).send({ success: false, message: '本项目招标文件知识库由系统在解析招标文件后自动维护，不能在此上传企业资料。', documents: [] });
+    }
 
     const user = userOf(req);
     const projectId = getProjectIdHeader(req) ?? '';
@@ -282,5 +287,28 @@ export async function knowledgeBaseRoutes(app: FastifyInstance, _opts: FastifyPl
     );
     if (!accepted) return reply.code(409).send({ success: false, message: '该文档正在处理中', document });
     return { success: true, message: '已开始分批匹配段落', document };
+  });
+
+  app.get('/knowledge-base/embeddings/status', async (req, reply) => {
+    const user = userOf(req);
+    if (user.role !== 'admin') {
+      reply.code(403);
+      return { success: false, message: '仅管理员可查看向量索引状态' };
+    }
+    const ready = await isPgVectorReady(prisma);
+    const meta = await getVectorIndexMeta(prisma);
+    const documents = await listKnowledgeDocumentVectorIndexes(prisma);
+    return { success: true, ready: ready.ready, reason: ready.reason, meta, documents };
+  });
+
+  // 仅为已解析完成的知识库文档重建向量，不改写任何项目/标书正文。
+  app.post('/knowledge-base/embeddings/backfill', async (req, reply) => {
+    const user = userOf(req);
+    if (user.role !== 'admin') {
+      reply.code(403);
+      return { success: false, message: '仅管理员可重建知识库向量索引' };
+    }
+    const report = await backfillKnowledgeEmbeddings(prisma, { config: getLiveVectorModelConfig() });
+    return { success: report.ok, message: report.message, report };
   });
 }

@@ -22,8 +22,6 @@ export interface SaveOutlineRequest {
 }
 
 export interface ContentGenerationOptions {
-  useAiImages: boolean;
-  maxAiImages: number;
   useMermaidImages: boolean;
   maxMermaidImages: number;
   useHtmlImages: boolean;
@@ -53,11 +51,15 @@ export interface BackgroundTaskState {
   stats?: {
     proposalStructureCoverage?: ProposalStructureCoverage;
     content?: {
-      phase: 'planning' | 'restoring' | 'generating' | 'outline-expanding' | 'expanding' | 'original-auditing' | 'auditing' | 'table-cleaning' | 'illustration-planning' | 'illustration-generating' | 'done';
+      phase: 'planning' | 'restoring' | 'filling' | 'writing' | 'generating' | 'outline-expanding' | 'expanding' | 'checking' | 'original-auditing' | 'auditing' | 'table-cleaning' | 'illustration-planning' | 'illustration-generating' | 'done';
       planning_total: number;
       planning_completed: number;
       generation_total: number;
       generation_completed: number;
+      run_total?: number;
+      run_completed?: number;
+      run_current?: number;
+      run_current_title?: string;
       outline_expansion_total?: number;
       outline_expansion_completed?: number;
       outline_expansion_step_total?: number;
@@ -310,4 +312,18 @@ export interface TechnicalPlanState {
   contentIllustrationPlan?: ContentIllustrationPlanState;
   contentGenerationRuntime?: ContentGenerationRuntimeState;
   outlineData: OutlineData | null;
+  tenderStructuredExtract?: TenderStructuredExtract | null;
 }
+
+export type TenderChunkKind = '须知' | '需求' | '评分' | '格式';
+
+export interface TenderStructuredExtract {
+  officialFormatTree?: Array<{ title?: string; children?: unknown[] }>;
+  officialFormatSource?: 'word' | 'tender-original' | 'tender' | 'hint' | 'none';
+  officialHeadingCount?: number;
+  requirements?: Array<{ id?: string; title?: string; kind?: string; weight?: string; quote?: string; sourceHeading?: string; linkedSectionTitles?: string[] }>;
+  chunks?: Array<{ id?: string; heading?: string; kind?: TenderChunkKind; quote?: string }>;
+  identifiers?: string[];
+  extractedAt?: string;
+}
+

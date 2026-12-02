@@ -16,6 +16,15 @@ import { createWorkspacePaths } from '../document/paths';
 import type { ParsedImport } from '../document/parser';
 import { detectBidSections, type BidSectionDetection } from './bidSectionDetector';
 import { applySubjectReplacement, normalizeSubjectReplacements } from '../tasks/utils/subjectReplacement';
+import { readTenderStructuredExtractFile, writeTenderStructuredExtractFile } from './tenderStructuredExtractPersistence';
+import type { TenderStructuredExtract } from '../tasks/utils/tenderStructuredExtract';
+import {
+  buildAndPersistTenderBlockIndex,
+  writeBinaryIfPresent,
+  writeJsonIfPresent,
+  writeTenderImportImages,
+  writeTenderImportManifestFile,
+} from './tenderBlockIndexPersistence';
 
 export type { ParsedImport };
 
@@ -143,6 +152,7 @@ export interface TechnicalPlanState {
   contentIllustrationPlan?: unknown;
   contentGenerationRuntime?: unknown;
   outlineData: OutlineData | null;
+  tenderStructuredExtract?: TenderStructuredExtract | null;
 }
 
 // 桌面 initialState（technicalPlanStore.cjs:21-52）
@@ -588,6 +598,17 @@ async function writeMarkdownFile(targetPath: string, markdown: string, prefix: s
 
 // ---- store 工厂 ----
 
+
+function tenderImportRootFromRelative(workspaceDir: string, relativePath: string | null | undefined): string | null {
+  const normalized = String(relativePath || '').replace(/\\/g, '/');
+  const match = normalized.match(/^(?:\.?\/)?(technical-plan\/tender-imports\/[^/]+)\//);
+  if (!match) return null;
+  const absolute = path.resolve(workspaceDir, match[1]);
+  const relative = path.relative(workspaceDir, absolute);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
+  return absolute;
+}
+
 export function createTechnicalPlanStore(prisma: PrismaClient) {
   // Content generation can have many workers reporting progress at once. Keep
   // writes for one project in order so Prisma does not exhaust its short
@@ -880,6 +901,11 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
           parserLabel: file?.parserLabel ? String(file.parserLabel) : undefined,
           importedAt: file?.importedAt ? String(file.importedAt) : undefined,
           updatedAt: file?.updatedAt ? String(file.updatedAt) : meta.updatedAt,
+          mineruZipPath: file?.mineruZipPath ? String(file.mineruZipPath) : undefined,
+          layoutJsonPath: file?.layoutJsonPath ? String(file.layoutJsonPath) : undefined,
+          contentListPath: file?.contentListPath ? String(file.contentListPath) : undefined,
+          imagesDir: file?.imagesDir ? String(file.imagesDir) : undefined,
+          blockIndexPath: file?.blockIndexPath ? String(file.blockIndexPath) : undefined,
         }))
         .filter((f) => f.id && f.markdownPath);
     }
@@ -985,6 +1011,9 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
       contentGenerationSections,
       contentGenerationPlans,
       outlineData,
+      tenderStructuredExtract: meta.tenderMarkdownPath
+        ? await readTenderStructuredExtractFile(createWorkspacePaths(projectId).resolve(meta.tenderMarkdownPath))
+        : null,
     };
   }
 
@@ -1572,6 +1601,16 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
 
     if (Object.keys(metaUpdates).length) await updateMeta(projectId, metaUpdates, client);
 
+    if (hasOwn(partial, 'tenderStructuredExtract') && partial.tenderStructuredExtract) {
+      const markdownPath = String(meta.tenderMarkdownPath || '').trim();
+      if (markdownPath) {
+        await writeTenderStructuredExtractFile(
+          createWorkspacePaths(projectId).resolve(markdownPath),
+          partial.tenderStructuredExtract as TenderStructuredExtract,
+        );
+      }
+    }
+
     const nextBidMode = isValidBidMode(partial.bidAnalysisMode) ? partial.bidAnalysisMode : meta.bidAnalysisMode;
     if (hasOwn(partial, 'referenceKnowledgeDocumentIds')) await replaceReferenceDocumentIds(projectId, partial.referenceKnowledgeDocumentIds, client);
     if (hasOwn(partial, 'referenceKnowledgeItemIds')) await saveReferenceItemIds(projectId, partial.referenceKnowledgeItemIds, client);
@@ -1966,7 +2005,7 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     }
     const paths = createWorkspacePaths(projectId);
     const markdowns = docs.map((d) => String(d.markdown || '').trim()).filter(Boolean);
-    const combinedMarkdown = combineTenderMarkdown(markdowns);
+    let combinedMarkdown = combineTenderMarkdown(markdowns);
     if (!combinedMarkdown) {
       return { success: false, message: '文件内容为空或解析失败', state: await loadTechnicalPlan(projectId), markdown: '' };
     }
@@ -1976,26 +2015,79 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     // Write a new immutable import version before swapping DB pointers. A failed
     // filesystem write or transaction must leave the currently selected tender intact.
     const importId = randomUUID();
+    const importDirRelative = path.join('technical-plan', 'tender-imports', importId).replace(/\\/g, '/');
+    const imagesDirRelative = path.join(importDirRelative, 'images').replace(/\\/g, '/');
+    const imagesDirAbs = paths.resolve(imagesDirRelative);
     const tenderFilesJson: Array<Record<string, unknown>> = [];
+    const combinedContentLists: unknown[] = [];
+    const combinedLayoutFiles: Array<{ json?: unknown }> = [];
+    const writtenImages: Array<{ name: string }> = [];
+    const sourceMarkdowns: string[] = [];
     for (let index = 0; index < docs.length; index++) {
       const doc = docs[index];
-      const markdown = String(doc.markdown || '').trim();
+      let markdown = String(doc.markdown || '').trim();
       const id = createTenderSourceId(doc.fileName, markdown, index);
-      const relPath = path.join('technical-plan', 'tender-imports', importId, 'sources', `${id}-${safeFileNamePart(doc.fileName)}.md`).replace(/\\/g, '/');
+      const relPath = path.join(importDirRelative, 'sources', `${id}-${safeFileNamePart(doc.fileName)}.md`).replace(/\\/g, '/');
+      const imagePrefix = docs.length > 1 ? `${id}-` : '';
+      const savedImages = await writeTenderImportImages(imagesDirAbs, doc.images || [], imagePrefix);
+      if (savedImages.length) {
+        const rename: Record<string, string> = {};
+        (doc.images || []).forEach((image, imageIndex) => {
+          const next = savedImages[imageIndex]?.name;
+          if (next && image.name && next !== image.name) rename[image.name] = next;
+        });
+        if (Object.keys(rename).length) {
+          markdown = markdown.replace(/kb-image:([^\s)]+)/g, (match, name) => rename[name] ? `kb-image:${rename[name]}` : match);
+        }
+        writtenImages.push(...savedImages);
+      }
       await writeMarkdownFile(paths.resolve(relPath), markdown, id);
+      sourceMarkdowns.push(markdown);
       let sourceFilePath: string | undefined;
       let sourceFileHash: string | undefined;
       if (doc.sourceFileBuffer?.length && path.extname(doc.fileName).toLowerCase() === '.docx') {
-        sourceFilePath = path.join('technical-plan', 'tender-imports', importId, 'sources', `${id}-${safeFileNamePart(doc.fileName)}.source.docx`).replace(/\\/g, '/');
+        sourceFilePath = path.join(importDirRelative, 'sources', `${id}-${safeFileNamePart(doc.fileName)}.source.docx`).replace(/\\/g, '/');
         await fs.mkdir(path.dirname(paths.resolve(sourceFilePath)), { recursive: true });
         await fs.writeFile(paths.resolve(sourceFilePath), doc.sourceFileBuffer, { flag: 'wx' });
         sourceFileHash = createHash('sha256').update(doc.sourceFileBuffer).digest('hex');
+      }
+      const artifacts = doc.mineruArtifacts;
+      const singleMineru = docs.length === 1;
+      let mineruZipPath: string | undefined;
+      let layoutJsonPath: string | undefined;
+      let contentListPath: string | undefined;
+      if (artifacts?.zipBuffer?.length) {
+        mineruZipPath = path.join(importDirRelative, singleMineru ? 'mineru-result.zip' : `sources/${id}-${safeFileNamePart(doc.fileName)}.mineru.zip`).replace(/\\/g, '/');
+        await writeBinaryIfPresent(paths.resolve(mineruZipPath), artifacts.zipBuffer);
+      }
+      const layoutJson = artifacts?.layoutFiles?.[0]?.json;
+      if (layoutJson !== undefined) {
+        layoutJsonPath = path.join(importDirRelative, singleMineru ? 'layout.json' : `sources/${id}-${safeFileNamePart(doc.fileName)}.layout.json`).replace(/\\/g, '/');
+        await writeJsonIfPresent(paths.resolve(layoutJsonPath), layoutJson);
+        combinedLayoutFiles.push(...(artifacts?.layoutFiles || [{ json: layoutJson }]));
+      } else if (artifacts?.layoutFiles?.length) {
+        combinedLayoutFiles.push(...artifacts.layoutFiles);
+      }
+      const contentListJson = artifacts?.contentListFiles?.[0]?.json;
+      if (contentListJson !== undefined) {
+        contentListPath = path.join(importDirRelative, singleMineru ? 'content_list.json' : `sources/${id}-${safeFileNamePart(doc.fileName)}.content_list.json`).replace(/\\/g, '/');
+        await writeJsonIfPresent(paths.resolve(contentListPath), contentListJson);
+        const rows = Array.isArray(contentListJson)
+          ? contentListJson
+          : (contentListJson && typeof contentListJson === 'object' && Array.isArray((contentListJson as { content_list?: unknown[] }).content_list)
+            ? (contentListJson as { content_list: unknown[] }).content_list
+            : []);
+        combinedContentLists.push(...rows);
       }
       tenderFilesJson.push({
         id,
         fileName: doc.fileName || '招标文件',
         markdownPath: relPath,
         ...(sourceFilePath ? { sourceFilePath, sourceFileHash } : {}),
+        ...(mineruZipPath ? { mineruZipPath } : {}),
+        ...(layoutJsonPath ? { layoutJsonPath } : {}),
+        ...(contentListPath ? { contentListPath } : {}),
+        ...(savedImages.length ? { imagesDir: imagesDirRelative } : {}),
         markdownChars: markdown.length,
         contentHash: doc.hash || shortHash(markdown),
         parserLabel: doc.parserLabel || undefined,
@@ -2003,12 +2095,62 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
         updatedAt: now(),
       });
     }
-    const tenderMarkdownPath = paths.resolve(path.join('technical-plan', 'tender-imports', importId, 'tender.md'));
-    const tenderOriginalPath = paths.resolve(path.join('technical-plan', 'tender-imports', importId, 'tender-original.md'));
+    combinedMarkdown = combineTenderMarkdown(sourceMarkdowns.length ? sourceMarkdowns : markdowns);
+    const tenderMarkdownPath = paths.resolve(path.join(importDirRelative, 'tender.md'));
+    const tenderOriginalPath = paths.resolve(path.join(importDirRelative, 'tender-original.md'));
     await writeMarkdownFile(tenderMarkdownPath, combinedMarkdown, 'tender');
     await writeMarkdownFile(tenderOriginalPath, combinedMarkdown, 'tender-original');
     const tenderMarkdownRelativePath = paths.relativize(tenderMarkdownPath);
     const tenderOriginalRelativePath = paths.relativize(tenderOriginalPath);
+    let blockIndexPath: string | undefined;
+    let structuredExtractPath: string | undefined;
+    try {
+      const persisted = await buildAndPersistTenderBlockIndex({
+        tenderMarkdownPath,
+        markdown: combinedMarkdown,
+        contentList: combinedContentLists.length ? combinedContentLists : undefined,
+        layoutFiles: combinedLayoutFiles,
+        images: writtenImages,
+        artifacts: {
+          zipPath: tenderFilesJson.length === 1 ? String(tenderFilesJson[0].mineruZipPath || '') || undefined : undefined,
+          layoutJsonPath: tenderFilesJson.length === 1 ? String(tenderFilesJson[0].layoutJsonPath || '') || undefined : undefined,
+          contentListPath: tenderFilesJson.length === 1 ? String(tenderFilesJson[0].contentListPath || '') || undefined : undefined,
+          imagesDir: writtenImages.length ? imagesDirRelative : undefined,
+          markdownPath: tenderMarkdownRelativePath,
+        },
+      });
+      blockIndexPath = persisted.indexPath ? paths.relativize(persisted.indexPath) : undefined;
+      structuredExtractPath = persisted.extractPath ? paths.relativize(persisted.extractPath) : undefined;
+      if (blockIndexPath) {
+        for (const file of tenderFilesJson) file.blockIndexPath = blockIndexPath;
+      }
+    } catch {
+      blockIndexPath = undefined;
+      structuredExtractPath = undefined;
+    }
+    await writeTenderImportManifestFile(tenderMarkdownPath, {
+      builtAt: now(),
+      files: tenderFilesJson.map((file) => ({
+        id: String(file.id || ''),
+        fileName: String(file.fileName || ''),
+        markdownPath: file.markdownPath ? String(file.markdownPath) : undefined,
+        sourceFilePath: file.sourceFilePath ? String(file.sourceFilePath) : undefined,
+        mineruZipPath: file.mineruZipPath ? String(file.mineruZipPath) : undefined,
+        layoutJsonPath: file.layoutJsonPath ? String(file.layoutJsonPath) : undefined,
+        contentListPath: file.contentListPath ? String(file.contentListPath) : undefined,
+        imagesDir: file.imagesDir ? String(file.imagesDir) : undefined,
+      })),
+      combined: {
+        tenderMarkdownPath: tenderMarkdownRelativePath,
+        tenderOriginalMarkdownPath: tenderOriginalRelativePath,
+        blockIndexPath,
+        structuredExtractPath,
+        imagesDir: writtenImages.length ? imagesDirRelative : undefined,
+        mineruZipPath: tenderFilesJson.length === 1 ? String(tenderFilesJson[0].mineruZipPath || '') || undefined : undefined,
+        layoutJsonPath: tenderFilesJson.length === 1 ? String(tenderFilesJson[0].layoutJsonPath || '') || undefined : undefined,
+        contentListPath: tenderFilesJson.length === 1 ? String(tenderFilesJson[0].contentListPath || '') || undefined : undefined,
+      },
+    }).catch(() => null);
 
     const previousMeta = await ensureMetaRow(projectId);
     await prisma.$transaction(async (tx) => {
@@ -2030,18 +2172,28 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
         tx,
       );
     });
-    const oldTenderPaths = [
-      previousMeta.tenderMarkdownPath,
-      previousMeta.tenderOriginalMarkdownPath,
-      ...loadTenderSourceFiles(previousMeta).map((file) => String(file.markdownPath || '')),
-      ...loadTenderSourceFiles(previousMeta).map((file) => String(file.sourceFilePath || '')),
-    ].filter((value): value is string => Boolean(value));
-    const oldTenderAbsolutePaths = oldTenderPaths.map((value) => paths.resolve(value));
-    await Promise.all(oldTenderAbsolutePaths.map((oldPath) => {
-      const relative = path.relative(paths.workspaceDir, oldPath);
-      if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return Promise.resolve();
-      return fs.rm(oldPath, { force: true }).catch(() => undefined);
-    }));
+    const previousImportRoot = tenderImportRootFromRelative(paths.workspaceDir, previousMeta.tenderMarkdownPath);
+    const nextImportRoot = tenderImportRootFromRelative(paths.workspaceDir, tenderMarkdownRelativePath);
+    if (previousImportRoot && previousImportRoot !== nextImportRoot) {
+      const relative = path.relative(paths.workspaceDir, previousImportRoot);
+      if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) {
+        await fs.rm(previousImportRoot, { recursive: true, force: true }).catch(() => undefined);
+      }
+    } else {
+      const oldTenderPaths = [
+        previousMeta.tenderMarkdownPath,
+        previousMeta.tenderOriginalMarkdownPath,
+        ...loadTenderSourceFiles(previousMeta).map((file) => String(file.markdownPath || '')),
+        ...loadTenderSourceFiles(previousMeta).map((file) => String(file.sourceFilePath || '')),
+        ...loadTenderSourceFiles(previousMeta).flatMap((file) => [file.mineruZipPath, file.layoutJsonPath, file.contentListPath].map((value) => String(value || ''))),
+      ].filter((value): value is string => Boolean(value));
+      await Promise.all(oldTenderPaths.map((value) => {
+        const oldPath = paths.resolve(value);
+        const relative = path.relative(paths.workspaceDir, oldPath);
+        if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return Promise.resolve();
+        return fs.rm(oldPath, { force: true }).catch(() => undefined);
+      }));
+    }
     return {
       success: true,
       message: '招标文件已导入',
@@ -2098,6 +2250,267 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     };
   }
 
+  async function pathExists(targetPath: string): Promise<boolean> {
+    try {
+      await fs.access(targetPath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function readJsonIfPresent(targetPath: string): Promise<unknown> {
+    if (!await pathExists(targetPath)) return undefined;
+    try {
+      return JSON.parse(await fs.readFile(targetPath, 'utf8'));
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function rebuildTenderArtifactsPreserveContent(projectId: number): Promise<ImportResult> {
+    const previousMeta = await ensureMetaRow(projectId);
+    if (!previousMeta.tenderMarkdownPath) {
+      return { success: false, message: '请先导入招标文件，再补建索引。已有目录和正文不会被改动。', state: await loadTechnicalPlan(projectId), markdown: '' };
+    }
+    const paths = createWorkspacePaths(projectId);
+    const currentMarkdown = await readTenderMarkdown(projectId).catch(() => '');
+    const sourceFiles = loadTenderSourceFiles(previousMeta);
+    if (!sourceFiles.length && !currentMarkdown.trim()) {
+      return { success: false, message: '未找到已导入的招标文件，无法补建索引。', state: await loadTechnicalPlan(projectId), markdown: '' };
+    }
+
+    const importRootAbs = tenderImportRootFromRelative(paths.workspaceDir, previousMeta.tenderMarkdownPath)
+      || path.dirname(paths.resolve(String(previousMeta.tenderMarkdownPath)));
+    const importDirRelative = path.relative(paths.workspaceDir, importRootAbs).replace(/\\/g, '/');
+    const imagesDirRelative = path.join(importDirRelative, 'images').replace(/\\/g, '/');
+    const imagesDirAbs = paths.resolve(imagesDirRelative);
+    const { parseDocument } = await import('../document/parser');
+    const { buildTenderStructuredExtract } = await import('../tasks/utils/tenderStructuredExtract');
+    const { nonFormatMarkdownFromIndex } = await import('./tenderBlockIndex');
+    const { describeTenderKnowledgeSync, syncProjectTenderKnowledgeBase } = await import('../knowledge-base/tenderProjectKnowledge');
+    const { writeTenderStructuredExtractFile } = await import('./tenderStructuredExtractPersistence');
+
+    const tenderFilesJson: Array<Record<string, unknown>> = [];
+    const combinedContentLists: unknown[] = [];
+    const combinedLayoutFiles: Array<{ json?: unknown }> = [];
+    const writtenImages: Array<{ name: string }> = [];
+    const sourceMarkdowns: string[] = [];
+    const docs = sourceFiles.length ? sourceFiles : [{
+      id: 'tender-01',
+      fileName: previousMeta.tenderFileName || '招标文件',
+      markdownPath: previousMeta.tenderMarkdownPath,
+      parserLabel: previousMeta.tenderParserLabel,
+    }];
+
+    for (let index = 0; index < docs.length; index++) {
+      const file = docs[index] as Record<string, unknown>;
+      const id = String(file.id || `tender-${String(index + 1).padStart(2, '0')}`);
+      const fileName = String(file.fileName || previousMeta.tenderFileName || '招标文件');
+      let markdown = '';
+      let parserLabel = file.parserLabel ? String(file.parserLabel) : (previousMeta.tenderParserLabel || undefined);
+      let sourceFilePath = file.sourceFilePath ? String(file.sourceFilePath) : undefined;
+      let sourceFileHash = file.sourceFileHash ? String(file.sourceFileHash) : undefined;
+      let mineruZipPath = file.mineruZipPath ? String(file.mineruZipPath) : undefined;
+      let layoutJsonPath = file.layoutJsonPath ? String(file.layoutJsonPath) : undefined;
+      let contentListPath = file.contentListPath ? String(file.contentListPath) : undefined;
+      const existingMarkdownPath = file.markdownPath ? String(file.markdownPath) : previousMeta.tenderMarkdownPath;
+      if (existingMarkdownPath) {
+        try { markdown = (await fs.readFile(paths.resolve(existingMarkdownPath), 'utf8')).trim(); } catch { markdown = ''; }
+      }
+      if (!markdown) markdown = currentMarkdown.trim();
+
+      const sourceAbs = sourceFilePath ? paths.resolve(sourceFilePath) : '';
+      if (sourceAbs && await pathExists(sourceAbs)) {
+        try {
+          const parsed = await parseDocument(sourceAbs, { keepImages: true, retainMineruArtifacts: true, preferMineru: true });
+          if (String(parsed.markdown || '').trim()) markdown = String(parsed.markdown || '').trim();
+          parserLabel = parsed.parserLabel || parserLabel;
+          const artifacts = parsed.mineruArtifacts;
+          const singleMineru = docs.length === 1;
+          if (artifacts?.zipBuffer?.length) {
+            mineruZipPath = path.join(importDirRelative, singleMineru ? 'mineru-result.zip' : `sources/${id}-${safeFileNamePart(fileName)}.mineru.zip`).replace(/\\/g, '/');
+            await writeBinaryIfPresent(paths.resolve(mineruZipPath), artifacts.zipBuffer);
+          }
+          const layoutJson = artifacts?.layoutFiles?.[0]?.json;
+          if (layoutJson !== undefined) {
+            layoutJsonPath = path.join(importDirRelative, singleMineru ? 'layout.json' : `sources/${id}-${safeFileNamePart(fileName)}.layout.json`).replace(/\\/g, '/');
+            await writeJsonIfPresent(paths.resolve(layoutJsonPath), layoutJson);
+            combinedLayoutFiles.push(...(artifacts?.layoutFiles || [{ json: layoutJson }]));
+          } else if (artifacts?.layoutFiles?.length) {
+            combinedLayoutFiles.push(...artifacts.layoutFiles);
+          }
+          const contentListJson = artifacts?.contentListFiles?.[0]?.json;
+          if (contentListJson !== undefined) {
+            contentListPath = path.join(importDirRelative, singleMineru ? 'content_list.json' : `sources/${id}-${safeFileNamePart(fileName)}.content_list.json`).replace(/\\/g, '/');
+            await writeJsonIfPresent(paths.resolve(contentListPath), contentListJson);
+            const rows = Array.isArray(contentListJson)
+              ? contentListJson
+              : (contentListJson && typeof contentListJson === 'object' && Array.isArray((contentListJson as { content_list?: unknown[] }).content_list)
+                ? (contentListJson as { content_list: unknown[] }).content_list
+                : []);
+            combinedContentLists.push(...rows);
+          }
+          const imagePrefix = docs.length > 1 ? `${id}-` : '';
+          const savedImages = await writeTenderImportImages(imagesDirAbs, parsed.images || [], imagePrefix);
+          if (savedImages.length) writtenImages.push(...savedImages);
+        } catch {
+          // Keep the already imported markdown and any existing artifacts.
+        }
+      }
+
+      if (!combinedLayoutFiles.length && layoutJsonPath && await pathExists(paths.resolve(layoutJsonPath))) {
+        const json = await readJsonIfPresent(paths.resolve(layoutJsonPath));
+        if (json !== undefined) combinedLayoutFiles.push({ json });
+      }
+      if (contentListPath && await pathExists(paths.resolve(contentListPath))) {
+        const json = await readJsonIfPresent(paths.resolve(contentListPath));
+        const rows = Array.isArray(json)
+          ? json
+          : (json && typeof json === 'object' && Array.isArray((json as { content_list?: unknown[] }).content_list)
+            ? (json as { content_list: unknown[] }).content_list
+            : []);
+        if (rows.length) combinedContentLists.push(...rows);
+      }
+
+      const relPath = existingMarkdownPath || path.join(importDirRelative, 'sources', `${id}-${safeFileNamePart(fileName)}.md`).replace(/\\/g, '/');
+      if (relPath !== previousMeta.tenderMarkdownPath && relPath !== previousMeta.tenderOriginalMarkdownPath) {
+        await writeMarkdownFile(paths.resolve(relPath), markdown, id);
+      }
+      sourceMarkdowns.push(markdown);
+      tenderFilesJson.push({
+        ...file,
+        id,
+        fileName,
+        markdownPath: relPath,
+        ...(sourceFilePath ? { sourceFilePath, sourceFileHash } : {}),
+        ...(mineruZipPath ? { mineruZipPath } : {}),
+        ...(layoutJsonPath ? { layoutJsonPath } : {}),
+        ...(contentListPath ? { contentListPath } : {}),
+        ...(writtenImages.length ? { imagesDir: imagesDirRelative } : {}),
+        markdownChars: markdown.length,
+        contentHash: shortHash(markdown),
+        parserLabel,
+        importedAt: file.importedAt || previousMeta.tenderImportedAt || now(),
+        updatedAt: now(),
+      });
+    }
+
+    const combinedMarkdown = combineTenderMarkdown(sourceMarkdowns.length ? sourceMarkdowns : [currentMarkdown]);
+    if (!combinedMarkdown.trim()) {
+      return { success: false, message: '已导入的招标文件内容为空，无法补建索引。', state: await loadTechnicalPlan(projectId), markdown: '' };
+    }
+    const tenderMarkdownPath = paths.resolve(String(previousMeta.tenderMarkdownPath));
+    const tenderOriginalRel = previousMeta.tenderOriginalMarkdownPath || String(previousMeta.tenderMarkdownPath).replace(/tender\.md$/u, 'tender-original.md');
+    const tenderOriginalPath = paths.resolve(tenderOriginalRel);
+    await fs.writeFile(tenderMarkdownPath, `${combinedMarkdown}\n`, 'utf8');
+    await fs.writeFile(tenderOriginalPath, `${combinedMarkdown}\n`, 'utf8');
+    const tenderMarkdownRelativePath = paths.relativize(tenderMarkdownPath);
+    const tenderOriginalRelativePath = paths.relativize(tenderOriginalPath);
+
+    let blockIndexPath: string | undefined;
+    let structuredExtractPath: string | undefined;
+    let remainingMarkdown: string | undefined;
+    try {
+      const persisted = await buildAndPersistTenderBlockIndex({
+        tenderMarkdownPath,
+        markdown: combinedMarkdown,
+        contentList: combinedContentLists.length ? combinedContentLists : undefined,
+        layoutFiles: combinedLayoutFiles,
+        images: writtenImages,
+        artifacts: {
+          zipPath: tenderFilesJson.length === 1 ? String(tenderFilesJson[0].mineruZipPath || '') || undefined : undefined,
+          layoutJsonPath: tenderFilesJson.length === 1 ? String(tenderFilesJson[0].layoutJsonPath || '') || undefined : undefined,
+          contentListPath: tenderFilesJson.length === 1 ? String(tenderFilesJson[0].contentListPath || '') || undefined : undefined,
+          imagesDir: writtenImages.length ? imagesDirRelative : undefined,
+          markdownPath: tenderMarkdownRelativePath,
+        },
+      });
+      blockIndexPath = persisted.indexPath ? paths.relativize(persisted.indexPath) : undefined;
+      structuredExtractPath = persisted.extractPath ? paths.relativize(persisted.extractPath) : undefined;
+      if (blockIndexPath) {
+        for (const file of tenderFilesJson) file.blockIndexPath = blockIndexPath;
+      }
+      if (persisted.index?.officialFormat?.locked) {
+        remainingMarkdown = nonFormatMarkdownFromIndex(persisted.index);
+      }
+    } catch {
+      blockIndexPath = undefined;
+      structuredExtractPath = undefined;
+    }
+
+    if (!structuredExtractPath) {
+      try {
+        const extract = buildTenderStructuredExtract({
+          tenderMarkdown: combinedMarkdown,
+          tenderOriginalMarkdown: combinedMarkdown,
+        });
+        const extractAbs = await writeTenderStructuredExtractFile(tenderMarkdownPath, extract);
+        structuredExtractPath = extractAbs ? paths.relativize(extractAbs) : undefined;
+      } catch {
+        structuredExtractPath = undefined;
+      }
+    }
+
+    await writeTenderImportManifestFile(tenderMarkdownPath, {
+      builtAt: now(),
+      rebuilt: true,
+      preservedContent: true,
+      files: tenderFilesJson.map((file) => ({
+        id: String(file.id || ''),
+        fileName: String(file.fileName || ''),
+        markdownPath: file.markdownPath ? String(file.markdownPath) : undefined,
+        sourceFilePath: file.sourceFilePath ? String(file.sourceFilePath) : undefined,
+        mineruZipPath: file.mineruZipPath ? String(file.mineruZipPath) : undefined,
+        layoutJsonPath: file.layoutJsonPath ? String(file.layoutJsonPath) : undefined,
+        contentListPath: file.contentListPath ? String(file.contentListPath) : undefined,
+        imagesDir: file.imagesDir ? String(file.imagesDir) : undefined,
+      })),
+      combined: {
+        tenderMarkdownPath: tenderMarkdownRelativePath,
+        tenderOriginalMarkdownPath: tenderOriginalRelativePath,
+        blockIndexPath,
+        structuredExtractPath,
+        imagesDir: writtenImages.length ? imagesDirRelative : undefined,
+        mineruZipPath: tenderFilesJson.length === 1 ? String(tenderFilesJson[0].mineruZipPath || '') || undefined : undefined,
+        layoutJsonPath: tenderFilesJson.length === 1 ? String(tenderFilesJson[0].layoutJsonPath || '') || undefined : undefined,
+        contentListPath: tenderFilesJson.length === 1 ? String(tenderFilesJson[0].contentListPath || '') || undefined : undefined,
+      },
+    }).catch(() => null);
+
+    await updateMeta(projectId, {
+      tenderMarkdownHash: shortHash(combinedMarkdown),
+      tenderMarkdownChars: combinedMarkdown.length,
+      tenderOriginalMarkdownPath: tenderOriginalRelativePath,
+      tenderOriginalMarkdownHash: shortHash(combinedMarkdown),
+      tenderOriginalMarkdownChars: combinedMarkdown.length,
+      tenderParserLabel: tenderFilesJson.length === 1 ? (tenderFilesJson[0].parserLabel as string | undefined) || previousMeta.tenderParserLabel : previousMeta.tenderParserLabel,
+      tenderFilesJson: jsonOrNull(tenderFilesJson),
+    });
+
+    const logs: string[] = ['已补建招标文件分块索引和版面产物，已有目录和正文均保留。'];
+    try {
+      const syncResult = await syncProjectTenderKnowledgeBase({
+        prisma,
+        projectId,
+        tenderMarkdown: combinedMarkdown,
+        tenderFileName: previousMeta.tenderFileName,
+        forceUpdate: true,
+        ...(remainingMarkdown !== undefined ? { remainingMarkdown, excludedFormat: true } : {}),
+      });
+      logs.push(describeTenderKnowledgeSync(syncResult));
+    } catch (error) {
+      logs.push(`本项目招标文件知识库未更新：${error instanceof Error ? error.message : String(error)}。目录和正文未被改动。`);
+    }
+
+    return {
+      success: true,
+      message: logs.join(''),
+      state: await loadTechnicalPlan(projectId),
+      markdown: combinedMarkdown,
+    };
+  }
+
   return {
     loadTechnicalPlan,
     updateTechnicalPlan,
@@ -2117,12 +2530,14 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     clear,
     readTenderMarkdown,
     readOriginalTenderMarkdown,
+    readTenderOriginalMarkdown: readOriginalTenderMarkdown,
     readTenderSourceMarkdown,
     readTenderSourceDocx,
     readOriginalPlanMarkdown,
     prepareBidSectionExtraction,
     importTenderDocument,
     importOriginalPlanDocument,
+    rebuildTenderArtifactsPreserveContent,
     checkBidSections,
   };
 }

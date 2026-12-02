@@ -1,4 +1,4 @@
-import type { AgentModeScenariosConfig, ConfiguredTextModelProvider, FileParserConfig, ImageModelConfig, ImageModelProfiles, TextModelConfig, TextModelProfiles, UpdateChannel } from '../../shared/types';
+import type { AgentModeScenariosConfig, ConfiguredTextModelProvider, FileParserConfig, TextModelConfig, TextModelProfiles, UpdateChannel, VectorEndpointConfig } from '../../shared/types';
 
 export interface SettingsPageState {
   textModel: Omit<TextModelConfig, 'context_length_limit' | 'concurrency_limit'> & {
@@ -7,11 +7,9 @@ export interface SettingsPageState {
     provider: ConfiguredTextModelProvider;
   };
   textModelProfiles: TextModelProfiles;
-  imageModel: Omit<ImageModelConfig, 'concurrency_limit'> & {
-    concurrency_limit: number | '';
-  };
-  imageModelProfiles: ImageModelProfiles;
   fileParser: FileParserConfig;
+  embeddingModel: VectorEndpointConfig;
+  rerankModel: VectorEndpointConfig;
   agentModeScenarios: AgentModeScenariosConfig;
   general: {
     developer_mode: boolean;

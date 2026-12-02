@@ -3,11 +3,15 @@
 // 与桌面 knowledge-base/types.ts 一致（不像 technical_plan 的混合大小写）。
 // upload/retry/startMatching/migrateLegacy 暂不实现（P4 文件上传 + P6 任务引擎）；
 // onEvent 推送待 P6 SSE。getOutlineReferences 供 technical_plan 跨域参考文档选择。
-import { http } from './http';
+import { http, readHttpErrorMessage } from './http';
 
 export interface KnowledgeFolderDto {
   id: string;
   name: string;
+  kind?: string;
+  project_id?: number | null;
+  project_name?: string;
+  project_code?: string;
   sort_order: number;
   created_at: string;
   updated_at: string;
@@ -154,3 +158,56 @@ export const knowledgeBaseApi = {
       .then((r) => r.data);
   },
 };
+
+export interface KnowledgeDocumentVectorIndexStatus {
+  documentId: string;
+  folderId: string;
+  folderName: string;
+  fileName: string;
+  parseStatus: string;
+  itemCount: number;
+  status: string;
+  indexedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  deletedCount?: number;
+  modelName?: string;
+  lastSuccessAt: string | null;
+  lastFailedAt: string | null;
+  lastAttemptAt: string | null;
+  error: string;
+  message: string;
+}
+
+export async function getKnowledgeEmbeddingsStatus(): Promise<{
+  success: boolean;
+  ready: boolean;
+  reason?: string;
+  meta?: { modelName: string; dimension: number; status: string; message: string } | null;
+  documents?: KnowledgeDocumentVectorIndexStatus[];
+}> {
+  const { data } = await http.get('/knowledge-base/embeddings/status');
+  return data as any;
+}
+
+export async function backfillKnowledgeEmbeddings(): Promise<{
+  success: boolean;
+  message: string;
+  report?: Record<string, unknown>;
+}> {
+  try {
+    // 必须发 JSON 对象：axios post(null) 在 Fastify 5 上会变成不被接受的 Content-Type，返回 415。
+    const { data } = await http.post(
+      '/knowledge-base/embeddings/backfill',
+      {},
+      { timeout: 10 * 60 * 1000, headers: { 'Content-Type': 'application/json' } },
+    );
+    return data as {
+      success: boolean;
+      message: string;
+      report?: Record<string, unknown>;
+    };
+  } catch (error) {
+    throw new Error(readHttpErrorMessage(error, '重建知识库向量索引失败'));
+  }
+}

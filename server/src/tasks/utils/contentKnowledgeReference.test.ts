@@ -5,8 +5,10 @@ import {
   buildSectionKnowledgeReference,
   composeKnowledgeMaterials,
   normalizeCompositeKnowledgeItemId,
+  collectTenderRequirementParts,
   resolveReferenceDocumentIds,
   resolveReferenceItemIds,
+  resolveTenderMarkdownForRetrieval,
   restrictKnowledgeContentMap,
   restrictKnowledgePool,
 } from './contentKnowledgeReference';
@@ -166,4 +168,28 @@ test('payload reference ids win when present, otherwise stored plan is used', ()
   assert.deepEqual(resolveReferenceItemIds({ referenceKnowledgeItemIds: ['ui-doc::K2'] }, stored), ['ui-doc::K2']);
   assert.deepEqual(resolveReferenceItemIds({}, stored), ['stored-doc::K1']);
   assert.deepEqual(resolveReferenceDocumentIds({ referenceKnowledgeDocumentIds: [] }, stored), []);
+});
+
+test('有招标文件知识库时不再用整份招标原文做二次检索底稿', () => {
+  const full = '# 采购需求\n\n中标人应每月巡检不少于两次。\n\n# 8 投标文件格式\n\n请按格式填写。\n';
+  const formatOnly = '# 8 投标文件格式\n\n请按格式填写。\n';
+  assert.equal(resolveTenderMarkdownForRetrieval({
+    tenderMarkdown: full,
+    tenderFormatMarkdown: formatOnly,
+    tenderKnowledgeMaterials: [{ id: 'tender::ops', title: '运维', content: '中标人应每月巡检不少于两次。' }],
+  }), formatOnly);
+  assert.equal(resolveTenderMarkdownForRetrieval({
+    tenderMarkdown: full,
+    tenderFormatMarkdown: formatOnly,
+    tenderKnowledgeMaterials: [],
+  }), full);
+  const parts = collectTenderRequirementParts({
+    chapter: { id: 's-service', title: '售后服务方案' },
+    tenderMarkdown: full,
+    tenderFormatMarkdown: formatOnly,
+    tenderKnowledgeMaterials: [{ id: 'tender::ops', title: '运维保障要求', content: '中标人应每月巡检不少于两次。' }],
+  });
+  assert.equal(parts.tenderMarkdown, formatOnly);
+  assert.match(parts.tenderRequirementText, /每月巡检不少于两次/);
+  assert.equal(parts.tenderMarkdown.includes('每月巡检不少于两次'), false);
 });

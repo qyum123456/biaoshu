@@ -14,7 +14,7 @@ export interface CollectedImports {
   officeMissing: boolean;
 }
 
-export async function collectParsedImports(req: FastifyRequest, options: { retainDocxSource?: boolean } = {}): Promise<CollectedImports> {
+export async function collectParsedImports(req: FastifyRequest, options: { retainDocxSource?: boolean; keepImages?: boolean; retainMineruArtifacts?: boolean } = {}): Promise<CollectedImports> {
   const uploads: Array<{ fileName: string; tmpDir: string; tmpPath: string; sourceFileBuffer?: Buffer }> = [];
   const errors: string[] = [];
   let officeMissing = false;
@@ -48,7 +48,10 @@ export async function collectParsedImports(req: FastifyRequest, options: { retai
       const index = nextUpload++;
       const { fileName, tmpDir, tmpPath, sourceFileBuffer } = uploads[index];
       try {
-        const result = await parseDocument(tmpPath);
+        const result = await parseDocument(tmpPath, {
+          keepImages: options.keepImages === true || options.retainMineruArtifacts === true,
+          retainMineruArtifacts: options.retainMineruArtifacts === true,
+        });
         parsed[index] = { fileName, ...result, ...(sourceFileBuffer ? { sourceFileBuffer } : {}) };
       } catch (error) {
         if (isLibreOfficeMissingError(error)) officeMissing = true;

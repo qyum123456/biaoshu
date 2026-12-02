@@ -31,34 +31,15 @@ export interface ModelListResult {
   models: string[];
 }
 
-export interface ImageModelTestResult {
-  success: boolean;
-  message: string;
-  image_url?: string;
-  image_data?: string;
-  mime_type?: string;
-}
-
-export type ImageModelProvider = 'aliyun' | 'custom';
-export type ImageModelStatus = 'untested' | 'available' | 'unavailable';
-export type ImageModelSize = 'auto' | '512' | '1K' | '2K' | '4K' | '1024x1024' | '1536x1024' | '1024x1536' | '2048x2048' | '2048x1152' | '3840x2160' | '2160x3840';
-
-export interface ImageModelConfig {
-  provider: ImageModelProvider;
-  base_url?: string;
-  api_key: string;
-  model_name: string;
-  image_size: ImageModelSize;
-  request_mode: AiRequestMode;
-  concurrency_limit: number;
-  status?: ImageModelStatus;
-  tested_at?: string;
-  last_error?: string;
-}
-
-export type ImageModelProfiles = Record<ImageModelProvider, ImageModelConfig>;
 
 export type FileParserProvider = 'local' | 'mineru';
+
+export interface VectorEndpointConfig {
+  api_key: string;
+  base_url: string;
+  model_name: string;
+  timeout_ms?: number;
+}
 
 export interface FileParserConfig {
   provider: FileParserProvider;
@@ -75,8 +56,8 @@ export interface AgentModeScenariosConfig {
 }
 
 export interface ClientConfig extends AiConfig {
-  image_model: ImageModelConfig;
-  image_model_profiles: ImageModelProfiles;
+  embedding_model: VectorEndpointConfig;
+  rerank_model: VectorEndpointConfig;
   file_parser: FileParserConfig;
   agent_mode_scenarios: AgentModeScenariosConfig;
   update_channel?: UpdateChannel;

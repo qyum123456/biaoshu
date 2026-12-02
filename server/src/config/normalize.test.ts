@@ -30,14 +30,14 @@ test('migrates removed text providers to custom without losing their active prof
   assert.equal(normalized.concurrency_limit, 7);
 });
 
-test('migrates removed image providers to custom and keeps profile credentials', () => {
+test('drops legacy image model settings from normalized config', () => {
   const normalized = normalizeConfig({
     text_model_provider: 'deepseek',
     image_model: {
       provider: 'google-ai-studio',
-      api_key: '',
-      base_url: '',
-      model_name: '',
+      api_key: 'image-key',
+      base_url: 'https://image.example/v1',
+      model_name: 'image-model',
     },
     image_model_profiles: {
       'google-ai-studio': {
@@ -49,8 +49,34 @@ test('migrates removed image providers to custom and keeps profile credentials',
     },
   });
 
-  assert.equal(normalized.image_model.provider, 'custom');
-  assert.equal(normalized.image_model.api_key, 'image-key');
-  assert.equal(normalized.image_model.base_url, 'https://image.example/v1');
-  assert.equal(normalized.image_model.model_name, 'image-model');
+  assert.equal(normalized.image_model, undefined);
+  assert.equal(normalized.image_model_profiles, undefined);
+});
+
+test('keeps embedding and rerank model settings and fills defaults', () => {
+  const normalized = normalizeConfig({
+    embedding_model: {
+      base_url: 'http://192.168.1.52:8001/v1/embeddings',
+      model_name: 'bge',
+      api_key: 'embed-key',
+    },
+    rerank_model: {
+      base_url: 'http://192.168.1.52:8001/v1/rerank',
+      model_name: 'bge',
+    },
+  });
+  assert.equal(normalized.embedding_model.base_url, 'http://192.168.1.52:8001/v1/embeddings');
+  assert.equal(normalized.embedding_model.model_name, 'bge');
+  assert.equal(normalized.embedding_model.api_key, 'embed-key');
+  assert.equal(normalized.rerank_model.base_url, 'http://192.168.1.52:8001/v1/rerank');
+  assert.equal(normalized.rerank_model.model_name, 'bge');
+  assert.equal(normalized.rerank_model.api_key, '');
+});
+
+test('empty embedding settings fall back to default local endpoints', () => {
+  const normalized = normalizeConfig({});
+  assert.equal(normalized.embedding_model.base_url.includes('/v1/embeddings'), true);
+  assert.equal(normalized.rerank_model.base_url.includes('/v1/rerank'), true);
+  assert.ok(normalized.embedding_model.model_name);
+  assert.ok(normalized.rerank_model.model_name);
 });

@@ -71,6 +71,9 @@ export const technicalPlanApi = {
     files.forEach((f) => fd.append('files', f, f.name));
     return http.post<ImportResult>('/technical-plan/import-tender-document', fd, { timeout: 10 * 60 * 1000 }).then((r) => r.data);
   },
+  rebuildTenderArtifacts(): Promise<ImportResult> {
+    return http.post<ImportResult>('/technical-plan/rebuild-tender-artifacts', {}, { timeout: 10 * 60 * 1000 }).then((r) => r.data);
+  },
   importOriginalPlanDocument(files: File[]): Promise<ImportResult> {
     const fd = new FormData();
     if (files[0]) fd.append('file', files[0], files[0].name);

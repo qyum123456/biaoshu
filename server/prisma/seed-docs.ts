@@ -22,7 +22,6 @@ const SEED: { id: string; section: Section; title: string; file: string; sortOrd
   { id: 'usage-08', section: 'usage', title: '提示词管理使用教程', file: '使用/09-提示词管理.md', sortOrder: 8 },
   { id: 'faq', section: 'faq', title: '常见问题', file: '使用/06-常见问题.md', sortOrder: 1 },
   { id: 'config-01', section: 'config', title: '配置文本模型', file: '配置/01-配置文本模型.md', sortOrder: 1 },
-  { id: 'config-02', section: 'config', title: '配置生图模型', file: '配置/02-配置生图模型.md', sortOrder: 2 },
   { id: 'config-03', section: 'config', title: '选择文件解析方式', file: '配置/03-选择文件解析方式.md', sortOrder: 3 },
   { id: 'config-04', section: 'config', title: '智能体配置', file: '配置/04-智能体配置.md', sortOrder: 4 },
 ];

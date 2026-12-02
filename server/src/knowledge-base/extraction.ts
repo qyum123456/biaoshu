@@ -488,6 +488,7 @@ export async function runKnowledgeExtraction(params: RunKnowledgeExtractionParam
         message: `整理完成，共 ${savedItems.length} 条`,
         itemCount: savedItems.length,
       });
+      void indexSavedKnowledgeItems(store, documentId);
       return;
     }
 
@@ -521,6 +522,7 @@ export async function runKnowledgeExtraction(params: RunKnowledgeExtractionParam
       });
       return { final_item_count: finalItems.length, report };
     });
+    void indexSavedKnowledgeItems(store, documentId);
     await emitProgress(store, projectId, documentId, {
       status: 'success',
       progress: 100,
@@ -540,5 +542,15 @@ export async function runKnowledgeExtraction(params: RunKnowledgeExtractionParam
     });
   } finally {
     unregisterActiveExtraction(documentId);
+  }
+}
+
+
+async function indexSavedKnowledgeItems(store: { indexDocumentEmbeddings?: (documentId: string) => Promise<unknown> }, documentId: string): Promise<void> {
+  if (!store.indexDocumentEmbeddings) return;
+  try {
+    await store.indexDocumentEmbeddings(documentId);
+  } catch (error) {
+    console.warn('[knowledge-base] 向量索引失败，将在检索时回退到字面检索：', error instanceof Error ? error.message : error);
   }
 }

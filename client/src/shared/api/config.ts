@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { http } from './http';
+import { http, readHttpErrorMessage } from './http';
 import type { ClientConfig, ConfigSaveResult } from '../types/config';
 import type { DeveloperTextTokenStats } from '../types/ipc';
 
@@ -56,4 +56,40 @@ export async function fetchTokenStats(): Promise<DeveloperTextTokenStats> {
 export async function resetTokenStats(): Promise<DeveloperTextTokenStats> {
   const { data } = await http.post<DeveloperTextTokenStats>('/config/token-stats/reset');
   return data;
+}
+
+export interface VectorModelTestResult {
+  success: boolean;
+  message: string;
+  model?: string;
+  dimension?: number;
+  scores?: number[];
+}
+
+export async function testEmbeddingModel(config: { base_url?: string; model_name?: string; api_key?: string; timeout_ms?: number }): Promise<VectorModelTestResult> {
+  try {
+    const { data } = await http.post<VectorModelTestResult>('/config/embedding-model/test', {
+      base_url: config.base_url || '',
+      model_name: config.model_name || '',
+      api_key: config.api_key || '',
+      timeout_ms: config.timeout_ms,
+    }, { timeout: 30000, headers: { 'Content-Type': 'application/json' } });
+    return data;
+  } catch (error) {
+    return { success: false, message: readHttpErrorMessage(error, '向量化模型测试失败') };
+  }
+}
+
+export async function testRerankModel(config: { base_url?: string; model_name?: string; api_key?: string; timeout_ms?: number }): Promise<VectorModelTestResult> {
+  try {
+    const { data } = await http.post<VectorModelTestResult>('/config/rerank-model/test', {
+      base_url: config.base_url || '',
+      model_name: config.model_name || '',
+      api_key: config.api_key || '',
+      timeout_ms: config.timeout_ms,
+    }, { timeout: 30000, headers: { 'Content-Type': 'application/json' } });
+    return data;
+  } catch (error) {
+    return { success: false, message: readHttpErrorMessage(error, '重排模型测试失败') };
+  }
 }

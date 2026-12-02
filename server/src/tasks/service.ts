@@ -34,6 +34,7 @@ import type {
   TaskSnapshot,
   TaskType,
 } from './types';
+import { mergeBackgroundTaskUpdate } from './utils/taskUpdateMerge';
 
 // duplicate-analysis 的负载签名：文件集合变了才允许重跑，否则复用（移植自桌面）。
 function createDuplicateCheckPayloadSignature(payload: Record<string, unknown> | undefined): string {
@@ -66,6 +67,7 @@ interface TaskServiceDeps {
     persistContentGenerationSnapshot?(projectId: number, snapshot: { sections: Record<string, any>; plans: Record<string, any>; runtime: unknown }): Promise<void>;
     readTenderMarkdown(projectId: number): Promise<string>;
     readOriginalTenderMarkdown(projectId: number): Promise<string>;
+    readTenderOriginalMarkdown?(projectId: number): Promise<string>;
     readTenderSourceMarkdown(projectId: number, sourceId: string): Promise<string>;
     readOriginalPlanMarkdown(projectId: number): Promise<string>;
     prepareBidSectionExtraction(projectId: number): Promise<Record<string, unknown>>;
@@ -267,7 +269,6 @@ function wrapAiForRunner(
     getConfig: () => config,
     isDeveloperMode: () => false,
     listModels: (cfg) => aiService.listModels(cfg || config),
-    testImageModel: (cfg) => aiService.testImageModel(cfg || config),
   };
 }
 
@@ -348,6 +349,7 @@ export class TaskService {
           : undefined,
         readTenderMarkdown: () => ts.readTenderMarkdown(projectId),
         readOriginalTenderMarkdown: () => ts.readOriginalTenderMarkdown(projectId),
+        readTenderOriginalMarkdown: () => (ts.readTenderOriginalMarkdown ?? ts.readOriginalTenderMarkdown)(projectId),
         readTenderSourceMarkdown: (sourceId: string) => ts.readTenderSourceMarkdown(projectId, sourceId),
         readOriginalPlanMarkdown: () => ts.readOriginalPlanMarkdown(projectId),
         prepareBidSectionExtraction: () => ts.prepareBidSectionExtraction(projectId),
@@ -482,16 +484,8 @@ export class TaskService {
     const updateTask = async (partial: Partial<BackgroundTaskState>, shouldPersist?: boolean, eventPatch?: Record<string, unknown>): Promise<BackgroundTaskState> => {
       const activeTask = ps.activeTasks.get(type);
       if (activeTask?.task_id !== task.task_id) return currentTask;
-      const nextStatus = currentTask.status === 'pausing' && partial.status === 'running' ? 'pausing' : partial.status || currentTask.status;
       currentTask = {
-        ...currentTask,
-        ...partial,
-        progress: partial.progress === undefined
-          ? currentTask.progress
-          : Math.max(Number(currentTask.progress || 0), Number(partial.progress || 0)),
-        status: nextStatus,
-        pause_requested: partial.pause_requested === false ? false : taskControl.pauseRequested || Boolean(partial.pause_requested),
-        logs: partial.logs ? partial.logs : currentTask.logs,
+        ...mergeBackgroundTaskUpdate(currentTask, partial, { pauseRequested: taskControl.pauseRequested }),
         updated_at: now(),
       } as BackgroundTaskState;
       ps.activeTasks.set(type, currentTask);

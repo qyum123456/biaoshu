@@ -22,8 +22,8 @@ import { DEFAULT_EXPORT_FORMAT } from '../../../shared/types/exportFormat';
 import type { SectionId } from '../../../shared/types/navigation';
 import { buildExportFormatCssVars } from '../../../shared/utils/exportFormatCss';
 import { applyResponseFormatRules, extractResponseFormatRules } from '../utils/responseFormatRules';
-import { collectContentGenerationLeaves } from '../utils/contentGenerationTargets';
-import { hasRunningTechnicalPlanTask, trimTaskLogs } from '../utils/progressFallback';
+import { collectContentGenerationLeaves, isContentInventoryIncomplete } from '../utils/contentGenerationTargets';
+import { hasRunningTechnicalPlanTask, mergeIncomingBackgroundTask, trimTaskLogs } from '../utils/progressFallback';
 
 interface TechnicalPlanHomeProps {
   workflowKind: TechnicalPlanWorkflowKind;
@@ -329,11 +329,7 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
   const isContentGenerating = contentTaskStatus === 'running' || contentTaskStatus === 'pausing';
   const isContentPaused = contentTaskStatus === 'paused';
   const contentGenerationIncomplete = Boolean(state.outlineData?.outline?.length)
-    && collectContentGenerationLeaves(state.outlineData?.outline || [])
-      .some((item) => {
-        const section = state.contentGenerationSections?.[item.id];
-        return section?.status !== 'success' || !String(section.content || '').trim();
-      });
+    && isContentInventoryIncomplete(state.outlineData?.outline || [], state.contentGenerationSections);
   const isExporting = exportProgress.running;
   const filteredExportTemplates = useMemo(() => {
     const keyword = exportTemplateSearch.trim().toLowerCase();
@@ -633,14 +629,22 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
     const unsubscribe = window.yibiao.tasks.onTaskEvent<typeof state>((event) => {
       lastTaskSseAtRef.current = Date.now();
       const taskType = (event.task as { type?: string } | undefined)?.type;
-      const latestTask = trimTaskLogs(event.task as BackgroundTaskState | undefined);
+      const incomingTask = trimTaskLogs(event.task as BackgroundTaskState | undefined);
+      const latestTask = incomingTask;
       const technicalPlan = event.technicalPlanPatch || event.technicalPlan;
 
-      if (taskType === 'content-generation' && latestTask?.status === 'success') {
+      if (taskType === 'content-generation' && incomingTask?.status === 'success') {
         void refreshProject();
       }
 
       if (!technicalPlan) {
+        if (taskType === 'content-generation' && incomingTask) {
+          setState((prev) => {
+            const nextTask = mergeIncomingBackgroundTask(prev.contentGenerationTask, incomingTask);
+            if (nextTask === prev.contentGenerationTask) return prev;
+            return { ...prev, contentGenerationTask: nextTask };
+          });
+        }
         return;
       }
 
@@ -748,7 +752,7 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
               : prev.outlineData;
           return {
             ...prev,
-            contentGenerationTask: latestTask || trimTaskLogs(technicalPlan.contentGenerationTask),
+            contentGenerationTask: mergeIncomingBackgroundTask(prev.contentGenerationTask, incomingTask) || trimTaskLogs(technicalPlan.contentGenerationTask),
             outlineMode: technicalPlan.outlineMode ?? prev.outlineMode,
             referenceKnowledgeDocumentIds: Array.isArray(technicalPlan.referenceKnowledgeDocumentIds)
               ? technicalPlan.referenceKnowledgeDocumentIds
@@ -1084,7 +1088,7 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
         label: '预览 Word',
         icon: <ToolbarOutlineIcon />,
         disabled: isContentGenerating || isExporting || !state.outlineData || (contentGenerationIncomplete && !isContentPaused),
-        tooltip: isContentGenerating ? '正文生成或暂停处理中，完成暂停后再预览' : isExporting ? 'Word 正在导出，请稍候' : isContentPaused ? '正文生成已暂停，可预览当前已完成内容' : generatedContentCount ? '预览即将导出的官方格式 Word，可编辑空白后保存再导出' : '可先预览空目录文档，建议先生成正文',
+        tooltip: isContentGenerating ? '正文生成或暂停处理中，完成暂停后再预览' : isExporting ? 'Word 正在导出，请稍候' : isContentPaused ? '正文生成已暂停，可预览当前已完成内容' : contentGenerationIncomplete ? '还有可见正文小节未完成，请先完成后再预览' : generatedContentCount ? '预览即将导出的官方格式 Word，可编辑空白后保存再导出' : '可先预览空目录文档，建议先生成正文',
         onClick: () => { void openWordPreview(); },
       },
       {
@@ -1093,7 +1097,7 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
         icon: <ToolbarDocumentIcon />,
         variant: 'primary' as const,
         disabled: isContentGenerating || isExporting || !state.outlineData || (contentGenerationIncomplete && !isContentPaused),
-        tooltip: isContentGenerating ? '正文生成或暂停处理中，完成暂停后再导出' : isExporting ? 'Word 正在导出，请稍候' : isContentPaused ? '正文生成已暂停，可导出当前已完成内容' : generatedContentCount ? '若已保存 Word 预览，将导出该预览稿；否则按最新正文编译导出' : '可导出空目录文档，建议先生成正文',
+        tooltip: isContentGenerating ? '正文生成或暂停处理中，完成暂停后再导出' : isExporting ? 'Word 正在导出，请稍候' : isContentPaused ? '正文生成已暂停，可导出当前已完成内容' : contentGenerationIncomplete ? '还有可见正文小节未完成，请先完成后再导出' : generatedContentCount ? '若已保存 Word 预览，将导出该预览稿；否则按最新正文编译导出' : '可导出空目录文档，建议先生成正文',
         onClick: () => { void openExportTemplateDialog(); },
       },
     ]
@@ -1194,6 +1198,7 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
           task={state.bidAnalysisTask}
           progress={state.bidAnalysisProgress}
           hasGeneratedOutline={Boolean(state.outlineData?.outline?.length)}
+          structuredExtract={state.tenderStructuredExtract}
           onProgressChange={(progress) => setState((prev) => ({ ...prev, bidAnalysisProgress: progress }))}
           onConfigSaved={(nextState) => setState((prev) => ({ ...prev, ...nextState }))}
         />

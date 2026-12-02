@@ -3,9 +3,9 @@ import * as Popover from '@radix-ui/react-popover';
 import * as Switch from '@radix-ui/react-switch';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { MarkdownEditor, MarkdownFullscreenViewer, MarkdownRenderer, useToast } from '../../../shared/ui';
-import type { ClientConfig, ImageModelStatus, OutlineData, OutlineItem, OutlineWordControlOptions } from '../../../shared/types';
+import type { ClientConfig, OutlineData, OutlineItem, OutlineWordControlOptions } from '../../../shared/types';
 import { countVisibleAnalysisChars } from '../../../shared/utils/visibleTextCount';
-import { formatWordControlTargetLabel, resolveDisplayWordCount, resolveWordControlTargets, sumExpandableLeafWords, sumVisibleOutlineWords, wordExpansionProgressPercent } from '../utils/contentWordStats';
+import { formatWordControlTargetLabel, resolveDisplayWordCount, resolveWordControlTargets, sumExpandableLeafWords, sumOfficialSlotWords, sumVisibleOutlineWords, wordExpansionProgressPercent } from '../utils/contentWordStats';
 import type { BackgroundTaskState, ConsistencyRepairMode, ContentGenerationOptions, ContentGenerationSectionStatus, ContentGenerationSections, ContentIllustrationKind, ContentIllustrationPlanState, ContentTableRequirement, OriginalPlanCoverageRepairMode, TechnicalPlanWorkflowKind } from '../types';
 import type { ExportFormatConfig } from '../../../shared/types/exportFormat';
 import { DEFAULT_EXPORT_FORMAT } from '../../../shared/types/exportFormat';
@@ -13,8 +13,8 @@ import { buildExportFormatCssVars } from '../../../shared/utils/exportFormatCss'
 import { formatOutlineTitle } from '../../../shared/utils/outlineNumbering';
 import ContentKnowledgePicker from '../components/ContentKnowledgePicker';
 import WorkflowRefreshButton from '../components/WorkflowRefreshButton';
-import { collectContentGenerationLeaves, visibleOutlineItems, outlineDisplayIds, isTemplateFillNode, nodeContent, isWholeForm, sourceHeadingTitle } from '../utils/contentGenerationTargets';
-import { collectVisibleLeaves, countVisibleLeaves, resolveOutlineSelection } from '../utils/contentOutlineSelection';
+import { collectContentGenerationLeaves, visibleOutlineItems, outlineDisplayIds, isTemplateFillNode, nodeContent, outlineBody, isWholeForm, sourceHeadingTitle, buildSectionTitleMap, humanizeContentTaskLog, resolveContentProgressView, displayContentSectionStatus, rollupContentTreeStatus, collectContentInventoryLeaves, countContentInventoryLeaves, isInventorySectionComplete } from '../utils/contentGenerationTargets';
+import { collectVisibleLeaves, resolveOutlineSelection } from '../utils/contentOutlineSelection';
 import SubjectReplacementCard from './SubjectReplacementCard';
 import type { SubjectReplacement } from '../../../shared/api/projects';
 import { exportSectionDiagnosticBundle, exportSectionDiagnosticMarkdown, exportSectionDiagnosticWord } from '../../../shared/api/export';
@@ -26,9 +26,6 @@ import {
   shouldPromptSubjectIdentityConfirmation,
   type SubjectAliasCandidate,
 } from '../utils/subjectIdentity';
-import aiImageExampleUrl from '../../../../assets/generate_img_example/ai.png';
-import mermaidImageExampleUrl from '../../../../assets/generate_img_example/mermaid.png';
-import htmlImageExampleUrl from '../../../../assets/generate_img_example/html.png';
 
 interface ContentEditPageProps {
   onRefresh?: () => void | Promise<void>;
@@ -55,7 +52,7 @@ interface ContentEditPageProps {
   outlineWordControlSnapshot?: Record<string, unknown>;
 }
 
-type TreeStatus = ContentGenerationSectionStatus | 'partial' | 'planning';
+type TreeStatus = ContentGenerationSectionStatus | 'partial' | 'planning' | 'skipped';
 
 interface OutlineNodeMeta {
   status: TreeStatus;
@@ -67,7 +64,6 @@ type ContentGenerationAction = 'start' | 'continue' | 'retry_minimum_words' | 'r
 
 interface PendingMinimumWordsChoice {
   options: ContentGenerationOptions;
-  imageModelAvailable: boolean;
   config: ClientConfig | null;
   currentWords: number;
   minimumWords: number;
@@ -82,12 +78,7 @@ const statusLabels: Record<TreeStatus, string> = {
   error: '失败',
   partial: '部分生成',
   planning: '编排中',
-};
-
-const imageModelStatusLabels: Record<ImageModelStatus, string> = {
-  untested: '未测试',
-  available: '可用',
-  unavailable: '不可用',
+  skipped: '跳过',
 };
 
 const tableRequirementOptions: Array<{ value: ContentTableRequirement; label: string }> = [
@@ -113,30 +104,11 @@ const illustrationKindLabels: Record<ContentIllustrationKind, string> = {
   ai: 'AI 图片',
 };
 
-const illustrationKinds: ContentIllustrationKind[] = ['html', 'mermaid', 'ai'];
-
-const imageGenerationExamples: Record<ContentIllustrationKind, { src: string; alt: string }> = {
-  ai: { src: aiImageExampleUrl, alt: 'AI 生图示例' },
-  mermaid: { src: mermaidImageExampleUrl, alt: 'Mermaid 生图示例' },
-  html: { src: htmlImageExampleUrl, alt: 'HTML 生图示例' },
-};
-
-// 渲染生图示例入口使用的帮助图标。
-function ImageExampleIcon() {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <circle cx="12" cy="12" r="9" />
-      <path d="M9.7 9.1a2.5 2.5 0 0 1 4.7 1.2c0 1.8-2.4 2.1-2.4 3.7" />
-      <path d="M12 17h.01" strokeWidth="2.4" />
-    </svg>
-  );
-}
+const illustrationKinds: ContentIllustrationKind[] = ['html', 'mermaid'];
 
 const DEFAULT_HTML_IMAGE_TYPES = '甘特图、进度网络图、组织架构图、泳道图、RACI 职责矩阵、风险矩阵、系统架构与拓扑图、WBS 工作分解结构图、鱼骨图、柱状图、折线图、饼图';
 
 const defaultContentGenerationOptions: ContentGenerationOptions = {
-  useAiImages: false,
-  maxAiImages: 6,
   useMermaidImages: true,
   maxMermaidImages: 5,
   useHtmlImages: true,
@@ -162,32 +134,27 @@ function isOriginalPlanCoverageRepairMode(value: unknown): value is OriginalPlan
   return originalPlanCoverageRepairModeOptions.some((option) => option.value === value);
 }
 
-function buildDefaultGenerationOptions(imageModelAvailable: boolean, leafCount: number): ContentGenerationOptions {
+function buildDefaultGenerationOptions(leafCount: number): ContentGenerationOptions {
   const imageLimit = Math.max(1, leafCount);
   return {
     ...defaultContentGenerationOptions,
-    useAiImages: imageModelAvailable,
-    maxAiImages: Math.min(defaultContentGenerationOptions.maxAiImages, imageLimit),
     maxMermaidImages: Math.min(defaultContentGenerationOptions.maxMermaidImages, imageLimit),
     maxHtmlImages: Math.min(defaultContentGenerationOptions.maxHtmlImages, imageLimit),
   };
 }
 
-function normalizeGenerationOptions(options: ContentGenerationOptions | DraftContentGenerationOptions | undefined, imageModelAvailable: boolean, leafCount: number, isExpansionWorkflow = false): ContentGenerationOptions {
-  const fallback = buildDefaultGenerationOptions(imageModelAvailable, leafCount);
-  const maxAiImagesLimit = Math.max(1, leafCount);
-  const requestedMaxAiImages = Number(options?.maxAiImages ?? fallback.maxAiImages);
+function normalizeGenerationOptions(options: ContentGenerationOptions | DraftContentGenerationOptions | undefined, leafCount: number, isExpansionWorkflow = false): ContentGenerationOptions {
+  const fallback = buildDefaultGenerationOptions(leafCount);
+  const maxImageLimit = Math.max(1, leafCount);
   const requestedMaxMermaidImages = Number(options?.maxMermaidImages ?? fallback.maxMermaidImages);
   const requestedMaxHtmlImages = Number(options?.maxHtmlImages ?? fallback.maxHtmlImages);
   const tableRequirement = options?.tableRequirement;
 
   return {
-    useAiImages: Boolean(options?.useAiImages ?? fallback.useAiImages) && imageModelAvailable,
-    maxAiImages: Math.max(0, Math.min(Number.isFinite(requestedMaxAiImages) ? Math.round(requestedMaxAiImages) : fallback.maxAiImages, maxAiImagesLimit)),
     useMermaidImages: Boolean(options?.useMermaidImages ?? fallback.useMermaidImages),
-    maxMermaidImages: Math.max(0, Math.min(Number.isFinite(requestedMaxMermaidImages) ? Math.round(requestedMaxMermaidImages) : fallback.maxMermaidImages, maxAiImagesLimit)),
+    maxMermaidImages: Math.max(0, Math.min(Number.isFinite(requestedMaxMermaidImages) ? Math.round(requestedMaxMermaidImages) : fallback.maxMermaidImages, maxImageLimit)),
     useHtmlImages: Boolean(options?.useHtmlImages ?? fallback.useHtmlImages),
-    maxHtmlImages: Math.max(0, Math.min(Number.isFinite(requestedMaxHtmlImages) ? Math.round(requestedMaxHtmlImages) : fallback.maxHtmlImages, maxAiImagesLimit)),
+    maxHtmlImages: Math.max(0, Math.min(Number.isFinite(requestedMaxHtmlImages) ? Math.round(requestedMaxHtmlImages) : fallback.maxHtmlImages, maxImageLimit)),
     htmlImageTypes: String(options?.htmlImageTypes ?? fallback.htmlImageTypes),
     tableRequirement: isContentTableRequirement(tableRequirement) ? tableRequirement : fallback.tableRequirement,
     fillFixedFormatNodes: options?.fillFixedFormatNodes !== false,
@@ -223,63 +190,40 @@ function getLeafContent(item: OutlineItem, sections: ContentGenerationSections) 
   return nodeContent(item, sections);
 }
 
-function getLeafStatus(item: OutlineItem, sections: ContentGenerationSections): ContentGenerationSectionStatus {
-  const section = sections[item.id];
-  if (section?.status) {
-    return section.status;
-  }
-
-  return getLeafContent(item, sections).trim() ? 'success' : 'idle';
+function getLeafStatus(item: OutlineItem, sections: ContentGenerationSections): TreeStatus {
+  return displayContentSectionStatus(item, sections);
 }
 
 function getTreeStatus(item: OutlineItem, sections: ContentGenerationSections): TreeStatus {
-  if (!item.children?.length) {
+  const visibleChildren = visibleOutlineItems(item.children || []);
+  if (!visibleChildren.length || isWholeForm(item)) {
     return getLeafStatus(item, sections);
   }
-
-  const childStatuses = item.children.map((child) => getTreeStatus(child, sections));
-  if (childStatuses.some((status) => status === 'running')) {
-    return 'running';
-  }
-  if (childStatuses.every((status) => status === 'success')) {
-    return 'success';
-  }
-  if (childStatuses.some((status) => status === 'error')) {
-    return 'error';
-  }
-  if (childStatuses.some((status) => status === 'success' || status === 'partial')) {
-    return 'partial';
-  }
-
-  return 'idle';
+  return getParentStatus(visibleChildren.map((child) => getTreeStatus(child, sections)));
 }
 
 function getParentStatus(childStatuses: TreeStatus[]): TreeStatus {
-  if (childStatuses.some((status) => status === 'running')) return 'running';
-  if (childStatuses.every((status) => status === 'success')) return 'success';
-  if (childStatuses.some((status) => status === 'error')) return 'error';
-  if (childStatuses.some((status) => status === 'success' || status === 'partial')) return 'partial';
-  if (childStatuses.some((status) => status === 'planning')) return 'planning';
-  return 'idle';
+  return rollupContentTreeStatus(childStatuses);
 }
 
 function buildOutlineMeta(items: OutlineItem[], sections: ContentGenerationSections, planning: boolean) {
   const meta = new Map<string, OutlineNodeMeta>();
 
   function visit(item: OutlineItem): OutlineNodeMeta {
-    if (!item.children?.length || isWholeForm(item)) {
+    if (!visibleOutlineItems(item.children || []).length || isWholeForm(item)) {
       const baseStatus = getLeafStatus(item, sections);
       const status: TreeStatus = planning && baseStatus === 'idle' ? 'planning' : baseStatus;
-      const nodeMeta: OutlineNodeMeta = { status, leafCount: 1, words: countWords(getLeafContent(item, sections)) };
+      const nodeMeta: OutlineNodeMeta = { status, leafCount: 1, words: countWords(outlineBody(item, sections)) };
       meta.set(item.id, nodeMeta);
       return nodeMeta;
     }
 
-    const children = item.children.map(visit);
+    (item.children || []).forEach(visit);
+    const visibleChildren = visibleOutlineItems(item.children || []);
     const nodeMeta = {
-      status: getParentStatus(children.map((child) => child.status)),
-      leafCount: children.reduce((sum, child) => sum + child.leafCount, 0),
-      words: children.reduce((sum, child) => sum + child.words, 0),
+      status: getParentStatus(visibleChildren.map((child) => meta.get(child.id)?.status || 'idle')),
+      leafCount: countContentInventoryLeaves(item.children || [], sections),
+      words: visibleChildren.reduce((sum, child) => sum + (meta.get(child.id)?.words || 0), 0),
     };
     meta.set(item.id, nodeMeta);
     return nodeMeta;
@@ -332,6 +276,7 @@ function ContentEditPage({
   const visibleOutline = useMemo(() => outlineData?.outline ? visibleOutlineItems(outlineData.outline) : [], [outlineData]);
   const displayIds = useMemo(() => outlineDisplayIds(outlineData?.outline), [outlineData]);
   const visibleLeaves = useMemo(() => collectVisibleLeaves(visibleOutline), [visibleOutline]);
+  const titleById = useMemo(() => buildSectionTitleMap(outlineData?.outline || []), [outlineData]);
   const [selectedItemId, setSelectedItemId] = useState('');
   const [expandedItems, setExpandedItems] = useState<Set<string>>(() => new Set());
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
@@ -341,12 +286,9 @@ function ContentEditPage({
   const [requirementItem, setRequirementItem] = useState<OutlineItem | null>(null);
   const [regenerateRequirement, setRegenerateRequirement] = useState('');
   const [statsCollapsed, setStatsCollapsed] = useState(false);
-  const [imageModelStatus, setImageModelStatus] = useState<ImageModelStatus>('untested');
   const [generationDialogOpen, setGenerationDialogOpen] = useState(false);
   const [knowledgePickerOpen, setKnowledgePickerOpen] = useState(false);
   const [draftGenerationOptions, setDraftGenerationOptions] = useState<DraftContentGenerationOptions>(defaultContentGenerationOptions);
-  const [htmlImageTypesDialogOpen, setHtmlImageTypesDialogOpen] = useState(false);
-  const [htmlImageTypesDraft, setHtmlImageTypesDraft] = useState(DEFAULT_HTML_IMAGE_TYPES);
   const [pendingMinimumWordsChoice, setPendingMinimumWordsChoice] = useState<PendingMinimumWordsChoice | null>(null);
   const [previewImage, setPreviewImage] = useState<{ src: string; alt: string } | null>(null);
   const [pausePending, setPausePending] = useState(false);
@@ -365,8 +307,12 @@ function ContentEditPage({
   const selectedItem = selected?.item || null;
   const selectedIsLeaf = selected?.isLeaf || false;
   const selectedContent = selected?.content || '';
-  const selectedCanEdit = selectedIsLeaf && !selected?.isComposite && Boolean(selectedItem && leaves.some((item) => item.id === selectedItem.id));
-  const visibleSectionCount = countVisibleLeaves(visibleOutline);
+  const selectedCanEdit = selectedIsLeaf && !selected?.isComposite && Boolean(selectedItem && (leaves.some((item) => item.id === selectedItem.id) || visibleLeaves.some((item) => item.id === selectedItem.id)));
+  const inventoryLeaves = useMemo(
+    () => (outlineData?.outline ? collectContentInventoryLeaves(outlineData.outline, sections) : []),
+    [outlineData, sections],
+  );
+  const visibleSectionCount = inventoryLeaves.length;
   const exportableLeafCount = useMemo(() => leaves.filter((item) => getLeafContent(item, sections).trim()).length, [leaves, sections]);
   const canExportSelectedSection = Boolean(selectedItem && selectedCanEdit && selectedContent.trim());
   const exportFormatPreviewStyle = useMemo<CSSProperties>(() => buildExportFormatCssVars(exportFormat), [exportFormat]);
@@ -400,32 +346,36 @@ function ContentEditPage({
   const showIllustrationStats = developerMode && Boolean(contentIllustrationPlan);
   const planning = phaseVisible && contentStats?.phase === 'planning';
   const restoring = phaseVisible && contentStats?.phase === 'restoring';
+  const filling = phaseVisible && contentStats?.phase === 'filling';
+  const writing = phaseVisible && (contentStats?.phase === 'writing' || contentStats?.phase === 'generating');
   const outlineExpanding = phaseVisible && contentStats?.phase === 'outline-expanding';
   const expanding = phaseVisible && contentStats?.phase === 'expanding';
   const originalAuditing = phaseVisible && contentStats?.phase === 'original-auditing';
   const auditing = phaseVisible && contentStats?.phase === 'auditing';
+  const checking = phaseVisible && (contentStats?.phase === 'checking' || originalAuditing || auditing);
   const tableCleaning = phaseVisible && contentStats?.phase === 'table-cleaning';
-  const contentCorrecting = originalAuditing || auditing || tableCleaning;
+  const contentCorrecting = checking || originalAuditing || auditing || tableCleaning;
   const illustrationPlanning = phaseVisible && contentStats?.phase === 'illustration-planning';
   const illustrationGenerating = phaseVisible && contentStats?.phase === 'illustration-generating';
-  // Hidden fill fields still contribute to their visible form's status and words.
+  // Hidden fill fields still contribute to their visible form's status, but shared official slots are not double-counted in words.
   const outlineMeta = useMemo(() => buildOutlineMeta(outlineData?.outline || [], sections, planning), [outlineData, planning, sections]);
-  const completedVisibleSectionCount = useMemo(() => {
-    const countSuccessLeaves = (nodes: OutlineItem[]): number => nodes.reduce((sum, node) => {
-      if (node.children?.length) return sum + countSuccessLeaves(node.children);
-      return sum + (outlineMeta.get(node.id)?.status === 'success' ? 1 : 0);
-    }, 0);
-    return countSuccessLeaves(visibleOutline);
-  }, [outlineMeta, visibleOutline]);
-  const contentSummary = useMemo(() => leaves.reduce((summary, item) => {
+  const completedVisibleSectionCount = useMemo(
+    () => inventoryLeaves.filter((item) => isInventorySectionComplete(item, sections)).length,
+    [inventoryLeaves, sections],
+  );
+  const contentSummary = useMemo(() => inventoryLeaves.reduce((summary, item) => {
     const status = getLeafStatus(item, sections);
     return {
-      completedCount: summary.completedCount + (status === 'success' ? 1 : 0),
+      completedCount: summary.completedCount + (isInventorySectionComplete(item, sections) ? 1 : 0),
       failedCount: summary.failedCount + (status === 'error' ? 1 : 0),
     };
-  }, { completedCount: 0, failedCount: 0 }), [leaves, outlineMeta, sections]);
-  const { completedCount, failedCount } = contentSummary;
-  const displayedTotalWords = useMemo(() => sumVisibleOutlineWords(visibleOutline, outlineMeta), [outlineMeta, visibleOutline]);
+  }, { completedCount: 0, failedCount: 0 }), [inventoryLeaves, sections]);
+  const { failedCount } = contentSummary;
+  const completedCount = completedVisibleSectionCount;
+  const displayedTotalWords = useMemo(
+    () => sumOfficialSlotWords(outlineData?.outline || [], (item) => getLeafContent(item, sections), (item) => !item.children?.length || isWholeForm(item)),
+    [outlineData, sections],
+  );
   const localExpandableWords = useMemo(
     () => sumExpandableLeafWords(leaves, outlineMeta, isTemplateFillNode),
     [leaves, outlineMeta],
@@ -459,14 +409,14 @@ function ContentEditPage({
   const canRetryContentCorrection = taskFailed
     && leaves.length > 0
     && completedCount === leaves.length
-    && ['original-auditing', 'auditing', 'table-cleaning', 'illustration-planning', 'illustration-generating'].includes(String(contentStats?.phase || ''));
+    && ['checking', 'original-auditing', 'auditing', 'table-cleaning', 'illustration-planning', 'illustration-generating'].includes(String(contentStats?.phase || ''));
   const retryingIllustrationPlanning = canRetryContentCorrection && contentStats?.phase === 'illustration-planning';
   const retryingIllustrationGeneration = canRetryContentCorrection && contentStats?.phase === 'illustration-generating';
   const contentRetryTargetLabel = retryingIllustrationGeneration
     ? '图片生成'
     : retryingIllustrationPlanning
       ? '全文图片编排'
-      : '内容矫正';
+      : '检查';
   const latestTaskLog = task?.logs?.[task.logs.length - 1] || '';
   const taskErrorMessage = task?.error || latestTaskLog || '正文生成任务失败';
   const wordExpansionProgress = wordExpansionProgressPercent(expandableWords, minimumWords, expanding);
@@ -520,9 +470,33 @@ function ContentEditPage({
   const illustrationGenerationProgress = illustrationGenerationTotal ? Math.round((illustrationGenerationCompleted / illustrationGenerationTotal) * 100) : 0;
   const illustrationGenerationStepLabel = contentStats?.illustration_generation_step_label || '';
   const illustrationGenerationCount = `HTML ${contentStats?.illustration_generation_html_completed || 0}/${contentStats?.illustration_generation_html_total || 0}，Mermaid ${contentStats?.illustration_generation_mermaid_completed || 0}/${contentStats?.illustration_generation_mermaid_total || 0}，AI ${contentStats?.illustration_generation_ai_completed || 0}/${contentStats?.illustration_generation_ai_total || 0}`;
-  const displayProgress = planning ? planningProgress : outlineExpanding ? outlineExpansionProgress : expanding ? wordExpansionProgress : contentCorrecting ? contentCorrectionProgress : illustrationPlanning ? illustrationPlanningProgress : illustrationGenerating ? illustrationGenerationProgress : progress;
-  const displayProgressLabel = planning ? '编排统计' : restoring ? '原方案还原' : outlineExpanding ? '补目录' : expanding ? '扩写进度' : contentCorrecting ? '内容矫正' : illustrationPlanning ? '图片编排' : illustrationGenerating ? '图片生成' : '生成统计';
-  const displayProgressCount = planning
+  const specializedProgressPhase = restoring || outlineExpanding || expanding || contentCorrecting || illustrationPlanning || illustrationGenerating;
+  const contentProgressView = resolveContentProgressView({
+    active: (taskInFlight || paused) && !specializedProgressPhase,
+    paused,
+    pausing,
+    failed: taskFailed,
+    phase: contentStats?.phase,
+    runCurrent: contentStats?.run_current,
+    runTotal: contentStats?.run_total,
+    runCompleted: contentStats?.run_completed,
+    runCurrentTitle: contentStats?.run_current_title,
+    planningCompleted,
+    planningTotal,
+    completedVisible: completedVisibleSectionCount,
+    visibleTotal: visibleSectionCount,
+    latestLog: latestTaskLog,
+    titleById,
+    totalWords: displayedTotalWords,
+    errorMessage: humanizeContentTaskLog(String(taskErrorMessage || ''), titleById),
+  });
+  const displayProgress = specializedProgressPhase
+    ? (outlineExpanding ? outlineExpansionProgress : expanding ? wordExpansionProgress : contentCorrecting ? contentCorrectionProgress : illustrationPlanning ? illustrationPlanningProgress : illustrationGenerating ? illustrationGenerationProgress : progress)
+    : contentProgressView.percent;
+  const displayProgressLabel = specializedProgressPhase
+    ? (restoring ? '原方案还原' : outlineExpanding ? '补目录' : expanding ? '扩写进度' : contentCorrecting ? '检查进度' : illustrationPlanning ? '图片编排' : illustrationGenerating ? '图片生成' : '生成统计')
+    : contentProgressView.label;
+  const specializedDisplayProgressCount = planning
     ? `${planningCompleted}/${planningTotal}`
     : outlineExpanding
       ? `${outlineExpansionStepCompleted}/${outlineExpansionStepTotal}`
@@ -535,11 +509,12 @@ function ContentEditPage({
             : illustrationGenerating
               ? `${illustrationGenerationCompleted}/${illustrationGenerationTotal}`
             : `${completedVisibleSectionCount}/${visibleSectionCount}`;
-  const progressPhaseLabel = planning ? '正文编排' : restoring ? '原方案还原' : outlineExpanding ? '正文补目录' : expanding ? '正文扩写' : contentCorrecting ? '内容矫正' : illustrationPlanning ? '全文图片编排' : illustrationGenerating ? '全文图片生成' : '正文生成';
+  const displayProgressCount = specializedProgressPhase ? specializedDisplayProgressCount : contentProgressView.count;
+  const progressPhaseLabel = planning ? '正文编排' : restoring ? '原方案还原' : filling ? '填空' : writing ? '撰写' : outlineExpanding ? '正文补目录' : expanding ? '有限扩写' : contentCorrecting ? '检查' : illustrationPlanning ? '全文图片编排' : illustrationGenerating ? '全文图片生成' : '正文生成';
   const progressTrackClass = `content-generation-progress-track${planning ? ' is-planning' : ''}${outlineExpanding ? ' is-outline-expanding' : ''}${contentCorrecting ? ' is-auditing' : ''}${illustrationPlanning || illustrationGenerating ? ' is-illustration-planning' : ''}${taskInFlight && (planning || outlineExpanding || expanding || contentCorrecting || illustrationPlanning || illustrationGenerating) ? ' is-active' : ''}`;
-  const generationIncomplete = completedCount < leaves.length
+  const generationIncomplete = completedCount < visibleSectionCount
     || /没有成功正文|正文生成未完成|已跳过字数扩写/.test(String(taskErrorMessage || ''));
-  const progressDescription = taskFailed
+  const specializedProgressDescription = taskFailed
     ? generationIncomplete
       ? taskErrorMessage
       : minimumWordsUnmet
@@ -602,6 +577,9 @@ function ContentEditPage({
                       : completedCount
                         ? `已完成 ${completedVisibleSectionCount}/${visibleSectionCount} 个小节，正文 ${displayedTotalWords} 字。`
                         : '点击生成正文后，目录会实时显示每个小节状态。';
+  const progressDescription = specializedProgressPhase
+    ? humanizeContentTaskLog(String(specializedProgressDescription || ''), titleById)
+    : contentProgressView.description;
   const selectedStatus = selectedItem ? outlineMeta.get(selectedItem.id)?.status || 'idle' : 'idle';
   const generationButtonLabel = pausing
     ? '正在暂停中...'
@@ -613,13 +591,12 @@ function ContentEditPage({
           ? `重试${contentRetryTargetLabel}`
           : canRetryMinimumWords
             ? '继续补足字数'
-            : completedCount === leaves.length && leaves.length
+            : completedCount === visibleSectionCount && visibleSectionCount
               ? '重新生成正文'
               : completedCount > 0
                 ? '继续生成正文'
                 : '生成正文';
   const editing = Boolean(selectedItem && selectedCanEdit && editingItemId === selectedItem.id);
-  const imageModelAvailable = imageModelStatus === 'available';
 
   const handlePreviewImage = useCallback((src: string, alt: string) => setPreviewImage({ src, alt }), []);
 
@@ -638,7 +615,6 @@ function ContentEditPage({
     window.yibiao?.config.load()
       .then((config) => {
         setDeveloperMode(Boolean(config.developer_mode));
-        setImageModelStatus(config.image_model?.status || 'untested');
         if (config.export_format) {
           setExportFormat(config.export_format);
         }
@@ -791,25 +767,22 @@ function ContentEditPage({
     }
 
     try {
-      const config = await window.yibiao?.config.load();
-      const nextStatus = config?.image_model?.status || 'untested';
-      const available = nextStatus === 'available';
-      setImageModelStatus(nextStatus);
-      setDraftGenerationOptions(normalizeGenerationOptions(contentGenerationOptions, available, leaves.length, isExpansionWorkflow));
+      await window.yibiao?.config.load();
+      setDraftGenerationOptions(normalizeGenerationOptions(contentGenerationOptions, leaves.length, isExpansionWorkflow));
       setGenerationDialogOpen(true);
     } catch (error) {
       showToast(error instanceof Error ? error.message : '读取生成配置失败', 'error');
     }
   };
 
-  const saveDraftGenerationOptions = async (showSuccess: boolean, imageAvailable = imageModelAvailable) => {
-    const normalizedDraftOptions = normalizeGenerationOptions(draftGenerationOptions, imageAvailable, leaves.length, isExpansionWorkflow);
+  const saveDraftGenerationOptions = async (showSuccess: boolean) => {
+    const normalizedDraftOptions = normalizeGenerationOptions(draftGenerationOptions, leaves.length, isExpansionWorkflow);
     const currentOptions = contentGenerationOptions
       ? { ...defaultContentGenerationOptions, ...contentGenerationOptions }
-      : normalizeGenerationOptions(undefined, imageAvailable, leaves.length, isExpansionWorkflow);
+      : normalizeGenerationOptions(undefined, leaves.length, isExpansionWorkflow);
     const nextOptions = paused ? currentOptions : normalizedDraftOptions;
     await onContentGenerationOptionsChange(nextOptions);
-    setDraftGenerationOptions(normalizeGenerationOptions(nextOptions, imageAvailable, leaves.length, isExpansionWorkflow));
+    setDraftGenerationOptions(normalizeGenerationOptions(nextOptions, leaves.length, isExpansionWorkflow));
 
     if (showSuccess) {
       setGenerationDialogOpen(false);
@@ -825,18 +798,6 @@ function ContentEditPage({
     } catch (error) {
       showToast(error instanceof Error ? error.message : '正文生成配置保存失败', 'error');
     }
-  };
-
-  // 打开 HTML 图片类型设置并建立独立草稿。
-  const openHtmlImageTypesDialog = () => {
-    setHtmlImageTypesDraft(draftGenerationOptions.htmlImageTypes);
-    setHtmlImageTypesDialogOpen(true);
-  };
-
-  // 确认 HTML 图片类型设置并写回主配置草稿。
-  const confirmHtmlImageTypes = () => {
-    setDraftGenerationOptions((prev) => ({ ...prev, htmlImageTypes: htmlImageTypesDraft }));
-    setHtmlImageTypesDialogOpen(false);
   };
 
   const shouldAskMinimumWordsChoice = () => leaves.length > 0
@@ -858,14 +819,10 @@ function ContentEditPage({
 
     try {
       const config = await window.yibiao?.config.load();
-      const nextStatus = config?.image_model?.status || 'untested';
-      const available = nextStatus === 'available';
-      const savedOptions = normalizeGenerationOptions(contentGenerationOptions, available, leaves.length, isExpansionWorkflow);
-      setImageModelStatus(nextStatus);
+      const savedOptions = normalizeGenerationOptions(contentGenerationOptions, leaves.length, isExpansionWorkflow);
       if (shouldAskMinimumWordsChoice()) {
         setPendingMinimumWordsChoice({
           options: savedOptions,
-          imageModelAvailable: available,
           config: config || null,
           currentWords: expandableWords,
           minimumWords,
@@ -963,14 +920,10 @@ function ContentEditPage({
 
   const launchContentGeneration = async ({
     savedGenerationOptions,
-    nextImageModelAvailable,
-    config,
     regenerate,
     contentGenerationAction,
   }: {
     savedGenerationOptions: ContentGenerationOptions;
-    nextImageModelAvailable: boolean;
-    config?: ClientConfig | null;
     regenerate: boolean;
     contentGenerationAction: ContentGenerationAction;
   }) => {
@@ -990,8 +943,6 @@ function ContentEditPage({
       referenceKnowledgeDocumentIds,
       referenceKnowledgeItemIds,
       generationOptions: {
-        useAiImages: nextImageModelAvailable && savedGenerationOptions.useAiImages,
-        maxAiImages: savedGenerationOptions.maxAiImages,
         useMermaidImages: savedGenerationOptions.useMermaidImages,
         maxMermaidImages: savedGenerationOptions.maxMermaidImages,
         useHtmlImages: savedGenerationOptions.useHtmlImages,
@@ -1018,14 +969,10 @@ function ContentEditPage({
 
     try {
       const config = await window.yibiao?.config.load();
-      const nextImageModelStatus = config?.image_model?.status || 'untested';
-      const nextImageModelAvailable = nextImageModelStatus === 'available';
-      setImageModelStatus(nextImageModelStatus);
-      const savedGenerationOptions = await saveDraftGenerationOptions(false, nextImageModelAvailable);
+      const savedGenerationOptions = await saveDraftGenerationOptions(false);
       if (shouldAskMinimumWordsChoice()) {
         setPendingMinimumWordsChoice({
           options: savedGenerationOptions,
-          imageModelAvailable: nextImageModelAvailable,
           config: config || null,
           currentWords: expandableWords,
           minimumWords,
@@ -1042,7 +989,7 @@ function ContentEditPage({
           : completedCount > 0
             ? 'continue'
             : 'start';
-      await launchContentGeneration({ savedGenerationOptions, nextImageModelAvailable, config, regenerate, contentGenerationAction });
+      await launchContentGeneration({ savedGenerationOptions, regenerate, contentGenerationAction });
     } catch (error) {
       showToast(error instanceof Error ? error.message : '启动正文生成任务失败', 'error');
     }
@@ -1056,8 +1003,6 @@ function ContentEditPage({
     try {
       await launchContentGeneration({
         savedGenerationOptions: pendingMinimumWordsChoice.options,
-        nextImageModelAvailable: pendingMinimumWordsChoice.imageModelAvailable,
-        config: pendingMinimumWordsChoice.config,
         regenerate: false,
         contentGenerationAction: 'retry_minimum_words',
       });
@@ -1074,8 +1019,6 @@ function ContentEditPage({
     try {
       await launchContentGeneration({
         savedGenerationOptions: pendingMinimumWordsChoice.options,
-        nextImageModelAvailable: pendingMinimumWordsChoice.imageModelAvailable,
-        config: pendingMinimumWordsChoice.config,
         regenerate: true,
         contentGenerationAction: 'regenerate',
       });
@@ -1091,17 +1034,12 @@ function ContentEditPage({
 
     try {
       const config = await window.yibiao?.config.load();
-      const nextImageModelStatus = config?.image_model?.status || 'untested';
-      const nextImageModelAvailable = nextImageModelStatus === 'available';
-      const savedGenerationOptions = normalizeGenerationOptions(contentGenerationOptions, nextImageModelAvailable, leaves.length, isExpansionWorkflow);
-      setImageModelStatus(nextImageModelStatus);
+      const savedGenerationOptions = normalizeGenerationOptions(contentGenerationOptions, leaves.length, isExpansionWorkflow);
       await startContentTask({
         regenerate: true,
         targetItemId: requirementItem.id,
         requirement: regenerateRequirement,
         generationOptions: {
-          useAiImages: nextImageModelAvailable && savedGenerationOptions.useAiImages,
-          maxAiImages: savedGenerationOptions.maxAiImages,
           useMermaidImages: savedGenerationOptions.useMermaidImages,
           maxMermaidImages: savedGenerationOptions.maxMermaidImages,
           useHtmlImages: savedGenerationOptions.useHtmlImages,
@@ -1203,7 +1141,7 @@ function ContentEditPage({
     const meta = outlineMeta.get(item.id);
     const status = meta?.status || 'idle';
     const isLeaf = !item.children?.length;
-    const leafCount = countVisibleLeaves(item.children || []);
+    const leafCount = countContentInventoryLeaves(item.children || [], sections);
     const words = meta?.words || 0;
     const hasChildren = Boolean(item.children?.length);
     const isExpanded = expandedItems.has(item.id);
@@ -1294,7 +1232,7 @@ function ContentEditPage({
         <div>
           <span className="section-kicker">STEP 04</span>
           <strong>正文生成</strong>
-          <p>按招标文件锁定的目录生成正文，并为固定格式中的填写位置补充内容；页面切换不会中断后台任务。</p>
+          <p>按锁定的正式目录分阶段进行：先填空，再撰写技术方案，只扩写可扩写章节一次，最后做覆盖与一致性检查。</p>
         </div>
         <div className="content-generation-stats" aria-label="正文生成统计">
           <span><strong>{visibleSectionCount}</strong> 个小节</span>
@@ -1574,7 +1512,6 @@ function ContentEditPage({
         onOpenChange={(open) => {
           setGenerationDialogOpen(open);
           if (!open) {
-            setHtmlImageTypesDialogOpen(false);
             setKnowledgePickerOpen(false);
           }
         }}
@@ -1611,7 +1548,7 @@ function ContentEditPage({
                   <strong>参考知识库</strong>
                 </div>
                 <div className="content-generation-knowledge-control">
-                  <span>{referenceKnowledgeDocumentIds.length ? `已选择 ${referenceKnowledgeDocumentIds.length} 个` : '未选择'}</span>
+                  <span>{referenceKnowledgeDocumentIds.length ? `已选择 ${referenceKnowledgeDocumentIds.length} 个企业知识库文档` : '未选择企业知识库'}</span>
                   <button
                     type="button"
                     className="secondary-action"
@@ -1697,132 +1634,6 @@ function ContentEditPage({
                   )}
                 </>
               )}
-              <div className="content-generation-config-row">
-                <div className="content-generation-image-option-title">
-                  <strong>使用 AI 生图</strong>
-                  <button
-                    type="button"
-                    className="content-generation-example-button"
-                    onClick={() => setPreviewImage(imageGenerationExamples.ai)}
-                    aria-label="查看 AI 生图示例"
-                    title="查看 AI 生图示例"
-                  >
-                    <ImageExampleIcon />
-                  </button>
-                </div>
-                <div className="content-generation-config-control">
-                  <em className={`content-image-status is-${imageModelStatus}`}>{imageModelStatusLabels[imageModelStatus]}</em>
-                  <Switch.Root
-                    className="content-generation-switch"
-                    checked={draftGenerationOptions.useAiImages && imageModelAvailable}
-                    disabled={generationStrategyLocked || !imageModelAvailable}
-                    onCheckedChange={(checked) => setDraftGenerationOptions((prev) => ({ ...prev, useAiImages: checked }))}
-                    aria-label="是否使用 AI 生图"
-                  >
-                    <Switch.Thumb className="content-generation-switch-thumb" />
-                  </Switch.Root>
-                </div>
-              </div>
-              {draftGenerationOptions.useAiImages && imageModelAvailable && (
-                <label className="content-generation-config-row">
-                  <span><strong>AI 生图上限</strong></span>
-                  <input
-                    type="number"
-                    min="0"
-                    max={Math.max(1, leaves.length)}
-                    value={draftGenerationOptions.maxAiImages}
-                    disabled={generationStrategyLocked}
-                    onChange={(event) => setDraftGenerationOptions((prev) => ({
-                      ...prev,
-                      maxAiImages: Math.max(0, Math.min(Number(event.target.value) || 0, Math.max(1, leaves.length))),
-                    }))}
-                  />
-                </label>
-              )}
-              <div className="content-generation-config-row">
-                <div className="content-generation-image-option-title">
-                  <strong>使用 Mermaid 生图</strong>
-                  <button
-                    type="button"
-                    className="content-generation-example-button"
-                    onClick={() => setPreviewImage(imageGenerationExamples.mermaid)}
-                    aria-label="查看 Mermaid 生图示例"
-                    title="查看 Mermaid 生图示例"
-                  >
-                    <ImageExampleIcon />
-                  </button>
-                </div>
-                <Switch.Root
-                  className="content-generation-switch"
-                  checked={draftGenerationOptions.useMermaidImages}
-                  disabled={generationStrategyLocked}
-                  onCheckedChange={(checked) => setDraftGenerationOptions((prev) => ({ ...prev, useMermaidImages: checked }))}
-                  aria-label="是否使用 Mermaid 生图"
-                >
-                  <Switch.Thumb className="content-generation-switch-thumb" />
-                </Switch.Root>
-              </div>
-              {draftGenerationOptions.useMermaidImages && (
-                <label className="content-generation-config-row">
-                  <span><strong>Mermaid 生图上限</strong></span>
-                  <input
-                    type="number"
-                    min="0"
-                    max={Math.max(1, leaves.length)}
-                    value={draftGenerationOptions.maxMermaidImages}
-                    disabled={generationStrategyLocked}
-                    onChange={(event) => setDraftGenerationOptions((prev) => ({
-                      ...prev,
-                      maxMermaidImages: Math.max(0, Math.min(Number(event.target.value) || 0, Math.max(1, leaves.length))),
-                    }))}
-                  />
-                </label>
-              )}
-              <div className="content-generation-config-row">
-                <div className="content-generation-image-option-title">
-                  <strong>生成 HTML 图片</strong>
-                  <button
-                    type="button"
-                    className="content-generation-example-button"
-                    onClick={() => setPreviewImage(imageGenerationExamples.html)}
-                    aria-label="查看 HTML 生图示例"
-                    title="查看 HTML 生图示例"
-                  >
-                    <ImageExampleIcon />
-                  </button>
-                </div>
-                <Switch.Root
-                  className="content-generation-switch"
-                  checked={draftGenerationOptions.useHtmlImages}
-                  disabled={generationStrategyLocked}
-                  onCheckedChange={(checked) => setDraftGenerationOptions((prev) => ({ ...prev, useHtmlImages: checked }))}
-                  aria-label="是否生成 HTML 图片"
-                >
-                  <Switch.Thumb className="content-generation-switch-thumb" />
-                </Switch.Root>
-              </div>
-              {draftGenerationOptions.useHtmlImages && (
-                <>
-                  <label className="content-generation-config-row">
-                    <span><strong>HTML 生图上限</strong></span>
-                    <input
-                      type="number"
-                      min="0"
-                      max={Math.max(1, leaves.length)}
-                      value={draftGenerationOptions.maxHtmlImages}
-                      disabled={generationStrategyLocked}
-                      onChange={(event) => setDraftGenerationOptions((prev) => ({
-                        ...prev,
-                        maxHtmlImages: Math.max(0, Math.min(Number(event.target.value) || 0, Math.max(1, leaves.length))),
-                      }))}
-                    />
-                  </label>
-                  <div className="content-generation-config-row">
-                    <span><strong>高级设置</strong></span>
-                    <button type="button" className="secondary-action" onClick={openHtmlImageTypesDialog} disabled={generationStrategyLocked}>打开</button>
-                  </div>
-                </>
-              )}
             </div>
             <ContentKnowledgePicker
               open={knowledgePickerOpen}
@@ -1840,26 +1651,6 @@ function ContentEditPage({
                 保存配置
               </button>
               {!paused && <button type="button" className="primary-action" onClick={startGeneration} disabled={taskBlocksGeneration}>{canRetryMinimumWords ? '继续补足字数' : '开始生成'}</button>}
-            </div>
-          </Dialog.Content>
-        </Dialog.Portal>
-      </Dialog.Root>
-
-      <Dialog.Root open={htmlImageTypesDialogOpen} onOpenChange={setHtmlImageTypesDialogOpen}>
-        <Dialog.Portal>
-          <Dialog.Overlay className="content-regenerate-modal html-image-types-modal" />
-          <Dialog.Content className="content-regenerate-card html-image-types-card" aria-describedby={undefined}>
-            <div className="content-regenerate-card-head">
-              <Dialog.Title>HTML 可生成的图片类型</Dialog.Title>
-            </div>
-            <textarea
-              value={htmlImageTypesDraft}
-              onChange={(event) => setHtmlImageTypesDraft(event.target.value)}
-              aria-label="HTML 可生成的图片类型"
-            />
-            <div className="content-regenerate-actions">
-              <Dialog.Close className="secondary-action" type="button">取消</Dialog.Close>
-              <button type="button" className="primary-action" onClick={confirmHtmlImageTypes}>确认</button>
             </div>
           </Dialog.Content>
         </Dialog.Portal>

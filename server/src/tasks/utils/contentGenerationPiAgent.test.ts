@@ -123,4 +123,6 @@ test('未完成小节的错误应写出真实原因，而不是只说扩写检�
   assert.match(message, /已跳过字数扩写/);
   assert.doesNotMatch(message, /字数扩写前检查失败/);
   assert.doesNotMatch(message, /正文扩写失败/);
+  assert.doesNotMatch(message, /format-part-1-node-3/);
+  assert.doesNotMatch(message, /format-part-1-node-4/);
 });

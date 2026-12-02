@@ -3,9 +3,11 @@ import test from 'node:test';
 import {
   countContentVisibleWords,
   formatWordControlTargetLabel,
+  officialSlotTitleKey,
   resolveDisplayWordCount,
   resolveWordControlTargets,
   sumExpandableLeafWords,
+  sumOfficialSlotWords,
   sumVisibleOutlineWords,
   wordExpansionProgressPercent,
   wordsFromWan,
@@ -109,4 +111,34 @@ test('扩写进度按最低字数比例计算，不会无依据地停在 5%', ()
   assert.equal(wordExpansionProgressPercent(30000, 30000, true), 99);
   assert.equal(wordExpansionProgressPercent(30000, 30000, false), 100);
   assert.equal(wordExpansionProgressPercent(100, 0), 0);
+});
+
+test('official slot key treats attachment prefixes as the same chapter', () => {
+  assert.equal(officialSlotTitleKey('商务评审相关附件1 进度计划安排'), officialSlotTitleKey('进度计划安排'));
+  assert.equal(officialSlotTitleKey('价格评审相关附件2 相关价格支撑材料'), officialSlotTitleKey('相关价格支撑材料'));
+  assert.notEqual(officialSlotTitleKey('技术评审相关附件'), officialSlotTitleKey('相关附件'));
+});
+
+test('右上角字数对同一官方槽位只计一次，并优先采用可见章节正文', () => {
+  const outline = [{
+    id: 'business',
+    title: '商务部分格式',
+    children: [
+      {
+        id: 'group',
+        title: '商务评审相关附件',
+        children: [
+          { id: 'visible', title: '进度计划安排', hiddenFromOutline: false, content: '可见章节正文一二三四五六七八九十' },
+        ],
+      },
+      { id: 'hidden', title: '商务评审相关附件1 进度计划安排', hiddenFromOutline: true, content: '隐藏填空栏正文一二三' },
+      { id: 'unique-hidden', title: '资格性和符合性审查索引表填写栏', hiddenFromOutline: true, content: '仅填空栏独有的索引说明一二三四五' },
+    ],
+  }];
+  const total = sumOfficialSlotWords(outline, (item) => String(item.content || ''));
+  const visibleWords = countContentVisibleWords('可见章节正文一二三四五六七八九十');
+  const hiddenWords = countContentVisibleWords('隐藏填空栏正文一二三');
+  const uniqueHiddenWords = countContentVisibleWords('仅填空栏独有的索引说明一二三四五');
+  assert.equal(total, visibleWords + uniqueHiddenWords);
+  assert.ok(total < visibleWords + hiddenWords + uniqueHiddenWords);
 });

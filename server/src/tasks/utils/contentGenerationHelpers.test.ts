@@ -104,3 +104,17 @@ test('字数扩写提示包含检索依据并禁止编造无依据事实', () =>
   assert.match(joined, /验收合格后 36 个月/);
   assert.match(joined, /不得编造授权代表/);
 });
+
+test('正文提示词将招标要求与企业素材分开标注', () => {
+  const messages = buildChapterContentMessages({
+    chapter: { id: '2.1', title: '运维服务方案', description: '描述运维安排' },
+    knowledgeContents: ['我司运维团队可提供驻场服务。'],
+    tenderRequirementText: '运维响应时间不超过 30 分钟。',
+  });
+  const requirement = messages.map((message) => message.content).filter((content) => content.includes('【招标要求】')).join('\n');
+  const company = messages.map((message) => message.content).filter((content) => content.includes('【企业素材】')).join('\n');
+  assert.match(requirement, /运维响应时间不超过 30 分钟/);
+  assert.doesNotMatch(requirement, /驻场服务/);
+  assert.match(company, /驻场服务/);
+  assert.doesNotMatch(company, /30 分钟/);
+});

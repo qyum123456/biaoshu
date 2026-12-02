@@ -305,19 +305,25 @@ export function buildBidSectionContextHint(
   return lines.join('\n');
 }
 
-function buildTenderContextMessages(fileContent: string, sectionHint?: string, systemPrompt: string = stableSystemPrompt): Array<{ role: string; content: string }> {
-  const messages: Array<{ role: string; content: string }> = [
-    { role: 'system', content: systemPrompt },
-  ];
-  if (sectionHint) {
-    messages.push({ role: 'system', content: sectionHint });
-  }
-  messages.push({ role: 'user', content: `以下是完整招标文件。后续任务需要基于这份招标文件完成；如后续消息提供补充上下文，请按具体任务要求综合使用：\n\n${fileContent}` });
-  return messages;
+export function assembleBidAnalysisSystemContent(
+  systemPrompt: string = stableSystemPrompt,
+  sectionHint?: string,
+  structuredContext?: string,
+): string {
+  return [systemPrompt, String(sectionHint || '').trim(), String(structuredContext || '').trim()].filter(Boolean).join('\n\n');
 }
 
-function buildMessages(fileContent: string, task: BidAnalysisTaskSpec, sectionHint?: string, systemPrompt?: string): Array<{ role: string; content: string }> {
-  const messages = buildTenderContextMessages(fileContent, sectionHint, systemPrompt);
+export function buildTenderContextMessages(fileContent: string, sectionHint?: string, systemPrompt: string = stableSystemPrompt, structuredContext?: string): Array<{ role: string; content: string }> {
+  // Some text models reject any system message after the first one with
+  // "System message must be at the beginning." Keep a single leading system turn.
+  return [
+    { role: 'system', content: assembleBidAnalysisSystemContent(systemPrompt, sectionHint, structuredContext) },
+    { role: 'user', content: `以下是完整招标文件。后续任务需要基于这份招标文件完成；如后续消息提供补充上下文，请按具体任务要求综合使用：\n\n${fileContent}` },
+  ];
+}
+
+function buildMessages(fileContent: string, task: BidAnalysisTaskSpec, sectionHint?: string, systemPrompt?: string, structuredContext?: string): Array<{ role: string; content: string }> {
+  const messages = buildTenderContextMessages(fileContent, sectionHint, systemPrompt, structuredContext);
   messages.push({ role: 'user', content: task.prompt() });
   return messages;
 }
@@ -328,6 +334,7 @@ async function runSingleBidAnalysisPromptTask({
   task,
   sectionHint,
   systemPrompt,
+  structuredContext,
   logTitle,
 }: {
   aiService: DesktopAiService;
@@ -335,10 +342,11 @@ async function runSingleBidAnalysisPromptTask({
   task: BidAnalysisTaskSpec;
   sectionHint?: string;
   systemPrompt?: string;
+  structuredContext?: string;
   logTitle?: string;
 }): Promise<string> {
   return aiService.chat({
-    messages: buildMessages(fileContent, task, sectionHint, systemPrompt),
+    messages: buildMessages(fileContent, task, sectionHint, systemPrompt, structuredContext),
     temperature: 0.1,
     response_format: task.output === 'json' ? { type: 'json_object' } : undefined,
     logTitle: logTitle || `招标解析-${task.label}`,
@@ -354,6 +362,7 @@ export async function runBidAnalysisPromptTask({
   task,
   sectionHint,
   systemPrompt,
+  structuredContext,
 }: {
   aiService: DesktopAiService;
   fileContent: string;
@@ -361,13 +370,14 @@ export async function runBidAnalysisPromptTask({
   task: BidAnalysisTaskSpec;
   sectionHint?: string;
   systemPrompt?: string;
+  structuredContext?: string;
 }): Promise<string> {
   const effectiveSystemPrompt = systemPrompt || stableSystemPrompt;
   const segments = Array.isArray(fileSegments) && fileSegments.length
     ? fileSegments
     : splitUserTextByContextLimit(fileContent, typeof aiService.getConfig === 'function' ? aiService.getConfig() : {});
   if (segments.length <= 1) {
-    return runSingleBidAnalysisPromptTask({ aiService, fileContent: segments[0] || fileContent, task, sectionHint, systemPrompt: effectiveSystemPrompt });
+    return runSingleBidAnalysisPromptTask({ aiService, fileContent: segments[0] || fileContent, task, sectionHint, systemPrompt: effectiveSystemPrompt, structuredContext });
   }
 
   const segmentResults = await Promise.all(segments.map(async (segmentContent, index) => ({
@@ -379,6 +389,7 @@ export async function runBidAnalysisPromptTask({
       task,
       sectionHint,
       systemPrompt: effectiveSystemPrompt,
+      structuredContext,
       logTitle: `招标解析-${task.label}-第${index + 1}段`,
     }),
   })));

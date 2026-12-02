@@ -33,8 +33,51 @@ export function isTemplateFillNode(item) {
     || (item.contentMode === 'other' && (/^format-part-\d+-node-\d+(?:-node-\d+)*$/u.test(id) || /^format-(?:part-\d+-)?attachment-\d+$/u.test(id)))
     || (/固定格式/u.test(note) && /只填对应位置|仅填写对应空白项/u.test(note));
 }
+export function officialShortTitle(value) {
+  let title = String(value || '').replace(/\s+/g, ' ').trim();
+  title = title.replace(/^(?:商务|技术|价格)评审相关附件\s*\d+\s+/u, '');
+  title = title.replace(/^附件\s*\d+\s+/u, '');
+  title = title.replace(/填写栏$/u, '');
+  return title.trim();
+}
+
+export function collectVisibleOfficialShortTitles(items = []) {
+  const titles = new Set();
+  const visit = (nodes) => {
+    for (const item of nodes || []) {
+      if (item && item.hiddenFromOutline !== true) {
+        const short = officialShortTitle(item.title);
+        if (short) titles.add(short);
+      }
+      if (item?.children) visit(item.children);
+    }
+  };
+  visit(items);
+  return titles;
+}
+
+export function isHiddenDuplicateOfVisibleSection(item, visibleShortTitles) {
+  if (!item || item.hiddenFromOutline !== true) return false;
+  if (item.isMirror === true) return true;
+  const short = officialShortTitle(item.title);
+  return Boolean(short && visibleShortTitles && visibleShortTitles.has(short));
+}
+
+export function markHiddenDuplicatesAsMirrors(items = []) {
+  const visible = collectVisibleOfficialShortTitles(items);
+  const visit = (nodes) => {
+    for (const item of nodes || []) {
+      if (isHiddenDuplicateOfVisibleSection(item, visible)) item.isMirror = true;
+      if (item?.children) visit(item.children);
+    }
+  };
+  visit(items);
+  return items;
+}
+
 export function isContentGenerationTarget(item, includeTemplateFill = true) {
   if (!item) return false;
+  if (item.isMirror === true) return false;
   const fixed = isTemplateFillNode(item);
   if (item.hiddenFromOutline === true && !fixed) return false;
   if (fixed) return includeTemplateFill;
@@ -88,3 +131,148 @@ export function validateOutlineIdentity(items) {
   };
   visit(items, 1);
 }
+
+export const SECTION_TYPES = ['fixed-table', 'short-field', 'required-prose', 'expandable-prose'];
+
+const SECTION_TYPE_SET = new Set(SECTION_TYPES);
+
+export function isValidSectionType(value) {
+  return SECTION_TYPE_SET.has(String(value || ''));
+}
+
+export function inferSectionType(item) {
+  if (!item) return undefined;
+  if (isValidSectionType(item.sectionType)) return item.sectionType;
+  if (isTemplateFillNode(item)) {
+    const kind = String(item.templateFillKind || '');
+    const id = String(item.id || '');
+    const title = String(item.title || '');
+    if (kind === 'table' || /table/i.test(id) || /表$|一览表|索引表|报价表|偏离表|响应表/u.test(title)) return 'fixed-table';
+    return 'short-field';
+  }
+  const mode = String(item.contentMode || '');
+  if (mode === 'point-to-point') return 'required-prose';
+  if (mode === 'other') return undefined;
+  if (!mode || mode === 'ai-generate') return 'expandable-prose';
+  return undefined;
+}
+
+export function isFillOnlySection(item) {
+  const type = inferSectionType(item);
+  return type === 'fixed-table' || type === 'short-field';
+}
+
+export function isProseWriteSection(item) {
+  const type = inferSectionType(item);
+  return type === 'required-prose' || type === 'expandable-prose';
+}
+
+export function isExpandableSection(item) {
+  return inferSectionType(item) === 'expandable-prose';
+}
+
+export function sectionTypeLabel(type) {
+  if (type === 'fixed-table') return '固定表格';
+  if (type === 'short-field') return '短栏位';
+  if (type === 'required-prose') return '必写正文';
+  if (type === 'expandable-prose') return '可扩写技术章节';
+  return '';
+}
+
+export function hasSubstantiveSectionBody(item, sections = {}) {
+  if (!item) return false;
+  return Boolean(outlineBody(item, sections).trim());
+}
+
+export function isStructuralGroupContainer(item) {
+  if (!item || isWholeForm(item)) return false;
+  return visibleOutlineItems(item.children).length > 0;
+}
+
+export function isContentInventorySection(item, sections = {}) {
+  if (!item || item.isMirror === true || item.hiddenFromOutline === true) return false;
+  if (isStructuralGroupContainer(item)) return false;
+  if (isFillOnlySection(item) || isProseWriteSection(item)) return true;
+  return hasSubstantiveSectionBody(item, sections);
+}
+
+export function collectContentInventoryLeaves(items, sections = {}) {
+  const result = [];
+  const visit = (nodes) => {
+    for (const item of nodes || []) {
+      if (!item) continue;
+      if (!isOutlineDisplayTarget(item)) {
+        visit(item.children);
+        continue;
+      }
+      if (visibleOutlineItems(item.children).length && !isWholeForm(item)) {
+        visit(item.children);
+        continue;
+      }
+      if (isContentInventorySection(item, sections)) result.push(item);
+    }
+  };
+  visit(items);
+  return result;
+}
+
+export function countContentInventoryLeaves(items, sections = {}) {
+  return collectContentInventoryLeaves(items, sections).length;
+}
+
+export function isInventorySectionComplete(item, sections = {}) {
+  if (!isContentInventorySection(item, sections)) return false;
+  const status = sections?.[item.id]?.status;
+  return hasSubstantiveSectionBody(item, sections) && (!status || status === 'success');
+}
+
+export function countCompletedContentInventoryLeaves(items, sections = {}) {
+  return collectContentInventoryLeaves(items, sections).filter((item) => isInventorySectionComplete(item, sections)).length;
+}
+
+export function isContentInventoryIncomplete(items = [], sections = {}) {
+  return collectContentInventoryLeaves(items, sections)
+    .some((item) => !isInventorySectionComplete(item, sections));
+}
+
+function hiddenDescendantStatuses(item, sections = {}) {
+  const statuses = [];
+  const visit = (nodes) => {
+    for (const child of nodes || []) {
+      if (!child) continue;
+      if (child.hiddenFromOutline === true || !isOutlineDisplayTarget(child)) {
+        const status = String(sections?.[child.id]?.status || '');
+        if (status) statuses.push(status);
+        visit(child.children);
+      }
+    }
+  };
+  visit(item?.children);
+  return statuses;
+}
+
+export function displayContentSectionStatus(item, sections = {}) {
+  if (!item) return 'idle';
+  if (item.isMirror === true || item.hiddenFromOutline === true) return 'skipped';
+  if (isStructuralGroupContainer(item)) return 'skipped';
+  const status = String(sections?.[item.id]?.status || '');
+  const hiddenStatuses = hiddenDescendantStatuses(item, sections);
+  if (status === 'running' || hiddenStatuses.includes('running')) return 'running';
+  if (status === 'error' || hiddenStatuses.includes('error')) return 'error';
+  if (status === 'planning' || hiddenStatuses.includes('planning')) return 'planning';
+  if (hasSubstantiveSectionBody(item, sections) && (status === 'success' || !status || hiddenStatuses.includes('success'))) return 'success';
+  if (isFillOnlySection(item) || isProseWriteSection(item)) return 'idle';
+  return 'skipped';
+}
+
+export function rollupContentTreeStatus(childStatuses = []) {
+  const relevant = (childStatuses || []).filter((status) => status && status !== 'skipped');
+  if (!relevant.length) return 'skipped';
+  if (relevant.some((status) => status === 'running')) return 'running';
+  if (relevant.every((status) => status === 'success')) return 'success';
+  if (relevant.some((status) => status === 'error')) return 'error';
+  if (relevant.some((status) => status === 'success' || status === 'partial')) return 'partial';
+  if (relevant.some((status) => status === 'planning')) return 'planning';
+  return 'idle';
+}
+

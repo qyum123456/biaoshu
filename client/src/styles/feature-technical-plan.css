@@ -2077,6 +2077,11 @@
   box-shadow: 0 0 0 5px rgba(190, 145, 35, 0.1);
 }
 
+.content-outline-item.is-skipped .content-outline-dot {
+  background: #8a94a6;
+  box-shadow: 0 0 0 5px rgba(138, 148, 166, 0.1);
+}
+
 .content-outline-text {
   display: grid;
   min-width: 0;
@@ -2183,6 +2188,11 @@
   background: rgba(255, 209, 102, 0.16);
 }
 
+.content-outline-item.is-skipped em {
+  color: #5c6573;
+  background: rgba(23, 32, 51, 0.05);
+}
+
 .content-reader-panel {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
@@ -2284,18 +2294,8 @@
   box-shadow: 0 28px 72px rgba(23, 32, 51, 0.16);
 }
 
-.html-image-types-modal {
-  z-index: 120;
-}
 
-.html-image-types-card {
-  z-index: 121;
-  width: min(640px, calc(100vw - 40px));
-}
 
-.html-image-types-card textarea {
-  min-height: 260px;
-}
 
 .export-progress-card {
   position: fixed;
@@ -2583,7 +2583,7 @@
   line-height: 1.55;
 }
 
-/* [5009-5144] content-generation-config-list/row/control + content-image-status + content-generation-switch/-thumb */
+/* content-generation-config-list/row + content-generation-switch/-thumb */
 .content-generation-config-list {
   display: grid;
   flex: 1 1 auto;
@@ -2616,43 +2616,10 @@
   font-size: 15px;
 }
 
-.content-generation-image-option-title {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 8px;
-}
 
-.content-generation-example-button {
-  display: grid;
-  width: 24px;
-  height: 24px;
-  flex: 0 0 auto;
-  place-items: center;
-  padding: 0;
-  color: var(--yb-text-muted);
-  background: transparent;
-  border: 0;
-  border-radius: 999px;
-  transition: color var(--yb-duration-fast) ease, background var(--yb-duration-fast) ease, border-color var(--yb-duration-fast) ease, transform var(--yb-duration-fast) ease;
-}
 
-.content-generation-example-button svg {
-  width: 18px;
-  height: 18px;
-}
 
-.content-generation-example-button:hover,
-.content-generation-example-button:focus-visible {
-  color: var(--yb-primary);
-  background: rgba(23, 109, 83, 0.1);
-  transform: scale(1.06);
-}
 
-.content-generation-example-button:focus-visible {
-  outline: 3px solid rgba(23, 109, 83, 0.16);
-  outline-offset: 2px;
-}
 
 .content-generation-config-row small,
 .content-generation-config-note {
@@ -2662,34 +2629,10 @@
   line-height: 1.65;
 }
 
-.content-generation-config-control {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
 
-.content-image-status {
-  padding: 5px 10px;
-  font-size: 12px;
-  font-style: normal;
-  font-weight: 800;
-  border-radius: 999px;
-}
 
-.content-image-status.is-available {
-  color: #0f8f58;
-  background: rgba(28, 184, 116, 0.12);
-}
 
-.content-image-status.is-untested {
-  color: #8a5b04;
-  background: rgba(255, 209, 102, 0.2);
-}
 
-.content-image-status.is-unavailable {
-  color: #c83220;
-  background: rgba(200, 50, 32, 0.1);
-}
 
 .content-generation-switch {
   position: relative;
@@ -5193,6 +5136,42 @@
 .word-preview-summary {
   display: grid;
   gap: 6px;
+  min-height: 0;
+}
+
+.word-preview-pending-slots {
+  min-width: 0;
+}
+
+.word-preview-pending-slots summary {
+  cursor: pointer;
+  color: var(--yb-text-soft);
+  font-size: 13px;
+  line-height: 1.6;
+  list-style: none;
+}
+
+.word-preview-pending-slots summary::-webkit-details-marker {
+  display: none;
+}
+
+.word-preview-pending-slots summary::before {
+  content: "▸ ";
+  color: var(--yb-text-soft);
+}
+
+.word-preview-pending-slots[open] summary::before {
+  content: "▾ ";
+}
+
+.word-preview-pending-slots ul {
+  max-height: 7.5rem;
+  margin: 6px 0 0;
+  padding: 0 0 0 1.2em;
+  overflow: auto;
+  color: var(--yb-text-soft);
+  font-size: 12px;
+  line-height: 1.55;
 }
 
 .word-preview-summary p {
@@ -5376,6 +5355,40 @@
   justify-content: center;
   flex-wrap: wrap;
   gap: 8px;
+  font-size: 12px;
+}
+
+.bid-analysis-structured-extract,
+.bid-analysis-structured-extract.is-empty {
+  margin: 12px 0 16px;
+  padding: 14px 16px;
+  border: 1px solid rgba(16, 24, 32, 0.08);
+  border-radius: 12px;
+  background: #f7faf7;
+}
+.bid-analysis-structured-extract ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.bid-analysis-structured-extract li {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+.bid-analysis-structured-extract li b {
+  font-size: 18px;
+}
+.outline-tree-section-type {
+  margin-left: 8px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #e8f3ea;
+  color: #215c34;
+  font-style: normal;
   font-size: 12px;
 }
 

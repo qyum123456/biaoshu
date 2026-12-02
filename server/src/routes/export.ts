@@ -16,7 +16,8 @@ import { loadSavedInstructionalFills } from '../bid-document/instructionalSlotPr
 import { registerInstructionalSlotRoutes } from './instructional-slots';
 import { createTechnicalPlanStore } from '../technical-plan/store';
 import { parseMarkdownBlocks } from '../document/parsedBlocks';
-import { mergeOutlineWithSectionContent, resolveGeneratedAllowedTitles } from '../export/outlineContent';
+import { collectContentGenerationLeaves } from '../../../shared/outlineContract.mjs';
+import { mergeOutlineWithSectionContent, outlineTitleHasBody, resolveGeneratedAllowedTitles } from '../export/outlineContent';
 import { buildSectionDiagnosticBundle, chooseOfficialTypographyPalette, collectLeafSections, compileDiagnosticSectionWord, findLeafSection, officialTemplateSourceCandidates, rawSectionMarkdownBytes, sectionExportBasename } from '../export/sectionDiagnostic';
 import { buildPreviewMetaFromStats, isWordPreviewCurrent, loadWordPreview, saveWordPreview } from '../export/wordPreviewStore';
 
@@ -604,7 +605,11 @@ export async function exportRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
           exportOutline,
           technicalPlan.contentGenerationSections as Record<string, { content?: string }> | undefined,
         );
-        const allowedTitles = resolveGeneratedAllowedTitles(generatedTemplateTitles);
+        const outlineGeneratedTitles = collectContentGenerationLeaves(exportOutline)
+          .map((item) => String((item as { title?: string }).title || '').trim())
+          .filter(Boolean);
+        const allowedTitles = resolveGeneratedAllowedTitles([...generatedTemplateTitles, ...outlineGeneratedTitles]);
+
         const sectionMap = technicalPlan.contentGenerationSections as Record<string, { content?: string }> | undefined;
         const officialFacts = extractOfficialFactsFromCorpus([
           tenderMarkdownEvidence,
@@ -627,12 +632,17 @@ export async function exportRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
           throw new Error('未能在原始 Word 中可靠定位“投标文件格式”章节');
         }
         const unmatchedGeneratedSections = compiled.unmatchedTitles.filter((title) => generatedTemplateTitles.has(normalizeTemplateTitle(title)));
-        if (unmatchedGeneratedSections.length) {
+        const unmatchedGeneratedWithBody = unmatchedGeneratedSections.filter((title) => outlineTitleHasBody(exportOutline, title));
+        const unmatchedGeneratedEmpty = unmatchedGeneratedSections.filter((title) => !outlineTitleHasBody(exportOutline, title));
+        if (unmatchedGeneratedEmpty.length) {
+          formatWarnings.push(`有 ${unmatchedGeneratedEmpty.length} 个已确认章节尚未生成正文，已在原稿对应位置留空继续导出：${unmatchedGeneratedEmpty.slice(0, 8).join('、')}${unmatchedGeneratedEmpty.length > 8 ? '等' : ''}。`);
+        }
+        if (unmatchedGeneratedWithBody.length) {
           return {
             ok: false,
             status: 422,
             code: 'template_mapping_incomplete',
-            error: `原稿中无法可靠定位 ${unmatchedGeneratedSections.length} 个已确认的正文章节：${unmatchedGeneratedSections.slice(0, 8).join('、')}${unmatchedGeneratedSections.length > 8 ? '等' : ''}。请先修正目录与原稿位置映射，再导出。`,
+            error: `原稿中无法可靠定位 ${unmatchedGeneratedWithBody.length} 个已确认的正文章节：${unmatchedGeneratedWithBody.slice(0, 8).join('、')}${unmatchedGeneratedWithBody.length > 8 ? '等' : ''}。请先修正目录与原稿位置映射，再导出。`,
             warnings: formatWarnings,
           };
         }
