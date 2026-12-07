@@ -283,3 +283,57 @@ for (const status of ['running', 'pausing'] as const) {
     assert.deepEqual(state.globalFacts, ['unchanged']);
   });
 }
+
+test('正文启动接口只写任务字段并立刻返回，不阻塞全量 loadTechnicalPlan', async () => {
+  const loaded = deferred<Record<string, unknown>>();
+  let loadCalls = 0;
+  let updateCalls = 0;
+  let persistTaskCalls = 0;
+  let runnerStarted = false;
+  const started = deferred();
+  let state: Record<string, unknown> = {};
+  const service = new TaskService({
+    prisma: {
+      project: { findUnique: async () => ({ ownerId: 1, status: 'active' }), update: async () => ({}) },
+      appConfig: { upsert: async () => ({ data: {} }) },
+      userConfig: { upsert: async () => ({ data: {} }) },
+      technicalPlanTask: {
+        findFirst: async () => null,
+      },
+    },
+    technicalPlanStore: {
+      loadTechnicalPlan: async () => {
+        loadCalls += 1;
+        return loaded.promise;
+      },
+      updateTechnicalPlan: async (_id: number, patch: Record<string, unknown>) => {
+        updateCalls += 1;
+        state = { ...state, ...patch };
+        return state;
+      },
+      persistTechnicalPlanTask: async (_id: number, field: string, task: Record<string, unknown>) => {
+        persistTaskCalls += 1;
+        state = { ...state, [field]: task };
+        return { [field]: task };
+      },
+    },
+  } as any);
+  service.registerRunner('content-generation', async (ctx) => {
+    runnerStarted = true;
+    started.resolve();
+    await ctx.updateTask({ status: 'success' }, true);
+  });
+
+  const task = await service.startContentGeneration(1);
+  assert.equal(task.status, 'running');
+  assert.ok(task.task_id);
+  assert.equal(persistTaskCalls, 1);
+  assert.equal(updateCalls, 0, '启动返回前不得走会全量回读的 updateTechnicalPlan');
+  assert.equal(runnerStarted, false, '全量计划尚未就绪时不能假装 runner 已开始填表');
+
+  loaded.resolve({ outlineData: { outline: [] } });
+  await started.promise;
+  assert.equal(runnerStarted, true);
+  assert.ok(loadCalls >= 1);
+  assert.equal(updateCalls, 0);
+});

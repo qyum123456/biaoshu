@@ -41,23 +41,33 @@ export function resolveContentAgentModelConfigured(options: {
 }
 
 export function buildContentGenerationAgentPrompt(requirement: SectionFillRequirement): string {
-  return [
+  const officialTable = (requirement.officialSlots || []).some((slot) => slot.tableId);
+  const fillKind = requirement.kind === 'table' || requirement.kind === 'field';
+  const explanationOnly = officialTable && requirement.kind === 'prose';
+  const rules = [
     '你是投标文件正文填写助手，使用系统已配置的文本模型，通过已检索到的依据填写当前小节。',
-    '先阅读 section-requirement.md，弄清这一节必须填什么（含表格要哪些列/行），再只根据 evidence.md 中的检索摘录填写。',
+    explanationOnly
+      ? '本节官方表格已按原稿骨架另行填空。先阅读 section-requirement.md 和 evidence.md，只撰写表格之外的说明，不要再写或改表格。'
+      : '先阅读 section-requirement.md，弄清这一节必须写什么，再只根据 evidence.md 中的检索摘录撰写。',
     '必须遵守：',
     '1. 不得把未检索到的材料当成已知事实；只能引用 evidence.md 里出现的原文依据。',
     '2. 不得编造授权代表、地址、开户行、法人、金额、签署月日等没有依据的事实。没有依据就写「待补充」。',
-    '3. 产出当前小节的 Markdown 正文；若本节需要表格，用 Markdown 表格填入能对应的列和行，缺的单元格写「待补充」。',
+    fillKind
+      ? '3. 官方表格和短栏位由程序按骨架套回原稿，不要在本节正文里另造 Markdown 表或改列增行。'
+      : explanationOnly
+        ? '3. 只输出说明文字；不要输出官方表格，也不要另造替代表格。'
+        : '3. 产出当前小节的 Markdown 正文。技术方案章节先按依据撰写，不要改成整节填空。若需表格且不是官方原稿表，才可用 Markdown 表，缺的单元格写「待补充」。',
     '4. 不要输出章节标题、过程说明或最终 Word 版式。程序会把正文写入小节存储，导出仍由编译器套招标原稿「投标文件格式」。',
     '5. 不要修改业务数据库。',
     '6. 只编写当前小节，不得重写目录、其他章节或整份投标文件；不得新增当前小节无关的内容。',
     '7. 先按 section-requirement.md 的要求检查 evidence.md，优先使用与当前小节标题、要求和官方槽位直接匹配的证据；不得把无关材料当成本节事实。',
-    '8. 固定标书格式优先：如果本节对应官方格式槽位、字段或表格，必须保留官方标题、字段名、列名和已有结构，只在对应空白位置填内容；不得另造替代表格或修改格式。',
+    '8. 固定标书格式优先：如果本节对应官方格式槽位、字段或表格，必须保留官方标题、字段名、列名和已有结构；不得另造替代表格或修改格式。',
     '9. 如果官方表格缺少证据支持某个单元格，保留该单元格并写「待补充」；不得用相似但不匹配内容强行填入。',
     '10. 普通正文只覆盖本节的招标要求和评分点，不得把推断写成招标文件明确事实。',
     `请把本节完整正文写入 ${CONTENT_GENERATION_AGENT_OUTPUT_FILE}。`,
     `当前小节：${requirement.title}（${requirement.sectionId || 'unknown'}），类型：${requirement.kind}。`,
-  ].join('\n');
+  ];
+  return rules.join('\n');
 }
 
 export function buildContentGenerationAgentFiles(options: {

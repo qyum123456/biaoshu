@@ -57,22 +57,32 @@ async function nextProjectCode(prisma: PrismaClient, year: number): Promise<stri
   return `XM${year}-${pad4(seq)}`;
 }
 
-const OUTLINE_PROGRESS_SELECT = {
-  nodeId: true,
-  parentNodeId: true,
-  title: true,
-  content: true,
-  contentMode: true,
-  contentModeNote: true,
-  hiddenFromOutline: true,
-  formatMetadataJson: true,
-} as const;
+// 列表/统计进度只需「有没有正文」，不要把各章全文拖进仪表盘请求。
+async function loadOutlineProgressNodes(
+  prisma: PrismaClient,
+  projectIds: number[],
+): Promise<Array<OutlineNodeForProgress & { projectId: number }>> {
+  const ids = [...new Set(projectIds.filter((id) => Number.isInteger(id) && id > 0))];
+  if (!ids.length) return [];
+  // projectId 来自本库整数主键；IN 列表不会拼进用户输入。
+  return prisma.$queryRawUnsafe(
+    `SELECT
+      "projectId",
+      "nodeId",
+      "parentNodeId",
+      "title",
+      CASE WHEN length(btrim(coalesce(content, ''))) > 0 THEN '1' ELSE '' END AS content,
+      "contentMode",
+      "contentModeNote",
+      "hiddenFromOutline",
+      "formatMetadataJson"
+    FROM technical_plan_outline_nodes
+    WHERE "projectId" IN (${ids.join(',')})`,
+  ) as Promise<Array<OutlineNodeForProgress & { projectId: number }>>;
+}
 
 async function loadOutlineSummary(prisma: PrismaClient, projectId: number) {
-  const nodes = await (prisma as any).technicalPlanOutlineNode.findMany({
-    where: { projectId },
-    select: OUTLINE_PROGRESS_SELECT,
-  });
+  const nodes = await loadOutlineProgressNodes(prisma, [projectId]);
   return summarizeGenerationProgress(nodes);
 }
 
@@ -104,18 +114,21 @@ async function progressOf(
   });
 }
 
-// 完成度判定：与正文生成同一套叶子（整表单算一片；隐藏格式字段不单独要求正文）。
-async function isProjectComplete(prisma: PrismaClient, projectId: number): Promise<boolean> {
-  return (await loadOutlineSummary(prisma, projectId)).isComplete;
-}
-
 // 完成率统计口径与 progressOf 的 100% 一致：正文生成叶子全部写完。
 // 列表接口仍可能把 status 写成 completed，但不能只靠 status 计数（历史项目可能尚未回写）。
 async function countCompleted(prisma: PrismaClient, where: Record<string, unknown>): Promise<number> {
   const rows = await prisma.project.findMany({ where, select: { id: true } });
+  if (!rows.length) return 0;
+  const outlineRows = await loadOutlineProgressNodes(prisma, rows.map((r) => r.id));
+  const nodesByProject = new Map<number, OutlineNodeForProgress[]>();
+  for (const row of outlineRows) {
+    const list = nodesByProject.get(row.projectId) || [];
+    list.push(row);
+    nodesByProject.set(row.projectId, list);
+  }
   let n = 0;
   for (const r of rows) {
-    if (await isProjectComplete(prisma, r.id)) n++;
+    if (summarizeGenerationProgress(nodesByProject.get(r.id) || []).isComplete) n++;
   }
   return n;
 }
@@ -157,7 +170,7 @@ export async function projectRoutes(app: FastifyInstance, _opts: FastifyPluginOp
         ? (prisma as any).technicalPlanTask.findMany({ where: { projectId: { in: projectIds }, type: { in: Object.keys(TASK_RESUME_STEP) } }, select: { projectId: true, type: true, status: true, progress: true, updatedAt: true }, orderBy: { updatedAt: 'desc' } })
         : Promise.resolve([]),
       projectIds.length
-        ? (prisma as any).technicalPlanOutlineNode.findMany({ where: { projectId: { in: projectIds } }, select: { projectId: true, ...OUTLINE_PROGRESS_SELECT } })
+        ? loadOutlineProgressNodes(prisma, projectIds)
         : Promise.resolve([]),
     ]);
     const ownerMap = new Map(owners.map((o) => [o.id, o]));

@@ -3,8 +3,17 @@ import type { WordPreviewBlock } from '../../../shared/api/export';
 export type PreviewGroup = { type: 'paragraph'; block: WordPreviewBlock }
   | { type: 'table'; tableId: string; rows: WordPreviewBlock[][] };
 
+export type VisiblePreviewRange = {
+  start: number;
+  end: number;
+  offsetBefore: number;
+  offsetAfter: number;
+  totalHeight: number;
+};
+
 // Bound mounted textareas: measuring thousands of them forces repeated full-page layout.
-// These are content segments, not Word's physical pages. All edits remain in the parent draft map.
+// Chunks are virtualization units for continuous scrolling, not Word's physical pages.
+// All edits remain in the parent draft map.
 export function buildPreviewPages(blocks: WordPreviewBlock[], limit = 80): PreviewGroup[][] {
   const groups: PreviewGroup[] = [];
   const tables = new Map<string, Map<number, WordPreviewBlock[]>>();
@@ -40,4 +49,55 @@ export function buildPreviewPages(blocks: WordPreviewBlock[], limit = 80): Previ
     }
   }
   return pages;
+}
+
+export function estimatePreviewChunkHeight(groups: PreviewGroup[]): number {
+  let height = 0;
+  for (const group of groups) {
+    if (group.type === 'paragraph') height += 28;
+    else height += 26 + group.rows.length * 36;
+  }
+  return Math.max(height, 48);
+}
+
+export function getVisiblePreviewRange(options: {
+  chunkHeights: number[];
+  scrollTop: number;
+  viewportHeight: number;
+  bufferPx?: number;
+}): VisiblePreviewRange {
+  const { chunkHeights, viewportHeight } = options;
+  const bufferPx = options.bufferPx ?? 1600;
+  const n = chunkHeights.length;
+  if (n === 0) {
+    return { start: 0, end: -1, offsetBefore: 0, offsetAfter: 0, totalHeight: 0 };
+  }
+  let totalHeight = 0;
+  for (const height of chunkHeights) totalHeight += height;
+  const scrollTop = Math.max(0, options.scrollTop);
+  const viewStart = Math.max(0, scrollTop - bufferPx);
+  const viewEnd = scrollTop + Math.max(viewportHeight, 1) + bufferPx;
+  let acc = 0;
+  let start = 0;
+  let end = n - 1;
+  let foundStart = false;
+  for (let i = 0; i < n; i += 1) {
+    const next = acc + chunkHeights[i];
+    if (!foundStart && next > viewStart) {
+      start = i;
+      foundStart = true;
+    }
+    if (foundStart && acc >= viewEnd) {
+      end = Math.max(start, i - 1);
+      break;
+    }
+    end = i;
+    acc = next;
+  }
+  if (!foundStart) start = Math.max(0, n - 1);
+  let offsetBefore = 0;
+  for (let i = 0; i < start; i += 1) offsetBefore += chunkHeights[i];
+  let offsetAfter = 0;
+  for (let i = end + 1; i < n; i += 1) offsetAfter += chunkHeights[i];
+  return { start, end, offsetBefore, offsetAfter, totalHeight };
 }

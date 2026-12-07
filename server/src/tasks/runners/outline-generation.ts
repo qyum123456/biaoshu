@@ -78,73 +78,6 @@ async function persistOutline(
   return technicalPlan;
 }
 
-function normalizeWordWan(value: unknown): number {
-  const number = Number(value);
-  return Number.isFinite(number) && number > 0 ? Math.round(number * 100) / 100 : 0;
-}
-
-function normalizeOutlineWordControlOptions(value: unknown): Record<string, unknown> {
-  const input = value && typeof value === 'object' ? value as Record<string, unknown> : {};
-  return {
-    minWordsWan: normalizeWordWan(input.minWordsWan),
-    maxWordsWan: normalizeWordWan(input.maxWordsWan),
-    wordsPerSectionWan: normalizeWordWan(input.wordsPerSectionWan),
-    forceSectionWords: input.forceSectionWords === true,
-  };
-}
-
-function buildOutlineWordControlSnapshot(options: Record<string, unknown>, outline?: OutlinePayload): Record<string, unknown> {
-  const minWords = Math.round(Number(options.minWordsWan || 0) * 10000);
-  const maxWords = Math.round(Number(options.maxWordsWan || 0) * 10000);
-  const wordsPerSection = Math.round(Number(options.wordsPerSectionWan || 0) * 10000);
-  const rootCount = Array.isArray(outline?.outline) ? outline!.outline!.length : 0;
-  const estimatedMinPages = minWords > 0 ? Math.max(1, Math.round(minWords / 500)) : 0;
-  const estimatedMaxPages = maxWords > 0 ? Math.max(1, Math.round(maxWords / 500)) : 0;
-  const estimatedSectionCount = wordsPerSection > 0 && (minWords > 0 || maxWords > 0)
-    ? Math.max(1, Math.ceil((minWords || maxWords) / wordsPerSection))
-    : 0;
-  return {
-    ...options,
-    minWords,
-    maxWords,
-    wordsPerSection,
-    estimatedMinPages,
-    estimatedMaxPages,
-    estimatedSectionCount,
-    rootCount,
-    capturedAt: new Date().toISOString(),
-  };
-}
-
-function buildOutlineWordControlInstruction(options: Record<string, unknown>): string {
-  const minWords = Math.round(Number(options.minWordsWan || 0) * 10000);
-  const maxWords = Math.round(Number(options.maxWordsWan || 0) * 10000);
-  const wordsPerSection = Math.round(Number(options.wordsPerSectionWan || 0) * 10000);
-  if (minWords <= 0 && maxWords <= 0 && wordsPerSection <= 0) {
-    return '';
-  }
-  const sectionWords = wordsPerSection > 0 ? wordsPerSection : 3000;
-  const targetLeafCount = minWords > 0 && maxWords > 0
-    ? Math.ceil(((minWords + maxWords) / 2) / sectionWords)
-    : maxWords > 0
-      ? Math.max(1, Math.floor(maxWords / sectionWords) - 2)
-      : minWords > 0
-        ? Math.ceil(minWords / sectionWords) + 2
-        : 0;
-  const parts = [
-    `最少字数：${minWords || '不限制'} 字`,
-    `最多字数：${maxWords || '不限制'} 字`,
-    `每小节字数：${wordsPerSection || '未设置，按 3000 字估算'} 字`,
-  ];
-  return [
-    'STEP03 字数/页数预设用于目录规划和后续正文生成。',
-    parts.join('；'),
-    targetLeafCount > 0
-      ? `请在满足技术评分覆盖完整性的前提下，控制最终叶子小节数量接近 ${targetLeafCount} 个；不要为了凑数量拆出空泛、重复或无法独立成文的小节。`
-      : '未形成明确叶子小节数量目标，请按评分覆盖完整性自然生成目录。',
-  ].join('\n');
-}
-
 function summarizeProposalStructureItems(requirement: TechnicalProposalStructureRequirement, limit = 9): string {
   return (requirement.items || [])
     .slice(0, limit)
@@ -292,11 +225,6 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
     if (confirmedBidDocument) {
       logs = [...logs, '已确认的原始 Word 模板将用于导出套版；目录仍按招标文件“投标文件格式”章节的正式条目锁定。'];
     }
-    const outlineWordControlOptions = normalizeOutlineWordControlOptions(
-      (payload as Record<string, unknown>).outline_word_control_options
-      || (payload as Record<string, unknown>).outlineWordControlOptions
-      || (storedPlan as Record<string, unknown>).outlineWordControlOptions,
-    );
     let lockLogs = [...logs, lockedFromOfficialHeadings ? '已按招标文件“投标文件格式”章节的正式条目锁定目录。' : '已按招标文件提取的固定投标文件格式锁定目录。'];
     try {
       const tenderMarkdownAbs = resolveWorkspaceTenderMarkdownPath(ctx.projectId, storedPlan);
@@ -317,8 +245,6 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
       outlineMode: 'format-locked',
       outlineExpansionMode: 'original-only',
       mirrorProcurement: false,
-      outlineWordControlOptions,
-      outlineWordControlSnapshot: buildOutlineWordControlSnapshot(outlineWordControlOptions, outline),
       outlineData: outline,
       contentGenerationTask: undefined,
       contentGenerationSections: {},
@@ -340,18 +266,11 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
     if (!confirmedBidDocument) {
       // Fall through to ordinary outline generation.
     } else {
-    const outlineWordControlOptions = normalizeOutlineWordControlOptions(
-      (payload as Record<string, unknown>).outline_word_control_options
-      || (payload as Record<string, unknown>).outlineWordControlOptions
-      || (storedPlan as Record<string, unknown>).outlineWordControlOptions,
-    );
     const finalLogs = [...logs, `已读取原始 Word 模板 v${confirmedBidDocument.version}，目录沿用原章节、层级和顺序。`];
     await persistOutline(workspaceStore, updateTask, { status: 'success', progress: 100, logs: finalLogs }, {
       outlineMode: 'format-locked',
       outlineExpansionMode: 'original-only',
       mirrorProcurement: false,
-      outlineWordControlOptions,
-      outlineWordControlSnapshot: buildOutlineWordControlSnapshot(outlineWordControlOptions, outline),
       outlineData: outline,
       contentGenerationTask: undefined,
       contentGenerationSections: {},
@@ -408,11 +327,6 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
   }
   const outlineExpansionMode = isExpansionWorkflow ? normalizeOutlineExpansionMode(payload, storedPlan) : 'ai-complement';
   const mirrorProcurement = normalizeMirrorProcurement(payload, storedPlan);
-  const outlineWordControlOptions = normalizeOutlineWordControlOptions(
-    (payload as Record<string, unknown>).outline_word_control_options
-    || (payload as Record<string, unknown>).outlineWordControlOptions
-    || (storedPlan as Record<string, unknown>).outlineWordControlOptions,
-  );
   const baseTaskPayload = {
     ...payload,
     project_id: ctx.projectId,
@@ -420,9 +334,6 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
     requirements,
     outlineExpansionMode,
     mirrorProcurement,
-    outlineWordControlOptions,
-    outline_word_control_options: outlineWordControlOptions,
-    wordControlInstruction: buildOutlineWordControlInstruction(outlineWordControlOptions),
     proposalStructureRequirement,
     proposalStructureInstruction: combinedProposalStructureInstruction,
     templateStructureInstruction,
@@ -433,7 +344,6 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
     outlineMode: 'aligned',
     outlineExpansionMode,
     mirrorProcurement,
-    outlineWordControlOptions,
     referenceKnowledgeDocumentIds,
   });
 
@@ -483,7 +393,6 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
       await log('已选择仅使用原方案目录，跳过AI补充和知识库补目录。', 96);
       await persistOutline(workspaceStore, updateTask, { status: 'success', progress: 100, logs: [...logs, '目录生成完成。'] }, {
         outlineData: { ...(oldOutline as OutlinePayload), project_overview: overview },
-        outlineWordControlSnapshot: buildOutlineWordControlSnapshot(outlineWordControlOptions, oldOutline as OutlinePayload),
         contentGenerationTask: undefined,
         contentGenerationSections: {},
         contentGenerationPlans: {},
@@ -558,7 +467,6 @@ export const runOutlineGenerationTask: TaskRunner = async (ctx) => {
   }
   await persistOutline(workspaceStore, updateTask, finalTaskPartial, {
     outlineData: { ...outline, project_overview: overview },
-    outlineWordControlSnapshot: buildOutlineWordControlSnapshot(outlineWordControlOptions, outline),
     contentGenerationTask: undefined,
     contentGenerationSections: {},
     contentGenerationPlans: {},

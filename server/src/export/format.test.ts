@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkExportReadiness } from './format';
+import { checkExportReadiness, formatExportPartialContentWarning, isExportPartialContentWarning } from './format';
 
 test('导出闸门拒绝正文生成中的任务', () => {
   const result = checkExportReadiness(
@@ -29,15 +29,36 @@ test('导出闸门允许暂停任务导出已完成的小节', () => {
   assert.deepEqual(result.incompleteIds, ['2']);
 });
 
-test('导出闸门拒绝空正文和目录占位内容', () => {
+test('导出闸门允许终态未完成任务导出已完成内容，并标出未完成小节', () => {
+  const outline = [{ id: '1', title: '章节', content: '目录占位文本' }];
   const result = checkExportReadiness(
-    [{ id: '1', title: '章节', content: '目录占位文本' }],
+    outline,
     { '1': { status: 'success', content: '' } },
     'success',
   );
-  assert.equal(result.allowed, false);
+  assert.equal(result.allowed, true);
   assert.equal(result.reason, 'incomplete_content');
   assert.deepEqual(result.incompleteIds, ['1']);
+  const warning = formatExportPartialContentWarning(result, outline);
+  assert.match(warning, /章节/);
+  assert.equal(isExportPartialContentWarning(warning), true);
+});
+
+test('导出闸门允许 idle 未完成和已结束的 incomplete 任务预览导出', () => {
+  const outline = [
+    { id: '1', title: '投标函', content: '已写' },
+    { id: '2', title: '基本信息表', content: '' },
+  ];
+  const sections = {
+    '1': { status: 'success', content: '已写' },
+    '2': { status: 'idle', content: '' },
+  };
+  for (const status of ['incomplete', 'error', undefined] as const) {
+    const result = checkExportReadiness(outline, sections, status);
+    assert.equal(result.allowed, true, String(status));
+    assert.equal(result.reason, 'incomplete_content');
+    assert.deepEqual(result.incompleteIds, ['2']);
+  }
 });
 
 test('固定格式节点不阻断导出', () => {
@@ -70,10 +91,14 @@ test('导出与生成使用同一任务集合，未完成的固定字段和表�
   const sections = Object.fromEntries(generated.map((item) => [item.id, { status: 'success', content: item.content }]));
   const result = checkExportReadiness(outline, sections, 'success');
 
-  assert.equal(result.allowed, false);
+  assert.equal(result.allowed, true);
+  assert.equal(result.reason, 'incomplete_content');
   assert.equal(result.requiredCount, 39);
   assert.equal(result.generatedCount, 21);
   assert.deepEqual(result.incompleteIds, legacyFillOnly.map(item => item.id));
+  const warning = formatExportPartialContentWarning(result, outline);
+  assert.match(warning, /仍有 18 个小节未完成/);
+  assert.equal(isExportPartialContentWarning(warning), true);
 });
 
 test('export readiness excludes explicitly hidden generation nodes', () => {
@@ -101,4 +126,14 @@ test('没有目录时拒绝导出', () => {
   const result = checkExportReadiness([], {}, 'success');
   assert.equal(result.allowed, false);
   assert.equal(result.reason, 'no_outline');
+});
+
+test('导出闸门在 pausing 时仍然拒绝', () => {
+  const result = checkExportReadiness(
+    [{ id: '1', title: '正文', content: '已写入' }],
+    { '1': { status: 'success', content: '已写入' } },
+    'pausing',
+  );
+  assert.equal(result.allowed, false);
+  assert.equal(result.reason, 'generation_in_progress');
 });

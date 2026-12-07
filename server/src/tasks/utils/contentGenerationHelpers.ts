@@ -13,7 +13,7 @@
 //   - 文本/AI 服务通过 ContentAiService 注入；不再 require electron services。
 import { createHash } from 'node:crypto';
 import { isWholeForm } from '../../../../shared/outlineContract.mjs';
-import { isGeneratedSectionComplete } from './bodyGenerationPhases';
+import { isGeneratedSectionComplete, isOfficialSectionDeferredToCompiler } from './bodyGenerationPhases';
 import { describeKnowledgeImagesForPrompt } from '../../export/kbImages';
 import { countVisibleAnalysisChars } from './visibleTextCount';
 import { splitUserTextByContextLimit } from '../../document/userTextSplitter';
@@ -422,6 +422,24 @@ export function formatBidAnalysisFactsForPrompt(storedPlan: Record<string, unkno
   ].filter(Boolean).join('\n\n');
 }
 
+/** 填空专用：把招标解析里已有、对得上字段的结果送进依据。不替代「有依据才填、无依据留待补充」。 */
+export const BID_ANALYSIS_FILL_EVIDENCE_ITEMS: Array<{ itemId: string; label: string }> = [
+  { itemId: 'projectOverview', label: '项目概述' },
+  { itemId: 'projectInfo', label: '项目信息' },
+  { itemId: 'agentInfo', label: '代理机构信息' },
+  { itemId: 'partAInfo', label: '甲方信息' },
+  { itemId: 'businessScoring', label: '商务评分标准' },
+  { itemId: 'qualificationReview', label: '资格性和符合性审查' },
+  { itemId: 'deliveryAndServiceRequirements', label: '交货和服务要求' },
+];
+
+export function formatBidAnalysisFillEvidence(storedPlan: Record<string, unknown> | null | undefined): string {
+  return BID_ANALYSIS_FILL_EVIDENCE_ITEMS
+    .map((item) => formatBidAnalysisFactForPrompt(storedPlan, item.itemId, item.label))
+    .filter(Boolean)
+    .join('\n\n');
+}
+
 export function formatBidKeyInfoForPrompt(projectOverview: unknown, bidAnalysisFactsText?: string): string {
   return [
     String(projectOverview || '').trim() ? `## 项目概述\n${String(projectOverview || '').trim()}` : '',
@@ -730,6 +748,36 @@ export function normalizeOutlineWordControlSnapshot(value: unknown): OutlineWord
     sectionMinimumWords: sectionWords > 0 ? Math.ceil(sectionWords * 0.8) : 0,
     sectionMaximumWords: sectionWords > 0 ? Math.floor(sectionWords * 1.2) : 0,
   });
+}
+
+export function hasContentWordControlSettings(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const source = value as Record<string, unknown>;
+  return ['minWordsWan', 'maxWordsWan', 'wordsPerSectionWan', 'forceSectionWords'].some((key) => key in source);
+}
+
+export function resolveContentGenerationWordControl(input: {
+  generationOptions?: unknown;
+  storedContentGenerationOptions?: unknown;
+  outlineWordControlSnapshot?: unknown;
+  outlineWordControlOptions?: unknown;
+  outlineData?: { word_control_snapshot?: unknown; word_control_options?: unknown } | null;
+  disableWordControl?: boolean;
+}): OutlineWordControlSnapshot {
+  if (input.disableWordControl) {
+    return normalizeOutlineWordControlSnapshot(undefined);
+  }
+  for (const source of [input.generationOptions, input.storedContentGenerationOptions]) {
+    if (hasContentWordControlSettings(source)) {
+      return normalizeOutlineWordControlSnapshot(source);
+    }
+  }
+  return normalizeOutlineWordControlSnapshot(
+    input.outlineWordControlSnapshot
+    || input.outlineData?.word_control_snapshot
+    || input.outlineWordControlOptions
+    || input.outlineData?.word_control_options,
+  );
 }
 
 export function computeGenerationWordTarget(wordControl: OutlineWordControlSnapshot, leafCount: number): number {
@@ -3617,8 +3665,12 @@ export function progressFor(leaves: LeafContext[], sections: ContentSectionMap):
     return 0;
   }
 
-  const done = leaves.filter(({ item }) => isGeneratedSectionComplete(sections[item.id as string], item)).length;
-  return Math.round((done / leaves.length) * 100);
+  const required = leaves.filter(({ item }) => !isOfficialSectionDeferredToCompiler(item, sections[item.id as string]));
+  if (!required.length) {
+    return 100;
+  }
+  const done = required.filter(({ item }) => isGeneratedSectionComplete(sections[item.id as string], item)).length;
+  return Math.round((done / required.length) * 100);
 }
 
 export function taskStatusFor(leaves: LeafContext[], sections: ContentSectionMap): string {

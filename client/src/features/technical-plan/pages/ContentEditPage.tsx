@@ -5,7 +5,8 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProper
 import { MarkdownEditor, MarkdownFullscreenViewer, MarkdownRenderer, useToast } from '../../../shared/ui';
 import type { ClientConfig, OutlineData, OutlineItem, OutlineWordControlOptions } from '../../../shared/types';
 import { countVisibleAnalysisChars } from '../../../shared/utils/visibleTextCount';
-import { formatWordControlTargetLabel, resolveDisplayWordCount, resolveWordControlTargets, sumExpandableLeafWords, sumOfficialSlotWords, sumVisibleOutlineWords, wordExpansionProgressPercent } from '../utils/contentWordStats';
+import { formatWordControlTargetLabel, hasWordControlSettings, resolveDisplayWordCount, resolveWordControlTargets, sumExpandableLeafWords, sumOfficialSlotWords, sumVisibleOutlineWords, wordExpansionProgressPercent } from '../utils/contentWordStats';
+import { formatWordWanInput, normalizeOutlineWordControlOptions, normalizeWordWan, resolvePrefillWordControlOptions, sanitizeWordWanInput, stepWordWanInput, WORD_WAN_INPUT_STEP, wordWanInputsFromOptions, type OutlineWordWanField } from '../utils/outlineWordControl';
 import type { BackgroundTaskState, ConsistencyRepairMode, ContentGenerationOptions, ContentGenerationSectionStatus, ContentGenerationSections, ContentIllustrationKind, ContentIllustrationPlanState, ContentTableRequirement, OriginalPlanCoverageRepairMode, TechnicalPlanWorkflowKind } from '../types';
 import type { ExportFormatConfig } from '../../../shared/types/exportFormat';
 import { DEFAULT_EXPORT_FORMAT } from '../../../shared/types/exportFormat';
@@ -13,7 +14,8 @@ import { buildExportFormatCssVars } from '../../../shared/utils/exportFormatCss'
 import { formatOutlineTitle } from '../../../shared/utils/outlineNumbering';
 import ContentKnowledgePicker from '../components/ContentKnowledgePicker';
 import WorkflowRefreshButton from '../components/WorkflowRefreshButton';
-import { collectContentGenerationLeaves, visibleOutlineItems, outlineDisplayIds, isTemplateFillNode, nodeContent, outlineBody, isWholeForm, sourceHeadingTitle, buildSectionTitleMap, humanizeContentTaskLog, resolveContentProgressView, displayContentSectionStatus, rollupContentTreeStatus, collectContentInventoryLeaves, countContentInventoryLeaves, isInventorySectionComplete } from '../utils/contentGenerationTargets';
+import { collectContentGenerationLeaves, visibleOutlineItems, outlineDisplayIds, isTemplateFillNode, nodeContent, outlineBody, stripInternalOfficialLocationDecorations, isWholeForm, sourceHeadingTitle, buildSectionTitleMap, humanizeContentTaskLog, resolveContentProgressView, displayContentSectionStatus, rollupContentTreeStatus, collectContentInventoryLeaves, countContentInventoryLeaves, isInventorySectionComplete, hasSubstantiveSectionBody } from '../utils/contentGenerationTargets';
+import { CONTENT_LAUNCH_PENDING_DESCRIPTION, isContentLaunchInFlight, resolveContentGenerationLaunchAction, resolveContentLaunchPendingLabel, shouldClearContentLaunchPending, shouldRegenerateBodyOnLaunch } from '../utils/contentGenerationLaunch';
 import { collectVisibleLeaves, resolveOutlineSelection } from '../utils/contentOutlineSelection';
 import SubjectReplacementCard from './SubjectReplacementCard';
 import type { SubjectReplacement } from '../../../shared/api/projects';
@@ -162,6 +164,7 @@ function normalizeGenerationOptions(options: ContentGenerationOptions | DraftCon
     consistencyRepairMode: isConsistencyRepairMode(options?.consistencyRepairMode) ? options.consistencyRepairMode : fallback.consistencyRepairMode,
     enableOriginalPlanCoverageAudit: isExpansionWorkflow ? Boolean(options?.enableOriginalPlanCoverageAudit ?? fallback.enableOriginalPlanCoverageAudit) : false,
     originalPlanCoverageRepairMode: isExpansionWorkflow && isOriginalPlanCoverageRepairMode(options?.originalPlanCoverageRepairMode) ? options.originalPlanCoverageRepairMode : fallback.originalPlanCoverageRepairMode,
+    ...(hasWordControlSettings(options) ? normalizeOutlineWordControlOptions(options) : {}),
   };
 }
 
@@ -184,6 +187,11 @@ function findItem(items: OutlineItem[], id: string): OutlineItem | null {
 
 function countWords(content: string) {
   return countVisibleAnalysisChars(content);
+}
+
+function countSubstantiveSectionWords(item: OutlineItem, sections: ContentGenerationSections) {
+  if (!hasSubstantiveSectionBody(item, sections)) return 0;
+  return countWords(outlineBody(item, sections));
 }
 
 function getLeafContent(item: OutlineItem, sections: ContentGenerationSections) {
@@ -213,7 +221,7 @@ function buildOutlineMeta(items: OutlineItem[], sections: ContentGenerationSecti
     if (!visibleOutlineItems(item.children || []).length || isWholeForm(item)) {
       const baseStatus = getLeafStatus(item, sections);
       const status: TreeStatus = planning && baseStatus === 'idle' ? 'planning' : baseStatus;
-      const nodeMeta: OutlineNodeMeta = { status, leafCount: 1, words: countWords(outlineBody(item, sections)) };
+      const nodeMeta: OutlineNodeMeta = { status, leafCount: 1, words: countSubstantiveSectionWords(item, sections) };
       meta.set(item.id, nodeMeta);
       return nodeMeta;
     }
@@ -241,7 +249,7 @@ const MarkdownContent = memo(function MarkdownContent({ content, onPreviewImage 
       renderMermaid
       onPreviewImage={onPreviewImage}
     >
-      {content}
+      {stripInternalOfficialLocationDecorations(content)}
     </MarkdownRenderer>
   );
 });
@@ -281,6 +289,23 @@ function ContentEditPage({
   const [expandedItems, setExpandedItems] = useState<Set<string>>(() => new Set());
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [isPreviewing, setIsPreviewing] = useState(false);
+  const [workspaceFullscreen, setWorkspaceFullscreen] = useState(false);
+
+  useEffect(() => {
+    if (!workspaceFullscreen) return undefined;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      setWorkspaceFullscreen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [workspaceFullscreen]);
   const [draftContent, setDraftContent] = useState('');
   const [confirmRegenerateItem, setConfirmRegenerateItem] = useState<OutlineItem | null>(null);
   const [requirementItem, setRequirementItem] = useState<OutlineItem | null>(null);
@@ -289,9 +314,11 @@ function ContentEditPage({
   const [generationDialogOpen, setGenerationDialogOpen] = useState(false);
   const [knowledgePickerOpen, setKnowledgePickerOpen] = useState(false);
   const [draftGenerationOptions, setDraftGenerationOptions] = useState<DraftContentGenerationOptions>(defaultContentGenerationOptions);
+  const [draftWordWanInputs, setDraftWordWanInputs] = useState(() => wordWanInputsFromOptions(normalizeOutlineWordControlOptions(undefined)));
   const [pendingMinimumWordsChoice, setPendingMinimumWordsChoice] = useState<PendingMinimumWordsChoice | null>(null);
   const [previewImage, setPreviewImage] = useState<{ src: string; alt: string } | null>(null);
   const [pausePending, setPausePending] = useState(false);
+  const [launchPending, setLaunchPending] = useState(false);
   const [bidderNameDraft, setBidderNameDraft] = useState(bidderName || '');
   const [buyerNameDraft, setBuyerNameDraft] = useState(buyerName || '');
   const [identityDialogOpen, setIdentityDialogOpen] = useState(false);
@@ -320,9 +347,12 @@ function ContentEditPage({
   const pausing = task?.status === 'pausing' || pausePending;
   const paused = task?.status === 'paused';
   const taskFailed = task?.status === 'error';
+  const taskIncomplete = task?.status === 'incomplete';
   const taskInFlight = running || pausing;
-  const phaseVisible = taskInFlight || paused || taskFailed;
-  const taskBlocksGeneration = taskInFlight || paused;
+  const launchStarting = isContentLaunchInFlight({ launchPending, taskStatus: task?.status });
+  const phaseVisible = taskInFlight || paused || taskFailed || taskIncomplete || launchStarting;
+  // displayTaskIncomplete also covers legacy success tasks with unfinished inventory; wired below after counts.
+  const taskBlocksGeneration = taskInFlight || paused || launchPending;
   const generationStrategyLocked = paused;
   const contentStats = task?.stats?.content;
   const illustrationStats = useMemo(() => {
@@ -373,7 +403,7 @@ function ContentEditPage({
   const { failedCount } = contentSummary;
   const completedCount = completedVisibleSectionCount;
   const displayedTotalWords = useMemo(
-    () => sumOfficialSlotWords(outlineData?.outline || [], (item) => getLeafContent(item, sections), (item) => !item.children?.length || isWholeForm(item)),
+    () => sumOfficialSlotWords(outlineData?.outline || [], (item) => (hasSubstantiveSectionBody(item, sections) ? getLeafContent(item, sections) : ''), (item) => !item.children?.length || isWholeForm(item)),
     [outlineData, sections],
   );
   const localExpandableWords = useMemo(
@@ -397,10 +427,11 @@ function ContentEditPage({
   const wordControlTargets = useMemo(() => resolveWordControlTargets({
     statsMinimumWords: contentStats?.minimum_words,
     statsMaximumWords: contentStats?.maximum_words,
-    minWordsWan: outlineWordControlOptions?.minWordsWan ?? outlineData?.word_control_options?.minWordsWan,
-    maxWordsWan: outlineWordControlOptions?.maxWordsWan ?? outlineData?.word_control_options?.maxWordsWan,
+    currentSettings: contentGenerationOptions as Record<string, unknown> | undefined,
     snapshot: outlineWordControlSnapshot || outlineData?.word_control_snapshot,
-  }), [contentStats?.maximum_words, contentStats?.minimum_words, outlineData, outlineWordControlOptions, outlineWordControlSnapshot]);
+    fallbackMinWordsWan: outlineWordControlOptions?.minWordsWan ?? outlineData?.word_control_options?.minWordsWan,
+    fallbackMaxWordsWan: outlineWordControlOptions?.maxWordsWan ?? outlineData?.word_control_options?.maxWordsWan,
+  }), [contentGenerationOptions, contentStats?.maximum_words, contentStats?.minimum_words, outlineData, outlineWordControlOptions, outlineWordControlSnapshot]);
   const minimumWords = wordControlTargets.minimumWords;
   const wordControlTargetLabel = formatWordControlTargetLabel(wordControlTargets.minimumWords, wordControlTargets.maximumWords);
   const expandableWords = resolveDisplayWordCount(contentStats?.current_words, localExpandableWords);
@@ -471,11 +502,13 @@ function ContentEditPage({
   const illustrationGenerationStepLabel = contentStats?.illustration_generation_step_label || '';
   const illustrationGenerationCount = `HTML ${contentStats?.illustration_generation_html_completed || 0}/${contentStats?.illustration_generation_html_total || 0}，Mermaid ${contentStats?.illustration_generation_mermaid_completed || 0}/${contentStats?.illustration_generation_mermaid_total || 0}，AI ${contentStats?.illustration_generation_ai_completed || 0}/${contentStats?.illustration_generation_ai_total || 0}`;
   const specializedProgressPhase = restoring || outlineExpanding || expanding || contentCorrecting || illustrationPlanning || illustrationGenerating;
+  const displayTaskIncomplete = taskIncomplete || (task?.status === 'success' && completedVisibleSectionCount < visibleSectionCount);
   const contentProgressView = resolveContentProgressView({
     active: (taskInFlight || paused) && !specializedProgressPhase,
     paused,
     pausing,
     failed: taskFailed,
+    incomplete: displayTaskIncomplete,
     phase: contentStats?.phase,
     runCurrent: contentStats?.run_current,
     runTotal: contentStats?.run_total,
@@ -577,25 +610,31 @@ function ContentEditPage({
                       : completedCount
                         ? `已完成 ${completedVisibleSectionCount}/${visibleSectionCount} 个小节，正文 ${displayedTotalWords} 字。`
                         : '点击生成正文后，目录会实时显示每个小节状态。';
-  const progressDescription = specializedProgressPhase
-    ? humanizeContentTaskLog(String(specializedProgressDescription || ''), titleById)
-    : contentProgressView.description;
+  const progressDescription = launchStarting
+    ? CONTENT_LAUNCH_PENDING_DESCRIPTION
+    : specializedProgressPhase
+      ? humanizeContentTaskLog(String(specializedProgressDescription || ''), titleById)
+      : contentProgressView.description;
   const selectedStatus = selectedItem ? outlineMeta.get(selectedItem.id)?.status || 'idle' : 'idle';
-  const generationButtonLabel = pausing
-    ? '正在暂停中...'
-    : running
-      ? '暂停'
-      : paused
-        ? '继续'
-        : canRetryContentCorrection
-          ? `重试${contentRetryTargetLabel}`
-          : canRetryMinimumWords
-            ? '继续补足字数'
-            : completedCount === visibleSectionCount && visibleSectionCount
-              ? '重新生成正文'
-              : completedCount > 0
-                ? '继续生成正文'
-                : '生成正文';
+  const generationButtonLabel = resolveContentLaunchPendingLabel({
+    launchPending,
+    taskStatus: task?.status,
+    fallbackLabel: pausing
+      ? '正在暂停中...'
+      : running
+        ? '暂停'
+        : paused
+          ? '继续'
+          : canRetryContentCorrection
+            ? `重试${contentRetryTargetLabel}`
+            : canRetryMinimumWords
+              ? '继续补足字数'
+              : completedCount === visibleSectionCount && visibleSectionCount
+                ? '重新生成正文'
+                : completedCount > 0
+                  ? '继续生成正文'
+                  : '生成正文',
+  });
   const editing = Boolean(selectedItem && selectedCanEdit && editingItemId === selectedItem.id);
 
   const handlePreviewImage = useCallback((src: string, alt: string) => setPreviewImage({ src, alt }), []);
@@ -625,6 +664,12 @@ function ContentEditPage({
   useEffect(() => {
     if (task?.status !== 'running') {
       setPausePending(false);
+    }
+  }, [task?.status]);
+
+  useEffect(() => {
+    if (shouldClearContentLaunchPending(task?.status)) {
+      setLaunchPending(false);
     }
   }, [task?.status]);
 
@@ -755,34 +800,98 @@ function ContentEditPage({
     </div>
   );
 
-  const openGenerationDialog = async () => {
+  const applyDraftWordControl = (options: ContentGenerationOptions) => {
+    const prefill = resolvePrefillWordControlOptions(
+      options,
+      outlineWordControlOptions || outlineData?.word_control_options,
+      outlineWordControlSnapshot || outlineData?.word_control_snapshot,
+    );
+    const next = { ...options, ...prefill };
+    setDraftGenerationOptions(next);
+    setDraftWordWanInputs(wordWanInputsFromOptions(prefill));
+    return next;
+  };
+
+  const updateWordWanInput = (field: OutlineWordWanField, raw: string) => {
+    const next = sanitizeWordWanInput(raw);
+    setDraftWordWanInputs((prev) => ({ ...prev, [field]: next }));
+    setDraftGenerationOptions((prev) => ({ ...prev, [field]: normalizeWordWan(next) }));
+  };
+
+  const commitWordWanInput = (field: OutlineWordWanField) => {
+    setDraftWordWanInputs((prev) => {
+      const formatted = formatWordWanInput(prev[field]);
+      setDraftGenerationOptions((current) => ({ ...current, [field]: normalizeWordWan(formatted) }));
+      return { ...prev, [field]: formatted };
+    });
+  };
+
+  const stepWordWanField = (field: OutlineWordWanField, delta: number) => {
+    const next = stepWordWanInput(draftWordWanInputs[field], delta);
+    setDraftWordWanInputs((prev) => ({ ...prev, [field]: next }));
+    setDraftGenerationOptions((prev) => ({ ...prev, [field]: normalizeWordWan(next) }));
+  };
+
+  const renderWordWanStepper = (field: OutlineWordWanField, label: string) => (
+    <label>
+      <span>{label}</span>
+      <div className="outline-v2-word-stepper">
+        <button
+          type="button"
+          aria-label={`减少${label}`}
+          disabled={generationStrategyLocked || normalizeWordWan(draftWordWanInputs[field]) <= 0}
+          onClick={() => stepWordWanField(field, -WORD_WAN_INPUT_STEP)}
+        >
+          −
+        </button>
+        <input
+          type="text"
+          inputMode="decimal"
+          autoComplete="off"
+          spellCheck={false}
+          value={draftWordWanInputs[field]}
+          disabled={generationStrategyLocked}
+          onChange={(event) => updateWordWanInput(field, event.target.value)}
+          onBlur={() => commitWordWanInput(field)}
+        />
+        <button
+          type="button"
+          aria-label={`增加${label}`}
+          disabled={generationStrategyLocked}
+          onClick={() => stepWordWanField(field, WORD_WAN_INPUT_STEP)}
+        >
+          +
+        </button>
+      </div>
+    </label>
+  );
+
+  const openGenerationDialog = () => {
     if (!ensureSubjectIdentityConfirmed()) return;
     if (!outlineData?.outline?.length) {
       showToast('请先生成目录', 'info');
       return;
     }
-    if (taskInFlight) {
+    if (taskInFlight || launchPending) {
       showToast('正文生成任务进行中，请暂停后再修改配置', 'info');
       return;
     }
 
-    try {
-      await window.yibiao?.config.load();
-      setDraftGenerationOptions(normalizeGenerationOptions(contentGenerationOptions, leaves.length, isExpansionWorkflow));
-      setGenerationDialogOpen(true);
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : '读取生成配置失败', 'error');
-    }
+    applyDraftWordControl(normalizeGenerationOptions(contentGenerationOptions, leaves.length, isExpansionWorkflow));
+    setGenerationDialogOpen(true);
   };
 
   const saveDraftGenerationOptions = async (showSuccess: boolean) => {
-    const normalizedDraftOptions = normalizeGenerationOptions(draftGenerationOptions, leaves.length, isExpansionWorkflow);
+    const normalizedDraftOptions = {
+      ...normalizeGenerationOptions(draftGenerationOptions, leaves.length, isExpansionWorkflow),
+      ...normalizeOutlineWordControlOptions(draftGenerationOptions),
+    };
     const currentOptions = contentGenerationOptions
       ? { ...defaultContentGenerationOptions, ...contentGenerationOptions }
       : normalizeGenerationOptions(undefined, leaves.length, isExpansionWorkflow);
     const nextOptions = paused ? currentOptions : normalizedDraftOptions;
     await onContentGenerationOptionsChange(nextOptions);
-    setDraftGenerationOptions(normalizeGenerationOptions(nextOptions, leaves.length, isExpansionWorkflow));
+    applyDraftWordControl(normalizeGenerationOptions(nextOptions, leaves.length, isExpansionWorkflow));
 
     if (showSuccess) {
       setGenerationDialogOpen(false);
@@ -806,35 +915,30 @@ function ContentEditPage({
     && minimumWords > 0
     && expandableWords < minimumWords;
 
-  const openGenerationChoiceOrDialog = async () => {
+  const openGenerationChoiceOrDialog = () => {
     if (!ensureSubjectIdentityConfirmed()) return;
     if (!outlineData?.outline?.length) {
       showToast('请先生成目录', 'info');
       return;
     }
-    if (taskInFlight) {
+    if (taskInFlight || launchPending) {
       showToast('正文生成任务进行中，请暂停后再修改配置', 'info');
       return;
     }
 
-    try {
-      const config = await window.yibiao?.config.load();
-      const savedOptions = normalizeGenerationOptions(contentGenerationOptions, leaves.length, isExpansionWorkflow);
-      if (shouldAskMinimumWordsChoice()) {
-        setPendingMinimumWordsChoice({
-          options: savedOptions,
-          config: config || null,
-          currentWords: expandableWords,
-          minimumWords,
-        });
-        return;
-      }
-
-      setDraftGenerationOptions(savedOptions);
-      setGenerationDialogOpen(true);
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : '读取生成配置失败', 'error');
+    const savedOptions = normalizeGenerationOptions(contentGenerationOptions, leaves.length, isExpansionWorkflow);
+    if (shouldAskMinimumWordsChoice()) {
+      setPendingMinimumWordsChoice({
+        options: savedOptions,
+        config: null,
+        currentWords: expandableWords,
+        minimumWords,
+      });
+      return;
     }
+
+    applyDraftWordControl(savedOptions);
+    setGenerationDialogOpen(true);
   };
 
   const pauseGeneration = async () => {
@@ -853,9 +957,24 @@ function ContentEditPage({
   };
 
   const startContentTask = async (payload: Record<string, unknown>) => {
-    const started = await window.yibiao?.tasks.startContentGeneration(payload);
-    if (started && typeof started === 'object' && 'task_id' in started) {
-      onTaskStarted?.(started as BackgroundTaskState);
+    if (launchPending || running || pausing) {
+      return;
+    }
+    setLaunchPending(true);
+    try {
+      const started = await window.yibiao?.tasks.startContentGeneration(payload);
+      if (started && typeof started === 'object' && 'task_id' in started) {
+        onTaskStarted?.(started as BackgroundTaskState);
+        if (shouldClearContentLaunchPending((started as BackgroundTaskState).status)) {
+          setLaunchPending(false);
+        }
+        return;
+      }
+      setLaunchPending(false);
+      throw new Error('启动正文生成任务失败');
+    } catch (error) {
+      setLaunchPending(false);
+      throw error;
     }
   };
 
@@ -899,6 +1018,9 @@ function ContentEditPage({
   };
 
   const handleGenerationButtonClick = () => {
+    if (launchPending) {
+      return;
+    }
     if (running) {
       void pauseGeneration();
       return;
@@ -954,6 +1076,10 @@ function ContentEditPage({
         consistencyRepairMode: savedGenerationOptions.consistencyRepairMode,
         enableOriginalPlanCoverageAudit: isExpansionWorkflow && savedGenerationOptions.enableOriginalPlanCoverageAudit,
         originalPlanCoverageRepairMode: isExpansionWorkflow ? savedGenerationOptions.originalPlanCoverageRepairMode : undefined,
+        minWordsWan: savedGenerationOptions.minWordsWan ?? 0,
+        maxWordsWan: savedGenerationOptions.maxWordsWan ?? 0,
+        wordsPerSectionWan: savedGenerationOptions.wordsPerSectionWan ?? 0,
+        forceSectionWords: savedGenerationOptions.forceSectionWords === true,
       },
     });
     setGenerationDialogOpen(false);
@@ -968,12 +1094,11 @@ function ContentEditPage({
     }
 
     try {
-      const config = await window.yibiao?.config.load();
       const savedGenerationOptions = await saveDraftGenerationOptions(false);
       if (shouldAskMinimumWordsChoice()) {
         setPendingMinimumWordsChoice({
           options: savedGenerationOptions,
-          config: config || null,
+          config: null,
           currentWords: expandableWords,
           minimumWords,
         });
@@ -981,14 +1106,14 @@ function ContentEditPage({
         return;
       }
 
-      const regenerate = leaves.length > 0 && completedCount === leaves.length && !canRetryMinimumWords;
-      const contentGenerationAction: ContentGenerationAction = canRetryMinimumWords
-        ? 'retry_minimum_words'
-        : regenerate
-          ? 'regenerate'
-          : completedCount > 0
-            ? 'continue'
-            : 'start';
+      const launchDecision = {
+        visibleCompletedCount: completedCount,
+        visibleSectionCount,
+        canRetryMinimumWords,
+        canRetryContentCorrection,
+      };
+      const regenerate = shouldRegenerateBodyOnLaunch(launchDecision);
+      const contentGenerationAction: ContentGenerationAction = resolveContentGenerationLaunchAction(launchDecision);
       await launchContentGeneration({ savedGenerationOptions, regenerate, contentGenerationAction });
     } catch (error) {
       showToast(error instanceof Error ? error.message : '启动正文生成任务失败', 'error');
@@ -1033,7 +1158,6 @@ function ContentEditPage({
     }
 
     try {
-      const config = await window.yibiao?.config.load();
       const savedGenerationOptions = normalizeGenerationOptions(contentGenerationOptions, leaves.length, isExpansionWorkflow);
       await startContentTask({
         regenerate: true,
@@ -1104,11 +1228,15 @@ function ContentEditPage({
 
     setEditingItemId(selectedItem.id);
     setIsPreviewing(false);
-    setDraftContent(selectedContent);
+    setDraftContent(stripInternalOfficialLocationDecorations(selectedContent));
   };
 
   const togglePreview = () => {
     setIsPreviewing((prev) => !prev);
+  };
+
+  const toggleWorkspaceFullscreen = () => {
+    setWorkspaceFullscreen((prev) => !prev);
   };
 
   const cancelEditingContent = () => {
@@ -1251,7 +1379,7 @@ function ContentEditPage({
             type="button"
             className="outline-config-action"
             onClick={openGenerationDialog}
-            disabled={taskInFlight || !leaves.length}
+            disabled={taskInFlight || launchPending || !leaves.length}
             aria-label="打开正文生成配置"
             title="正文生成配置"
           >
@@ -1260,7 +1388,7 @@ function ContentEditPage({
               <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.05.05a2 2 0 0 1-2.83 2.83l-.05-.05a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.04 1.56V21a2 2 0 0 1-4 0v-.08a1.7 1.7 0 0 0-1.04-1.56 1.7 1.7 0 0 0-1.87.34l-.05.05a2 2 0 0 1-2.83-2.83l.05-.05A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.04H3a2 2 0 0 1 0-4h.08A1.7 1.7 0 0 0 4.6 8.93a1.7 1.7 0 0 0-.34-1.87l-.05-.05a2 2 0 0 1 2.83-2.83l.05.05a1.7 1.7 0 0 0 1.87.34A1.7 1.7 0 0 0 10 3.01V3a2 2 0 0 1 4 0v.08a1.7 1.7 0 0 0 1.04 1.56 1.7 1.7 0 0 0 1.87-.34l.05-.05a2 2 0 0 1 2.83 2.83l-.05.05a1.7 1.7 0 0 0-.34 1.87 1.7 1.7 0 0 0 1.56 1.04H21a2 2 0 0 1 0 4h-.08A1.7 1.7 0 0 0 19.4 15Z" />
             </svg>
           </button>
-          <button type="button" className="primary-action" onClick={handleGenerationButtonClick} disabled={pausing || !leaves.length}>
+          <button type="button" className="primary-action" onClick={handleGenerationButtonClick} disabled={pausing || launchPending || !leaves.length}>
             {generationButtonLabel}
           </button>
         </div>
@@ -1311,7 +1439,7 @@ function ContentEditPage({
         </aside>
       )}
 
-      <section className="content-generation-workspace">
+      <section className={`content-generation-workspace${workspaceFullscreen ? ' is-fullscreen' : ''}`}>
         <aside className="content-outline-panel">
           <div className="analysis-result-head">
             <strong>标书目录</strong>
@@ -1394,6 +1522,15 @@ function ContentEditPage({
               ) : (
                 <button type="button" className="secondary-action" onClick={startEditingContent} disabled={!selectedItem || !selectedCanEdit || taskBlocksGeneration}>编辑</button>
               )}
+              <button
+                type="button"
+                className={workspaceFullscreen ? 'primary-action' : 'secondary-action'}
+                onClick={toggleWorkspaceFullscreen}
+                aria-label={workspaceFullscreen ? '退出全屏' : '全屏查看目录和正文'}
+                title={workspaceFullscreen ? '退出全屏（Esc）' : '全屏查看目录和正文'}
+              >
+                {workspaceFullscreen ? '退出全屏' : '全屏'}
+              </button>
             </div>
           </div>
 
@@ -1403,9 +1540,10 @@ function ContentEditPage({
               onChange={setDraftContent}
               placeholder="输入 Markdown 正文..."
               disabled={taskBlocksGeneration}
+              showFullscreen={false}
             />
           ) : selectedItem && selectedIsLeaf && editing && isPreviewing ? (
-            <MarkdownFullscreenViewer className="markdown-viewer content-generation-output export-format-preview" style={exportFormatPreviewStyle} title="正文预览全屏查看">
+            <MarkdownFullscreenViewer className="markdown-viewer content-generation-output export-format-preview" style={exportFormatPreviewStyle} title="正文预览全屏查看" showFullscreen={false}>
               {draftContent.trim() ? (
                 <MarkdownContent content={draftContent} onPreviewImage={handlePreviewImage} />
               ) : (
@@ -1413,7 +1551,7 @@ function ContentEditPage({
               )}
             </MarkdownFullscreenViewer>
           ) : selectedItem && selectedContent.trim() ? (
-            <MarkdownFullscreenViewer key={selectedItem.id} className="markdown-viewer content-generation-output export-format-preview" style={exportFormatPreviewStyle} title={`${selectedItem.title}全屏查看`}>
+            <MarkdownFullscreenViewer key={selectedItem.id} className="markdown-viewer content-generation-output export-format-preview" style={exportFormatPreviewStyle} title={`${selectedItem.title}全屏查看`} showFullscreen={false}>
               <MarkdownContent content={selectedContent} onPreviewImage={handlePreviewImage} />
             </MarkdownFullscreenViewer>
           ) : selectedItem && selectedIsLeaf ? (
@@ -1528,21 +1666,6 @@ function ContentEditPage({
               <Dialog.Title>正文生成配置</Dialog.Title>
             </div>
             <div className="content-generation-config-list">
-              <label className="content-generation-config-row">
-                <span>
-                  <strong>表格需求</strong>
-                </span>
-                <select
-                  value={draftGenerationOptions.tableRequirement}
-                  disabled={generationStrategyLocked}
-                  onChange={(event) => setDraftGenerationOptions((prev) => ({ ...prev, tableRequirement: event.target.value as ContentTableRequirement }))}
-                >
-                  {tableRequirementOptions.map((option) => <option value={option.value} key={option.value}>{option.label}</option>)}
-                </select>
-              </label>
-              <div className="content-generation-config-note">
-                全文字数、最多字数和每小节字数由 STEP 03「目录生成配置」统一控制；如需调整，请回到 STEP 03 修改并重新生成目录后再生成正文。
-              </div>
               <div className="content-generation-config-row content-generation-knowledge-row">
                 <div>
                   <strong>参考知识库</strong>
@@ -1559,6 +1682,46 @@ function ContentEditPage({
                   </button>
                 </div>
               </div>
+              <section className="outline-v2-word-control">
+                <div className="outline-generation-config-head">
+                  <strong>全文字数预设</strong>
+                  <span>空或 0 表示不控制</span>
+                </div>
+                <div className="outline-v2-word-control-grid">
+                  {renderWordWanStepper('minWordsWan', '最少字数（万）')}
+                  {renderWordWanStepper('maxWordsWan', '最多字数（万）')}
+                  {renderWordWanStepper('wordsPerSectionWan', '每小节字数（万）')}
+                </div>
+                <label className="outline-v2-force-section-words">
+                  <span>
+                    <strong>强控小节字数</strong>
+                    <small>开启后优先控制每小节字数；未开启时仅控制总字数。</small>
+                  </span>
+                  <span className="yb-switch-control">
+                    <input
+                      type="checkbox"
+                      checked={draftGenerationOptions.forceSectionWords === true}
+                      disabled={generationStrategyLocked}
+                      onChange={(event) => setDraftGenerationOptions((prev) => ({ ...prev, forceSectionWords: event.target.checked }))}
+                    />
+                    <span className="yb-switch-track" aria-hidden="true">
+                      <span className="yb-switch-thumb" />
+                    </span>
+                  </span>
+                </label>
+              </section>
+              <label className="content-generation-config-row">
+                <span>
+                  <strong>表格需求</strong>
+                </span>
+                <select
+                  value={draftGenerationOptions.tableRequirement}
+                  disabled={generationStrategyLocked}
+                  onChange={(event) => setDraftGenerationOptions((prev) => ({ ...prev, tableRequirement: event.target.value as ContentTableRequirement }))}
+                >
+                  {tableRequirementOptions.map((option) => <option value={option.value} key={option.value}>{option.label}</option>)}
+                </select>
+              </label>
               <label className="content-generation-config-row">
                 <span>
                   <strong>全文一致性审计</strong>

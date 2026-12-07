@@ -13,6 +13,7 @@ import { setActiveProjectId } from '../shared/api/http';
 import { sseManager } from '../shared/api/sse';
 import { useConfig } from '../shared/api/config';
 import { PROJECT_LIST_SSE_DEBOUNCE_MS, projectListRefetchIntervalMs } from './projectListRefresh';
+import { mergeCreatedProjectIntoList } from './createProjectListCache';
 
 interface ProjectContextValue {
   projects: Project[];
@@ -103,7 +104,15 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   const createAndSwitch = useCallback(
     async (name: string, description?: string): Promise<Project> => {
       const created = await createProject({ name, description });
-      await qc.invalidateQueries({ queryKey: ['projects'] });
+      // 创建响应本身很快；不要 await 重型 GET /projects（会拉大纲进度）才关弹窗。
+      const optimistic: Project = {
+        ...created,
+        progress: created.progress ?? 0,
+        isComplete: created.isComplete ?? false,
+        resumeStep: created.resumeStep ?? 'document-analysis',
+      };
+      qc.setQueryData<Project[]>(['projects'], (prev) => mergeCreatedProjectIntoList(prev, optimistic));
+      void qc.invalidateQueries({ queryKey: ['projects'] });
       await switchTo(created.id);
       return created;
     },

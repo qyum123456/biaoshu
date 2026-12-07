@@ -23,6 +23,8 @@ import {
   type BidAnalysisItem,
 } from '../utils/bidAnalysis';
 import { loadBidAnalysisCatalog } from '../../prompts/store';
+import { expandBidAnalysisTaskIds, isBidAnalysisProductRequired, planBidAnalysisRunBatches, validateBidAnalysisStoredContent } from '../../../../shared/bidAnalysisPolicy.mjs';
+import { classifyTenderSourceFile, combineTenderSourceMarkdown, orderSourcesForBidAnalysisTask } from '../../document/tenderSourceClassification';
 import { BidDocumentRepository } from '../../bid-document/repository';
 import { PrismaBidDocumentStorage } from '../../bid-document/prismaStorage';
 import { extractAndSaveBidDocumentDraft, type BidStructureAiService } from '../../bid-document/extraction/service';
@@ -92,12 +94,29 @@ export const runBidAnalysisTask: TaskRunner = async (ctx) => {
   const selectedTaskIdSet = new Set(config.taskIds);
   const selectedTasks = catalog.filter((task) => selectedTaskIdSet.has(task.id));
 
-  const fileContent = await workspaceStore.readTenderMarkdown();
+  const storedPlanForHint = (await workspaceStore.loadTechnicalPlan()) || {};
+  let fileContent = await workspaceStore.readTenderMarkdown();
+  const tenderSourceParts: Array<{ fileName: string; markdown: string; role?: string }> = [];
+  try {
+    const loadedSources = await loadTenderMarkdownSources(storedPlanForHint, workspaceStore);
+    for (const source of loadedSources) {
+      const role = classifyTenderSourceFile({
+        fileName: source.fileName,
+        markdown: source.content,
+        role: String((Array.isArray(storedPlanForHint.tenderFiles) ? storedPlanForHint.tenderFiles as Array<Record<string, unknown>> : []).find((file) => String(file.id || '') === source.sourceId)?.role || ''),
+      });
+      tenderSourceParts.push({ fileName: source.fileName, markdown: source.content, role });
+    }
+    if (tenderSourceParts.length > 1) {
+      fileContent = combineTenderSourceMarkdown(tenderSourceParts);
+    }
+  } catch {
+    // 读不到分文件时仍使用合并后的 tender.md，不中断解析。
+  }
   if (!String(fileContent || '').trim()) {
     throw new Error('请先上传招标文件，再开始解析');
   }
 
-  const storedPlanForHint = (await workspaceStore.loadTechnicalPlan()) || {};
   if (storedPlanForHint.bidSectionMode === 'multiple') {
     if (
       storedPlanForHint.bidSectionExtractionStatus !== 'success'
@@ -149,10 +168,13 @@ export const runBidAnalysisTask: TaskRunner = async (ctx) => {
   }
   const forceRerun = payload.force_rerun === true || payload.forceRerun === true;
   const requestedTaskIds = Array.isArray(payload.task_ids)
-    ? new Set((payload.task_ids as unknown[]).filter((taskId): taskId is string => typeof taskId === 'string'))
+    ? new Set(expandBidAnalysisTaskIds(
+      (payload.task_ids as unknown[]).filter((taskId): taskId is string => typeof taskId === 'string'),
+      catalog.map((task) => task.id),
+    ))
     : null;
   const scopedTasks = requestedTaskIds
-    ? selectedTasks.filter((task) => requestedTaskIds.has(task.id))
+    ? catalog.filter((task) => requestedTaskIds.has(task.id))
     : selectedTasks;
   if (requestedTaskIds && scopedTasks.length === 0) {
     throw new Error('未找到可重新解析的招标文件解析项');
@@ -168,7 +190,7 @@ export const runBidAnalysisTask: TaskRunner = async (ctx) => {
 
   function getMissingRequiredTasks(nextTasks: Record<string, BidAnalysisItem>): BidAnalysisTaskSpec[] {
     return catalog.filter((task) => {
-      if (!task.required) return false;
+      if (!isBidAnalysisProductRequired(task.id, true)) return false;
       const item = nextTasks[task.id];
       return !(item?.status === 'success' && String(item.content || '').trim());
     });
@@ -218,7 +240,8 @@ export const runBidAnalysisTask: TaskRunner = async (ctx) => {
     : scopedTasks.filter((task) => currentTasks[task.id]?.status !== 'success');
 
   async function runOne(task: BidAnalysisTaskSpec): Promise<void> {
-    const runningItem = makeItem(task, 'running', '');
+    const previousContent = String(currentTasks[task.id]?.content || '');
+    const runningItem = makeItem(task, 'running', previousContent);
     currentTasks[task.id] = runningItem;
     // 只落本项，避免并发子任务互相覆盖状态，也不必为每项重新读取整个项目状态。
     technicalPlan = await updateBidAnalysisState(
@@ -228,21 +251,32 @@ export const runBidAnalysisTask: TaskRunner = async (ctx) => {
       { bidAnalysisTasks: { [task.id]: runningItem }, bidAnalysisProgress: doneProgress(currentTasks) },
     );
 
+    const taskSources = orderSourcesForBidAnalysisTask(task.id, tenderSourceParts);
+    const taskFileContent = taskSources.length > 1
+      ? combineTenderSourceMarkdown(taskSources)
+      : String(fileContent);
+    const taskSegments = taskFileContent === String(fileContent)
+      ? fileSegments
+      : splitUserTextByContextLimit(taskFileContent, currentConfig);
     const content = await runBidAnalysisPromptTask({
       aiService,
-      fileContent: String(fileContent),
-      fileSegments,
+      fileContent: taskFileContent,
+      fileSegments: taskSegments,
       task,
       sectionHint,
       systemPrompt,
       structuredContext,
     });
-    const trimmedContent = String(content || '').trim();
+const trimmedContent = String(content || '').trim();
     if (!trimmedContent) {
       throw new Error(`${task.label}解析结果为空，请重新解析`);
     }
+    const validated = validateBidAnalysisStoredContent(task.id, trimmedContent, task.output);
+    if (!validated.ok) {
+      throw new Error(`${task.label}解析结果无效：${validated.reason}。请重新解析。`);
+    }
 
-    const successItem = makeItem(task, 'success', trimmedContent);
+    const successItem = makeItem(task, 'success', validated.normalizedContent);
     currentTasks[task.id] = successItem;
     const partial: Record<string, unknown> = {
       bidAnalysisTasks: { [task.id]: successItem },
@@ -280,20 +314,19 @@ export const runBidAnalysisTask: TaskRunner = async (ctx) => {
     }
   }
 
-  const projectOverviewTask = tasksToRun.find((task) => task.id === 'projectOverview');
-  const remainingTasks = tasksToRun.filter((task) => task.id !== 'projectOverview');
-  if (projectOverviewTask) {
-    const warmupSucceeded = await runOneSafely(projectOverviewTask);
-    if (warmupSucceeded && remainingTasks.length) {
+  const runBatches = planBidAnalysisRunBatches(tasksToRun, { scoped: Boolean(requestedTaskIds) });
+  for (let batchIndex = 0; batchIndex < runBatches.length; batchIndex += 1) {
+    const batch = runBatches[batchIndex];
+    if (batchIndex === 1) {
       technicalPlan = await updateBidAnalysisState(
         workspaceStore,
         updateTask,
-        { status: 'running', progress: (technicalPlan.bidAnalysisProgress as number) || 0, logs: ['招标概况解析完成，开始并发解析其余项目。'] },
+        { status: 'running', progress: (technicalPlan.bidAnalysisProgress as number) || 0, logs: ['必须项解析完成，开始解析其他项。'] },
         {},
       );
     }
+    await Promise.all(batch.map(runOneSafely));
   }
-  await Promise.all(remainingTasks.map(runOneSafely));
 
   const latestPlan = (await workspaceStore.loadTechnicalPlan()) || {};
   const missingRequiredTasks = getMissingRequiredTasks((latestPlan.bidAnalysisTasks as Record<string, BidAnalysisItem>) || {});

@@ -1,7 +1,7 @@
 export {
   isContentGenerationTarget, isTemplateFillNode, collectLeafItems,
   collectContentGenerationLeaves, isOutlineDisplayTarget, visibleOutlineItems,
-  outlineDisplayIds, outlineBody, nodeContent, isWholeForm, sourceHeadingTitle,
+  outlineDisplayIds, outlineBody, nodeContent, stripInternalOfficialLocationDecorations, isWholeForm, sourceHeadingTitle,
   inferSectionType, sectionTypeLabel, isFillOnlySection, isProseWriteSection, isExpandableSection,
   hasSubstantiveSectionBody, isStructuralGroupContainer, isContentInventorySection,
   collectContentInventoryLeaves, countContentInventoryLeaves, isInventorySectionComplete,

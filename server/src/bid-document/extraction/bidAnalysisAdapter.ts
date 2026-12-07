@@ -1,3 +1,4 @@
+import { unwrapBidAnalysisContent, parseBidAnalysisJsonObject } from '../../../../shared/bidAnalysisContent.mjs';
 import type { TenderMarkdownSource } from './types';
 
 export interface BidAnalysisStructureHint {
@@ -21,12 +22,7 @@ function successfulContent(tasks: Record<string, unknown> | undefined, id: strin
 }
 
 function parseRecord(text: string): Record<string, unknown> | null {
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
+  return parseBidAnalysisJsonObject(unwrapBidAnalysisContent(text));
 }
 
 function cleanString(value: unknown): string {

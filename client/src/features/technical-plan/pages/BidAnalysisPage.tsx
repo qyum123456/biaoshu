@@ -1,6 +1,18 @@
 import * as Dialog from '@radix-ui/react-dialog';
 import { useEffect, useMemo, useState } from 'react';
 import { useBidAnalysisCatalog, type BidAnalysisCatalogTask } from '../hooks/useBidAnalysisCatalog';
+import {
+  areRequiredBidAnalysisItemsReady,
+  bidAnalysisEmptyResultHint,
+  bidAnalysisRequiredProgressMessage,
+  expandBidAnalysisTaskIds,
+  isVisibleBidAnalysisItemComplete,
+  mergeBidAnalysisItemContent,
+  parseBidAnalysisJsonObject,
+  rollupBidAnalysisTaskState,
+  underlyingBidAnalysisIds,
+  visibleBidAnalysisId,
+} from '../../../../../shared/bidAnalysisPolicy.mjs';
 import { MarkdownFullscreenViewer, MarkdownRenderer, useToast } from '../../../shared/ui';
 import { useConfirmAction } from '../hooks/useConfirmAction';
 import BidSectionSelectorDialog from '../components/BidSectionSelectorDialog';
@@ -31,7 +43,7 @@ interface BidAnalysisPageProps {
 const modeOptions: Array<{ id: 'key' | 'full'; title: string; badge: string }> = [
   {
     id: 'key',
-    title: '只解析关键项',
+    title: '只解析必须项',
     badge: '默认',
   },
   {
@@ -42,19 +54,19 @@ const modeOptions: Array<{ id: 'key' | 'full'; title: string; badge: string }> =
 ];
 
 const taskHelp: Record<string, string> = {
-  projectOverview: '提取项目背景、范围、预算、实施内容和关键时间，不负责生成投标方案。',
-  techRequirements: '提取需要写入技术方案并参与技术评分的条款，是目录生成的主要依据。',
-  projectInfo: '提取项目名称、编号、类型、预算和地址等基础字段。',
+  projectOverview: '提取项目背景、范围、规模和关键安排，不负责生成投标方案。',
+  techRequirements: '提取技术评分项、权重分值和评分标准，不是技术参数或规格要求本身。',
   partAInfo: '提取招标人/采购人的名称、地址和联系人。',
-  deliveryAndServiceRequirements: '提取工期、交付、验收、质保、售后、培训和文档要求。',
-  procurementList: '提取采购清单、规格、数量、服务范围和报价明细；适合含表格的招标文件。',
-  responseFileRequirements: '提取投标文件组成、附件格式、签章、密封、上传、递交和偏离表要求。',
-  responseFormatRules: '从同一份文件的格式章节提取可自动应用到 Word 的纸张、页边距、字体、字号、行距等规则。',
-  fixedBidDocumentFormat: '提取固定投标文件组成、章节顺序、附件模板、表格列、空白占位和填写说明，不负责填写投标人信息。',
-  qualificationReview: '提取投标人资格和资格审查条件。',
-  complianceCheck: '提取文件完整性、有效性、响应规范和偏差处理规则。',
+  deliveryAndServiceRequirements: '提取交货、验收、质保和售后等服务要求。此项不是必须项。',
+  procurementList: '提取采购清单、规格、数量、服务范围和报价明细。',
+  responseFileRequirements: '提取投标文件组成、附件格式、签章、密封、递交和偏离表要求。',
+  responseFormatRules: '从格式章节提取可自动应用到 Word 的纸张、页边距、字体、字号和行距规则。',
+  fixedBidDocumentFormat: '提取投标文件组成、章节顺序、附件模板和填写说明，供导出套版使用，不负责填写投标人信息。',
+  qualificationAndCompliance: '合并提取资格性审查与符合性审查，包括投标人资格条件、文件完整性和偏差处理。',
   evaluationBid: '提取评标方法、评分构成、评审原则和评标流程。',
-  businessScoring: '提取业绩、资质、团队、商务服务等商务评分因素。',
+  businessScoring: '提取商务评分因素、权重分值和评分标准。',
+  priceScoring: '提取价格分构成、权重、计算公式和评标基准价。',
+  technicalRequirements: '提取技术要求、技术参数和规格指标，包含单独成册的技术要求文件。',
   discardedBids: '提取否决投标、无效响应、废标和重大偏差风险。',
 };
 
@@ -69,13 +81,7 @@ interface FixedBidFormatPart {
 }
 
 function FixedBidFormatResult({ content }: { content: string }) {
-  let data: Record<string, unknown> | null = null;
-  try {
-    const parsed = JSON.parse(content);
-    data = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
-  } catch {
-    data = null;
-  }
+  const data = parseBidAnalysisJsonObject(content);
   if (!data) return <JsonResultTable content={content} />;
   const parts = Array.isArray(data.document_parts) ? data.document_parts as FixedBidFormatPart[] : [];
   const attachments = Array.isArray(data.attachments) ? data.attachments as Array<Record<string, unknown>> : [];
@@ -99,13 +105,6 @@ function FixedBidFormatResult({ content }: { content: string }) {
   );
 }
 
-const GROUP_ORDER = ['关键项', '采购与响应', '投标流程', '评审要求', '主体与合同'];
-
-function groupOrderKey(groupName: string): string {
-  const idx = GROUP_ORDER.indexOf(groupName);
-  return idx === -1 ? `~${groupName}` : String(idx).padStart(2, '0');
-}
-
 interface BidTaskSelection {
   allIds: string[];
   requiredIds: string[];
@@ -115,7 +114,7 @@ interface BidTaskSelection {
 function getModeLabel(mode: BidAnalysisMode) {
   if (mode === 'full') return '完整解析';
   if (mode === 'custom') return '自定义解析';
-  return '只解析关键项';
+  return '只解析必须项';
 }
 
 const statusLabel: Record<BidAnalysisTaskState['status'], string> = {
@@ -185,12 +184,7 @@ const jsonFieldLabels: Record<string, string> = {
 };
 
 function tryParseJsonObject(content: string): Record<string, unknown> | null {
-  try {
-    const parsed = JSON.parse(content);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
+  return parseBidAnalysisJsonObject(content);
 }
 
 function formatJsonValue(value: unknown): string {
@@ -289,7 +283,7 @@ function BidAnalysisPage({
   onProgressChange,
   onConfigSaved,
 }: BidAnalysisPageProps) {
-  const { tasks: catalogTasks } = useBidAnalysisCatalog();
+  const { tasks: catalogTasks, underlyingIds } = useBidAnalysisCatalog();
 
   const selection = useMemo<BidTaskSelection>(() => {
     const allIds = catalogTasks.map((task) => task.id);
@@ -299,12 +293,23 @@ function BidAnalysisPage({
 
   // 选中态归一/模式推导：闭包捕获 selection（DB 目录驱动），取代旧的模块级常量。
   const normalizeSelectedTaskIds = (taskIds: string[]) => {
-    const requestedIds = new Set(taskIds);
+    const requestedIds = new Set(taskIds.map((taskId) => visibleBidAnalysisId(taskId)));
+    for (const taskId of taskIds) {
+      requestedIds.add(taskId);
+      requestedIds.add(visibleBidAnalysisId(taskId));
+    }
     if (requestedIds.has('responseFileRequirements')) {
       requestedIds.add('responseFormatRules');
       requestedIds.add('fixedBidDocumentFormat');
     }
-    return selection.allIds.filter((taskId) => selection.requiredIdSet.has(taskId) || requestedIds.has(taskId));
+    return selection.allIds.filter((taskId) => selection.requiredIdSet.has(taskId) || requestedIds.has(taskId) || underlyingBidAnalysisIds(taskId).some((id) => requestedIds.has(id)));
+  };
+
+  const expandSelectedTaskIdsForBackend = (taskIds: string[]) => expandBidAnalysisTaskIds(normalizeSelectedTaskIds(taskIds), underlyingIds);
+  const selectionContainsVisible = (taskIds: string[], visibleId: string) => {
+    const selected = new Set(taskIds.map((taskId) => visibleBidAnalysisId(taskId)));
+    for (const taskId of taskIds) selected.add(taskId);
+    return selected.has(visibleId) || underlyingBidAnalysisIds(visibleId).some((id) => selected.has(id));
   };
 
   const getSelectedTaskIdsForMode = (nextMode: BidAnalysisMode, taskIds: string[]) => {
@@ -344,40 +349,39 @@ function BidAnalysisPage({
     [selection, mode, selectedTaskIds],
   );
   const selectedTasks = useMemo(() => {
-    const selectedIdSet = new Set(effectiveSelectedTaskIds);
-    return catalogTasks.filter((task) => selectedIdSet.has(task.id));
+    return catalogTasks.filter((task) => selectionContainsVisible(effectiveSelectedTaskIds, task.id));
   }, [catalogTasks, effectiveSelectedTaskIds]);
   const requiredTasks = useMemo(() => catalogTasks.filter((task) => task.required), [catalogTasks]);
-  // 侧栏分组按 groupName 动态聚合（DB 驱动），自定义项落到其 groupName 或「其他」。
   const sidebarGroups = useMemo(() => {
-    const selectedIdSet = new Set(effectiveSelectedTaskIds);
-    const selected = catalogTasks.filter((task) => selectedIdSet.has(task.id));
-    const map = new Map<string, BidAnalysisCatalogTask[]>();
-    for (const task of selected) {
-      const name = task.groupName || '其他';
-      const list = map.get(name);
-      if (list) list.push(task);
-      else map.set(name, [task]);
-    }
-    return Array.from(map.entries())
-      .map(([name, items]) => ({ name, items }))
-      .sort((a, b) => groupOrderKey(a.name).localeCompare(groupOrderKey(b.name)));
+    const selected = catalogTasks.filter((task) => selectionContainsVisible(effectiveSelectedTaskIds, task.id));
+    const requiredItems = selected.filter((task) => task.required);
+    const optionalItems = selected.filter((task) => !task.required);
+    const groups = [];
+    if (requiredItems.length) groups.push({ name: '必须项', items: requiredItems });
+    if (optionalItems.length) groups.push({ name: '其他项', items: optionalItems });
+    return groups;
   }, [catalogTasks, effectiveSelectedTaskIds]);
   const visibleSelectedTaskId = selectedTasks.some((task) => task.id === selectedTaskId)
     ? selectedTaskId
     : selectedTasks[0]?.id || 'projectOverview';
   const activeTask = selectedTasks.find((task) => task.id === visibleSelectedTaskId) || selectedTasks[0];
-  const activeTaskState = activeTask ? tasks[activeTask.id] : undefined;
-  const activeTaskStatus = activeTaskState?.status || 'idle';
-  const activeTaskContent = activeTaskState?.content || '';
-  const failedTaskCount = selectedTasks.filter((task) => tasks[task.id]?.status === 'error').length;
+  const activeTaskState = activeTask
+    ? (underlyingBidAnalysisIds(activeTask.id).map((id) => tasks[id]).find((item) => item?.status === 'error' && String(item?.error || '').trim())
+      || underlyingBidAnalysisIds(activeTask.id).map((id) => tasks[id]).find(Boolean))
+    : undefined;
+  const activeTaskStatus = (activeTask ? rollupBidAnalysisTaskState(activeTask.id, tasks) : 'idle') as BidAnalysisTaskState['status'];
+  const activeTaskContent = activeTask ? mergeBidAnalysisItemContent(activeTask.id, tasks) : '';
+  const failedTaskCount = selectedTasks.filter((task) => rollupBidAnalysisTaskState(task.id, tasks) === 'error').length;
   const doneCount = selectedTasks.filter((task) => {
-    const status = tasks[task.id]?.status;
+    const status = rollupBidAnalysisTaskState(task.id, tasks);
     return status === 'success' || status === 'error';
   }).length;
   const sectionTaskRunning = bidSectionExtractionTask?.status === 'running' || bidSectionExtractionTask?.status === 'pausing';
   const taskRunning = running || fullRerunLocked || sectionTaskRunning || task?.status === 'running';
-  const requiredDone = requiredTasks.every((task) => tasks[task.id]?.status === 'success' && String(tasks[task.id]?.content || '').trim());
+  const requiredDone = areRequiredBidAnalysisItemsReady(requiredTasks, tasks);
+  const incompleteRequiredLabels = requiredTasks
+    .filter((task) => !isVisibleBidAnalysisItemComplete(task.id, tasks))
+    .map((task) => task.label);
   const isPromptCacheOptimizing = taskRunning
     && selectedTasks.length > 1
     && selectedTasks.some((task) => task.id === 'projectOverview')
@@ -385,9 +389,7 @@ function BidAnalysisPage({
     && doneCount === 0;
   const progressMessage = isPromptCacheOptimizing
     ? '正在优化提示词缓存'
-    : requiredDone && taskRunning
-      ? '关键项已解析完成，等待当前解析任务结束后进入下一步。'
-      : requiredDone ? '招标文件解析任务已结束，可以进入下一步。' : '等待项目概述、技术评分、项目信息、甲方信息和交货服务要求解析成功。';
+    : bidAnalysisRequiredProgressMessage(requiredDone, taskRunning, incompleteRequiredLabels);
   const bidSectionConfigLabel = bidSectionMode === 'multiple'
     ? selectedSectionTitle ? `多标段 · ${selectedSectionTitle}` : '多标段 · 待选择'
     : '单标段';
@@ -458,7 +460,7 @@ function BidAnalysisPage({
   const saveConfig = async (nextTaskIds = draftSelectedTaskIds, closeDialog = true, nextBidSectionMode = draftBidSectionMode) => {
     const normalizedTaskIds = normalizeSelectedTaskIds(nextTaskIds);
     const nextMode = getModeForSelection(normalizedTaskIds);
-    const saved = await window.yibiao?.technicalPlan.saveBidAnalysisConfig({ mode: nextMode, selectedTaskIds: normalizedTaskIds, bidSectionMode: nextBidSectionMode });
+    const saved = await window.yibiao?.technicalPlan.saveBidAnalysisConfig({ mode: nextMode, selectedTaskIds: expandSelectedTaskIdsForBackend(normalizedTaskIds), bidSectionMode: nextBidSectionMode });
     if (saved) {
       onConfigSaved(saved);
     }
@@ -477,10 +479,12 @@ function BidAnalysisPage({
     }
 
     const normalizedTaskIds = normalizeSelectedTaskIds(nextTaskIds);
-    const nextSelectedIdSet = new Set(normalizedTaskIds);
-    const nextSelectedTasks = catalogTasks.filter((task) => nextSelectedIdSet.has(task.id));
-    const retryTask = taskIds?.length === 1 ? nextSelectedTasks.find((task) => task.id === taskIds[0]) : undefined;
-    const forceRerun = !taskIds?.length && nextSelectedTasks.length > 0 && nextSelectedTasks.every((task) => tasks[task.id]?.status === 'success');
+    const backendTaskIds = expandSelectedTaskIdsForBackend(normalizedTaskIds);
+    const nextSelectedTasks = catalogTasks.filter((task) => selectionContainsVisible(normalizedTaskIds, task.id));
+    const retryVisibleId = taskIds?.length ? visibleBidAnalysisId(taskIds[0]) : '';
+    const retryTask = retryVisibleId ? nextSelectedTasks.find((task) => task.id === retryVisibleId) || catalogTasks.find((task) => task.id === retryVisibleId) : undefined;
+    const scopedTaskIds = taskIds?.length ? expandBidAnalysisTaskIds(taskIds, underlyingIds) : undefined;
+    const forceRerun = !scopedTaskIds?.length && nextSelectedTasks.length > 0 && nextSelectedTasks.every((task) => isVisibleBidAnalysisItemComplete(task.id, tasks));
 
     try {
       setRunning(true);
@@ -492,8 +496,8 @@ function BidAnalysisPage({
       const config = await window.yibiao?.config.load();
       await window.yibiao?.tasks.startBidAnalysis({
         mode: configState.mode,
-        selected_task_ids: configState.selectedTaskIds,
-        task_ids: taskIds,
+        selected_task_ids: expandSelectedTaskIdsForBackend(configState.selectedTaskIds),
+        task_ids: scopedTaskIds,
         force_rerun: forceRerun,
       });
       setSettingsOpen(false);
@@ -558,12 +562,32 @@ function BidAnalysisPage({
   };
 
   const retryActiveTask = () => {
-    if (!activeTask || activeTaskStatus !== 'error') {
-      showToast('当前解析项没有失败，无需单独重试', 'info');
+    if (!activeTask) {
       return;
     }
+    if (taskRunning || !hasTenderFile) {
+      showToast(taskRunning ? '招标文件解析任务正在运行，请等待任务结束后再重新解析' : '请先上传招标文件', 'info');
+      return;
+    }
+    void confirmWipeAction({
+      title: '重新解析此项',
+      description: `将只重新解析「${activeTask.label}」，不会清空其他解析结果、目录和正文。`,
+      confirmText: '重新解析',
+    }).then((ok) => {
+      if (ok) startAnalysis(underlyingBidAnalysisIds(activeTask.id), effectiveSelectedTaskIds);
+    });
+  };
 
-    startAnalysis([activeTask.id], effectiveSelectedTaskIds);
+  const handleStartAnalysis = () => {
+    if (taskRunning) {
+      showToast('招标文件解析任务正在运行，请等待当前任务结束', 'info');
+      return;
+    }
+    if (!hasTenderFile) {
+      showToast('请先上传招标文件', 'info');
+      return;
+    }
+    void startAnalysis(undefined, effectiveSelectedTaskIds);
   };
 
   const continueFromSectionModeWarning = (nextBidSectionMode: BidSectionMode) => {
@@ -712,13 +736,15 @@ function BidAnalysisPage({
       ? selectedSectionTitle ? '更换' : '选择标段'
       : bidSectionExtractionStatus === 'error' ? '重新识别标段' : '识别标段';
 
+
+
   return (
     <div className="plan-step-body bid-analysis-page">
       <section className="bid-analysis-command-bar">
         <div>
           <span className="section-kicker">STEP 02</span>
           <strong>招标文件解析</strong>
-          <p>并发解析招标文件，全部选中解析项结束后进入目录生成。</p>
+          <p>先解析必须项，再解析其他项。必须项完成后可进入目录生成；字数设置仍在目录页进行。</p>
         </div>
         <div className="bid-analysis-config-chip" title="当前解析配置">
           <span>{configLabel}</span>
@@ -739,8 +765,8 @@ function BidAnalysisPage({
               <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.05.05a2 2 0 0 1-2.83 2.83l-.05-.05a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.04 1.56V21a2 2 0 0 1-4 0v-.08a1.7 1.7 0 0 0-1.04-1.56 1.7 1.7 0 0 0-1.87.34l-.05.05a2 2 0 0 1-2.83-2.83l.05-.05A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.04H3a2 2 0 0 1 0-4h.08A1.7 1.7 0 0 0 4.6 8.93a1.7 1.7 0 0 0-.34-1.87l-.05-.05a2 2 0 0 1 2.83-2.83l.05.05a1.7 1.7 0 0 0 1.87.34A1.7 1.7 0 0 0 10 3.01V3a2 2 0 0 1 4 0v.08a1.7 1.7 0 0 0 1.04 1.56 1.7 1.7 0 0 0 1.87-.34l.05-.05a2 2 0 0 1 2.83 2.83l-.05.05a1.7 1.7 0 0 0-.34 1.87 1.7 1.7 0 0 0 1.56 1.04H21a2 2 0 0 1 0 4h-.08A1.7 1.7 0 0 0 19.4 15Z" />
             </svg>
           </button>
-          <button type="button" className="primary-action" onClick={openSettingsDialog} disabled={taskRunning}>
-            {sectionTaskRunning ? '识别中...' : taskRunning ? '解析中...' : failedTaskCount > 0 ? `重试失败项(${failedTaskCount})` : progress > 0 ? '重新解析' : '开始解析'}
+          <button type="button" className="secondary-action" onClick={handleStartAnalysis} disabled={taskRunning}>
+            {sectionTaskRunning ? '识别中...' : taskRunning ? '解析中...' : failedTaskCount > 0 ? `重试失败项(${failedTaskCount})` : progress > 0 ? '继续解析' : '开始解析'}
           </button>
         </div>
       </section>
@@ -779,8 +805,8 @@ function BidAnalysisPage({
                 <div className="bid-analysis-task-group" key={group.name}>
                   <span>{group.name}</span>
                   {groupTasks.map((task) => {
-                    const status = tasks[task.id]?.status || 'idle';
-                    const content = tasks[task.id]?.content || '';
+                    const status = (rollupBidAnalysisTaskState(task.id, tasks) || 'idle') as BidAnalysisTaskState['status'];
+                    const content = mergeBidAnalysisItemContent(task.id, tasks);
 
                     return (
                       <button
@@ -811,8 +837,8 @@ function BidAnalysisPage({
             </div>
             <div className="bid-analysis-reader-actions">
               <span className={`bid-analysis-status is-${activeTaskStatus}`}>{statusLabel[activeTaskStatus]}</span>
-              {activeTaskStatus === 'error' && (
-                <button type="button" className="secondary-action" onClick={retryActiveTask} disabled={taskRunning || !hasTenderFile}>重新解析此项</button>
+              {activeTask && !taskRunning && (
+                <button type="button" className="secondary-action" onClick={retryActiveTask} disabled={!hasTenderFile}>重新解析</button>
               )}
               <button type="button" className="secondary-action" onClick={copyActiveResult} disabled={!activeTaskContent}>复制</button>
             </div>
@@ -833,7 +859,7 @@ function BidAnalysisPage({
           ) : (
             <div className="markdown-empty-state bid-analysis-empty">
               <strong>{activeTaskStatus === 'error' ? activeTaskState?.error || '解析失败' : '等待解析结果'}</strong>
-              <p>{activeTaskStatus === 'idle' ? '点击开始解析后，左侧任务会并发运行；选择任一任务查看实时输出。' : '正在等待模型返回内容。'}</p>
+              <p>{bidAnalysisEmptyResultHint(activeTaskStatus)}</p>
             </div>
           )}
         </article>
@@ -928,7 +954,7 @@ function BidAnalysisPage({
 
               <section className="bid-analysis-config-section">
                 <div className="bid-analysis-config-section-head">
-                  <strong>关键项</strong>
+                  <strong>必须项</strong>
                   <span>{selection.requiredIds.length} 项必选</span>
                 </div>
                 <div className="bid-analysis-config-grid">
@@ -1005,6 +1031,7 @@ function BidAnalysisPage({
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
+
 
       <BidSectionSelectorDialog
         open={sectionSelectorOpen}

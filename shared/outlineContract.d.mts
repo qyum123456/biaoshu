@@ -21,6 +21,7 @@ export function isHiddenDuplicateOfVisibleSection(item: OutlineNode | null | und
 export function markHiddenDuplicatesAsMirrors<T extends OutlineNode>(items?: T[]): T[];
 export function collectLeafItems<T extends OutlineNode>(items: T[] | undefined): T[];
 export function collectContentGenerationLeaves<T extends OutlineNode>(items: T[] | undefined, includeTemplateFill?: boolean): T[];
+export function stripInternalOfficialLocationDecorations(content: unknown): string;
 export function nodeContent(item: OutlineNode, sections?: SectionContents): string;
 export function outlineBody(item: OutlineNode, sections?: SectionContents): string;
 export function outlineSignature(items: OutlineNode[] | undefined): string;
@@ -35,6 +36,21 @@ export function isProseWriteSection(item: OutlineNode | null | undefined): boole
 export function isExpandableSection(item: OutlineNode | null | undefined): boolean;
 export function sectionTypeLabel(type: SectionType | string | undefined): string;
 
+export const UNFILLED_OFFICIAL_PLACEHOLDER: string;
+export const NON_FABRICATABLE_PLACEHOLDER_RE: RegExp;
+export function isUnfilledOfficialPlaceholder(content: unknown): boolean;
+export function isCaptionLikeOfficialPlaceholder(value: unknown): boolean;
+export function isNonFabricatablePlaceholderContext(textBefore: unknown, options?: { columnHeader?: string; insideCaption?: boolean }): boolean;
+export function hasUnresolvedFabricatablePlaceholder(content: unknown): boolean;
+export function hasUnresolvedFabricatableXxxPlaceholder(content: unknown): boolean;
+export function hasMostlyUnfilledOfficialTable(content: unknown): boolean;
+export function containsInternalOfficialLocationLabel(content: unknown): boolean;
+export function isOfficialPlaceholderText(value: unknown): boolean;
+export function isOfficialCrossReferenceOnly(content: unknown): boolean;
+export function hasOfficialTableMarkup(content: unknown): boolean;
+export function hasFilledOfficialTableData(content: unknown): boolean;
+export function officialFixedTableVisibleText(content: unknown): string;
+export function isOfficialFixedTableBodyComplete(content: unknown): boolean;
 export function hasSubstantiveSectionBody(item: OutlineNode | null | undefined, sections?: SectionContents): boolean;
 export function isStructuralGroupContainer(item: OutlineNode | null | undefined): boolean;
 export function isContentInventorySection(item: OutlineNode | null | undefined, sections?: SectionContents): boolean;

@@ -66,6 +66,7 @@ interface TaskServiceDeps {
     persistTechnicalPlanPatch?(projectId: number, partial: Record<string, unknown>): Promise<void>;
     persistContentGenerationSnapshot?(projectId: number, snapshot: { sections: Record<string, any>; plans: Record<string, any>; runtime: unknown }): Promise<void>;
     readTenderMarkdown(projectId: number): Promise<string>;
+    readTenderSourceDocx?(projectId: number, sourceId: string): Promise<Buffer | null | undefined>;
     readOriginalTenderMarkdown(projectId: number): Promise<string>;
     readTenderOriginalMarkdown?(projectId: number): Promise<string>;
     readTenderSourceMarkdown(projectId: number, sourceId: string): Promise<string>;
@@ -348,6 +349,14 @@ export class TaskService {
           ? (snapshot: { sections: Record<string, any>; plans: Record<string, any>; runtime: unknown }) => ts.persistContentGenerationSnapshot!(projectId, snapshot)
           : undefined,
         readTenderMarkdown: () => ts.readTenderMarkdown(projectId),
+        readTenderSourceDocx: ts.readTenderSourceDocx
+          ? (projectIdOrSourceId: number | string, sourceId?: string) => {
+              const resolvedSourceId = typeof sourceId === 'string' && sourceId
+                ? sourceId
+                : String(projectIdOrSourceId || '');
+              return ts.readTenderSourceDocx!(projectId, resolvedSourceId);
+            }
+          : undefined,
         readOriginalTenderMarkdown: () => ts.readOriginalTenderMarkdown(projectId),
         readTenderOriginalMarkdown: () => (ts.readTenderOriginalMarkdown ?? ts.readOriginalTenderMarkdown)(projectId),
         readTenderSourceMarkdown: (sourceId: string) => ts.readTenderSourceMarkdown(projectId, sourceId),
@@ -403,13 +412,27 @@ export class TaskService {
     return null;
   }
 
+
+  private async loadPersistedContentGenerationTask(projectId: number): Promise<BackgroundTaskState | undefined> {
+    const taskDelegate = (this.deps.prisma as { technicalPlanTask?: { findFirst?: (args: unknown) => Promise<{ status?: string } | null> } }).technicalPlanTask;
+    // 启动校验只看正文任务状态，不要为此全量装配目录和正文。测试 mock 若没有该表，再回退到 loadTechnicalPlan。
+    if (typeof taskDelegate?.findFirst === 'function') {
+      const row = await taskDelegate.findFirst({
+        where: { projectId, type: 'content-generation' },
+        select: { status: true },
+      });
+      return row?.status ? { status: row.status } as BackgroundTaskState : undefined;
+    }
+    const technicalPlan = (await this.deps.technicalPlanStore.loadTechnicalPlan(projectId)) || {};
+    return technicalPlan.contentGenerationTask as BackgroundTaskState | undefined;
+  }
+
   private async assertTaskCanStart(projectId: number, type: string, payload: Record<string, unknown> | undefined): Promise<void> {
     const conflict = this.getActiveTaskConflict(projectId, type, payload);
     if (!conflict) {
       const definition = getTaskDefinition(type);
       if (definition.group === 'technical-plan') {
-        const technicalPlan = (await this.deps.technicalPlanStore.loadTechnicalPlan(projectId)) || {};
-        const pausedContentTask = technicalPlan.contentGenerationTask as BackgroundTaskState | undefined;
+        const pausedContentTask = await this.loadPersistedContentGenerationTask(projectId);
         if (pausedContentTask?.status === 'paused') {
           if (type === 'content-generation' && payload?.resume) return;
           // 重新解析事实会重置依赖旧事实的正文任务，允许从暂停状态回到此步骤。
@@ -504,11 +527,48 @@ export class TaskService {
 
     let previousState: Record<string, unknown> = {};
     let ctx: TaskRunnerContext;
-    try {
-      previousState = await store.load(projectId);
-      const state = await store.update(projectId, { ...initialPartial, ...(taskField ? { [taskField]: currentTask } : {}) });
-      this.emit(projectId, currentTask, buildSnapshot(currentTask, state, undefined));
 
+    const persistTaskRecord = async (nextTask: BackgroundTaskState, extraPartial: Record<string, unknown> = {}) => {
+      const canPersistTaskOnly = type === 'content-generation'
+        && Boolean(taskField)
+        && typeof this.deps.technicalPlanStore.persistTechnicalPlanTask === 'function'
+        && Object.keys(extraPartial).length === 0;
+      if (canPersistTaskOnly) {
+        return this.deps.technicalPlanStore.persistTechnicalPlanTask!(projectId, taskField, nextTask);
+      }
+      return taskField
+        ? store.update(projectId, { ...extraPartial, [taskField]: nextTask })
+        : store.load(projectId);
+    };
+
+    const markStartupError = async (error: unknown, rethrow: boolean) => {
+      const message = error instanceof Error ? error.message : String(error);
+      currentTask = {
+        ...currentTask,
+        status: 'error',
+        progress: 100,
+        error: message || '任务启动失败',
+        logs: [...(currentTask.logs || []), message || '任务启动失败'],
+        updated_at: now(),
+      };
+      if (ps.activeTasks.get(type)?.task_id === task.task_id) {
+        ps.activeTasks.set(type, currentTask);
+        try {
+          const state = await persistTaskRecord(currentTask);
+          this.emit(projectId, currentTask, buildSnapshot(currentTask, state, undefined));
+        } catch {
+          // The original startup error is returned; in-memory locks must still be released.
+        }
+        ps.activeTasks.delete(type);
+      }
+      if (ps.activeTaskControls.get(type) === taskControl) ps.activeTaskControls.delete(type);
+      const aiWithQueue = this.deps.aiService as unknown as { resumeQueueScope?: (scope: string) => void };
+      aiWithQueue?.resumeQueueScope?.(queueScopeId);
+      if (rethrow) throw error;
+    };
+
+    const prepareRunnerContext = async (loadPreviousState = true): Promise<TaskRunnerContext> => {
+      if (loadPreviousState) previousState = await store.load(projectId);
       // Config stays server-side; tasks use a snapshot owned by the project owner.
       const project = await this.deps.prisma.project.findUnique({
         where: { id: projectId },
@@ -531,7 +591,7 @@ export class TaskService {
         ? { context: diagnosticContext, reporter: this.deps.aiDiagnostics }
         : undefined);
 
-      ctx = {
+      return {
         projectId,
         prisma: this.deps.prisma,
         aiService: runnerAiService,
@@ -546,35 +606,13 @@ export class TaskService {
         diagnosticTraceId: task.diagnostic_trace_id,
         aiDiagnostics: this.deps.aiDiagnostics,
       };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      currentTask = {
-        ...currentTask,
-        status: 'error',
-        progress: 100,
-        error: message || '任务启动失败',
-        logs: [...(currentTask.logs || []), message || '任务启动失败'],
-        updated_at: now(),
-      };
-      if (ps.activeTasks.get(type)?.task_id === task.task_id) {
-        ps.activeTasks.set(type, currentTask);
-        try {
-          const state = taskField ? await store.update(projectId, { [taskField]: currentTask }) : await store.load(projectId);
-          this.emit(projectId, currentTask, buildSnapshot(currentTask, state, undefined));
-        } catch {
-          // The original startup error is returned; in-memory locks must still be released.
-        }
-        ps.activeTasks.delete(type);
-      }
-      if (ps.activeTaskControls.get(type) === taskControl) ps.activeTaskControls.delete(type);
-      const aiWithQueue = this.deps.aiService as unknown as { resumeQueueScope?: (scope: string) => void };
-      aiWithQueue?.resumeQueueScope?.(queueScopeId);
-      throw error;
-    }
+    };
 
     // fire-and-forget：runner 自驱推进度，完成/失败各自 updateTask。
+    // 必须用箭头函数并定义在正文启动提前 return 之前，收尾才能访问 this.deps。
+    const launchManagedRunner = (runnerCtx: TaskRunnerContext) => {
     Promise.resolve()
-      .then(() => runner(ctx))
+      .then(() => runner(runnerCtx))
       .catch(async (error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
         const diagnosticError = error as { diagnosticCode?: string; diagnosticStage?: string };
@@ -621,6 +659,37 @@ export class TaskService {
         if (ps.activeTasks.get(type)?.task_id === task.task_id) ps.activeTasks.delete(type);
         if (ps.activeTaskControls.get(type) === taskControl) ps.activeTaskControls.delete(type);
       });
+    };
+
+    if (type === 'content-generation') {
+      try {
+        const persistedState = await persistTaskRecord(currentTask, initialPartial);
+        this.emit(projectId, currentTask, buildSnapshot(currentTask, persistedState, undefined));
+      } catch (error) {
+        await markStartupError(error, true);
+      }
+      // 启动接口只写任务字段并立刻返回；项目配置和全量计划在后台再装，避免卡住「开始生成」。
+      void (async () => {
+        try {
+          ctx = await prepareRunnerContext();
+          launchManagedRunner(ctx);
+        } catch (error) {
+          await markStartupError(error, false);
+        }
+      })();
+      return currentTask;
+    }
+
+    try {
+      previousState = await store.load(projectId);
+      const state = await store.update(projectId, { ...initialPartial, ...(taskField ? { [taskField]: currentTask } : {}) });
+      this.emit(projectId, currentTask, buildSnapshot(currentTask, state, undefined));
+      ctx = await prepareRunnerContext(false);
+    } catch (error) {
+      await markStartupError(error, true);
+    }
+
+    launchManagedRunner(ctx!);
 
     return currentTask;
   }

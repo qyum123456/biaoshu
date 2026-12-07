@@ -37,7 +37,7 @@ test('both pages render official children, including leaves without subheadings'
   const outlineHtml = render(OutlineEditPage, {
     outlineData, workflowKind: 'technical-plan', projectOverview: '', techRequirements: '',
     outlineExpansionMode: 'original-only', referenceKnowledgeDocumentIds: [], referenceKnowledgeItemIds: [],
-    mirrorProcurementEnabled: false, onRefresh: noop, onOutlineConfigChange: noop, onOutlineSaved: noop,
+    onRefresh: noop, onOutlineSaved: noop,
   });
   const contentHtml = render(ContentEditPage, {
     outlineData, workflowKind: 'technical-plan', sections: {},
@@ -50,6 +50,10 @@ test('both pages render official children, including leaves without subheadings'
   assert.doesNotMatch(contentHtml, /<strong>[^<]*实施方案<\/strong>/, '正文页默认折叠下级标题');
   assert.match(contentHtml, /aria-label="展开 技术文件" aria-expanded="false"/);
   assert.doesNotMatch(contentHtml, /<strong>[^<]*隐藏填写项<\/strong>/);
+  assert.match(outlineHtml, /重新读取格式目录/, '目录页右上角应直接提供读取格式目录');
+  assert.doesNotMatch(outlineHtml, /打开目录生成配置/, '不应再保留目录生成配置齿轮');
+  assert.doesNotMatch(outlineHtml, /生成「项目概述」镜像章/, '不应再保留镜像章设置界面');
+  assert.doesNotMatch(outlineHtml, /保存配置/);
 });
 
 test('a running leaf is visible with its generating status', () => {

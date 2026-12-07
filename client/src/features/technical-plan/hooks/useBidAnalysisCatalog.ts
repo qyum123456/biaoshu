@@ -3,6 +3,7 @@
 // 提示词正文由后端 runner 从 DB 读取。enabled 优先：禁用项与系统提示词不进目录。
 import { useMemo } from 'react';
 import { usePromptCatalog } from '../../prompt-management/api/prompts';
+import { buildVisibleBidAnalysisCatalog } from '../../../../../shared/bidAnalysisPolicy.mjs';
 
 export interface BidAnalysisCatalogTask {
   id: string;        // = PromptCatalogItem.itemKey（与 runner selected_task_ids 对齐）
@@ -30,27 +31,34 @@ export function useBidAnalysisCatalog() {
       },
       {
         id: 'fixedBidDocumentFormat',
-        label: '固定投标文件格式',
+        label: '投标文件格式',
         description: '提取投标文件组成、章节顺序、附件模板、表格字段、占位符和填写说明。',
-        required: false,
+        required: true,
         output: 'json',
         groupName: '采购与响应',
         sortOrder: 7,
       },
     ];
     const existingIds = new Set(items.map((item) => item.itemKey));
-    return items
+    const rawTasks = items
       .map((it) => ({
         id: it.itemKey,
         label: it.label,
         description: it.description,
         required: it.required,
-        output: it.output,
+        output: it.output as BidAnalysisCatalogTask['output'],
         groupName: it.groupName,
         sortOrder: it.sortOrder,
       }))
-      .concat(fallbackItems.filter((item) => !existingIds.has(item.id)))
-      .sort((a, b) => a.sortOrder - b.sortOrder);
+      .concat(fallbackItems.filter((item) => !existingIds.has(item.id)));
+    return buildVisibleBidAnalysisCatalog(rawTasks);
   }, [query.data]);
-  return { tasks, isLoading: query.isLoading };
+  const underlyingIds = useMemo(() => {
+    const items = (query.data ?? []).filter((it) => it.enabled && !it.isSystem).map((it) => it.itemKey);
+    for (const id of ['responseFormatRules', 'fixedBidDocumentFormat', 'priceScoring', 'technicalRequirements', 'qualificationReview', 'complianceCheck', 'projectInfo']) {
+      if (!items.includes(id)) items.push(id);
+    }
+    return items;
+  }, [query.data]);
+  return { tasks, underlyingIds, isLoading: query.isLoading };
 }

@@ -6,7 +6,7 @@ const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery
 after(() => vite.close());
 const { collectVisibleLeaves, countVisibleLeaves, resolveOutlineSelection } = await vite.ssrLoadModule('/src/features/technical-plan/utils/contentOutlineSelection.ts');
 const { outlineDisplayIds } = await vite.ssrLoadModule('/src/features/technical-plan/utils/contentGenerationTargets.ts');
-const { buildPreviewPages } = await vite.ssrLoadModule('/src/features/technical-plan/utils/wordPreviewPages.ts');
+const { buildPreviewPages, estimatePreviewChunkHeight, getVisiblePreviewRange } = await vite.ssrLoadModule('/src/features/technical-plan/utils/wordPreviewPages.ts');
 const { getWordPreview } = await vite.ssrLoadModule('/src/shared/api/export.ts');
 const { http } = await vite.ssrLoadModule('/src/shared/api/http.ts');
 
@@ -32,6 +32,38 @@ test('大文档预览分段限制挂载数量，跨段表格不丢失或重复�
   const values = pages.map(groups=>groups.flatMap(g=>g.type === 'paragraph' ? [g.block] : g.rows.flat()));
   assert.ok(values.every(page=>page.length <=80));
   assert.deepEqual(values.flat().map(b=>b.id), [...paragraphs,...cells].map(b=>b.id));
+});
+
+test('连续滚动预览只挂载可视区域附近的分段，滚动位置对应整份文档', () => {
+  const paragraphs = Array.from({length:1000}, (_,i)=>({id:`p${i}`,kind:'paragraph',text:`段落${i}`}));
+  const pages = buildPreviewPages(paragraphs);
+  const chunkHeights = pages.map((groups) => estimatePreviewChunkHeight(groups));
+  const totalHeight = chunkHeights.reduce((sum, height) => sum + height, 0);
+  const viewportHeight = 800;
+  const mid = Math.floor(totalHeight * 0.6);
+  const visible = getVisiblePreviewRange({
+    chunkHeights,
+    scrollTop: mid,
+    viewportHeight,
+    bufferPx: 1600,
+  });
+  assert.equal(visible.totalHeight, totalHeight);
+  assert.equal(visible.offsetBefore + chunkHeights.slice(visible.start, visible.end + 1).reduce((sum, height) => sum + height, 0) + visible.offsetAfter, totalHeight);
+  assert.ok(visible.start >= 0);
+  assert.ok(visible.end >= visible.start);
+  assert.ok(visible.end - visible.start + 1 < pages.length, '不应一次性挂载全部段');
+  const mountedBlocks = pages.slice(visible.start, visible.end + 1).reduce((sum, groups) => sum + groups.reduce((count, group) => count + (group.type === 'paragraph' ? 1 : group.rows.flat().length), 0), 0);
+  assert.ok(mountedBlocks < paragraphs.length);
+  assert.ok(mountedBlocks <= 80 * (visible.end - visible.start + 1));
+  let acc = 0;
+  let midIndex = 0;
+  for (let i = 0; i < chunkHeights.length; i += 1) {
+    if (acc + chunkHeights[i] > mid) { midIndex = i; break; }
+    acc += chunkHeights[i];
+  }
+  assert.ok(visible.start <= midIndex && midIndex <= visible.end, '划到的位置应在已渲染范围内');
+  const top = getVisiblePreviewRange({ chunkHeights, scrollTop: 0, viewportHeight, bufferPx: 1600 });
+  assert.equal(top.start, 0);
 });
 
 test('visible numbering uses current hierarchy, excluding hidden fields and ignoring old internal ids', () => {

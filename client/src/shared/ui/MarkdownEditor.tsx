@@ -7,6 +7,7 @@ export interface MarkdownEditorProps {
   placeholder?: string;
   className?: string;
   disabled?: boolean;
+  showFullscreen?: boolean;
   fullscreenTitle?: string;
   fullscreenDescription?: string;
 }
@@ -26,6 +27,7 @@ function MarkdownEditor({
   placeholder = '输入 Markdown 内容...',
   className,
   disabled = false,
+  showFullscreen = true,
   fullscreenTitle = 'Markdown 全屏编辑',
   fullscreenDescription = '全屏编辑当前 Markdown 内容。',
 }: MarkdownEditorProps) {
@@ -73,12 +75,16 @@ function MarkdownEditor({
       <div className={`markdown-editor${className ? ` ${className}` : ''}`}>
         <div className="markdown-editor-toolbar" aria-label="Markdown 编辑工具栏">
           {renderToolbarButtons(textareaRef)}
-          <span className="markdown-editor-toolbar-spacer" />
-          <Dialog.Trigger asChild>
-            <button type="button" className="markdown-editor-fullscreen-trigger" disabled={disabled} aria-label="全屏编辑" title="全屏编辑">
-              全屏
-            </button>
-          </Dialog.Trigger>
+          {showFullscreen ? (
+            <>
+              <span className="markdown-editor-toolbar-spacer" />
+              <Dialog.Trigger asChild>
+                <button type="button" className="markdown-editor-fullscreen-trigger" disabled={disabled} aria-label="全屏编辑" title="全屏编辑">
+                  全屏
+                </button>
+              </Dialog.Trigger>
+            </>
+          ) : null}
         </div>
         <textarea
           ref={textareaRef}
@@ -89,6 +95,7 @@ function MarkdownEditor({
           disabled={disabled}
         />
       </div>
+      {showFullscreen ? (
       <Dialog.Portal>
         <Dialog.Overlay className="markdown-fullscreen-overlay" />
         <Dialog.Content
@@ -116,6 +123,7 @@ function MarkdownEditor({
           </div>
         </Dialog.Content>
       </Dialog.Portal>
+      ) : null}
     </Dialog.Root>
   );
 }

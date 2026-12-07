@@ -10,6 +10,7 @@ import { TemplatePreview } from '../../export-format/pages/ExportFormatPage';
 import { useTechnicalPlanWorkflow } from '../hooks/useTechnicalPlanWorkflow';
 import { useTechnicalPlanProgressFallback } from '../hooks/useTechnicalPlanProgressFallback';
 import { useBidAnalysisCatalog } from '../hooks/useBidAnalysisCatalog';
+import { areRequiredBidAnalysisItemsReady } from '../../../../../shared/bidAnalysisPolicy.mjs';
 import { FloatingToolbar, ToolbarArrowLeftIcon, ToolbarArrowRightIcon, ToolbarDocumentIcon, ToolbarOutlineIcon, useToast } from '../../../shared/ui';
 import { useProject } from '../../../app/ProjectContext';
 import { updateProject } from '../../../shared/api/projects';
@@ -23,6 +24,7 @@ import type { SectionId } from '../../../shared/types/navigation';
 import { buildExportFormatCssVars } from '../../../shared/utils/exportFormatCss';
 import { applyResponseFormatRules, extractResponseFormatRules } from '../utils/responseFormatRules';
 import { collectContentGenerationLeaves, isContentInventoryIncomplete } from '../utils/contentGenerationTargets';
+import { canUseWordPreviewOrExport, splitExportWarnings, wordPreviewOrExportTooltip } from '../utils/wordPreviewPendingSlots';
 import { hasRunningTechnicalPlanTask, mergeIncomingBackgroundTask, trimTaskLogs } from '../utils/progressFallback';
 
 interface TechnicalPlanHomeProps {
@@ -313,11 +315,7 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
   const workflowSwitchInFlightRef = useRef<{ target: TechnicalPlanWorkflowKind; promise: Promise<boolean> } | null>(null);
   const activeIndex = steps.indexOf(state.step);
   const { tasks: bidAnalysisCatalogTasks } = useBidAnalysisCatalog();
-  const requiredBidAnalysisTaskIds = useMemo(
-    () => bidAnalysisCatalogTasks.filter((task) => task.required).map((task) => task.id),
-    [bidAnalysisCatalogTasks],
-  );
-  const requiredBidAnalysisReady = areRequiredBidAnalysisTasksReady(state.bidAnalysisTasks, requiredBidAnalysisTaskIds);
+  const requiredBidAnalysisReady = areRequiredBidAnalysisItemsReady(bidAnalysisCatalogTasks, state.bidAnalysisTasks);
   const isBidSectionExtractionRunning = state.bidSectionExtractionTask?.status === 'running' || state.bidSectionExtractionTask?.status === 'pausing';
   const isBidAnalysisTaskRunning = state.bidAnalysisTask?.status === 'running' || state.bidAnalysisTask?.status === 'pausing';
   const selectedBidSectionValid = state.bidSectionMode !== 'multiple'
@@ -327,10 +325,14 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
   const bidAnalysisReady = requiredBidAnalysisReady && !isBidAnalysisTaskRunning && bidSectionReady;
   const contentTaskStatus = state.contentGenerationTask?.status;
   const isContentGenerating = contentTaskStatus === 'running' || contentTaskStatus === 'pausing';
-  const isContentPaused = contentTaskStatus === 'paused';
   const contentGenerationIncomplete = Boolean(state.outlineData?.outline?.length)
     && isContentInventoryIncomplete(state.outlineData?.outline || [], state.contentGenerationSections);
   const isExporting = exportProgress.running;
+  const canPreviewOrExportWord = canUseWordPreviewOrExport({
+    hasOutline: Boolean(state.outlineData),
+    taskStatus: contentTaskStatus,
+    isExporting,
+  });
   const filteredExportTemplates = useMemo(() => {
     const keyword = exportTemplateSearch.trim().toLowerCase();
     if (!keyword) return exportTemplates;
@@ -872,10 +874,8 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
       showToast('请先生成目录', 'info');
       return;
     }
-    if (isContentGenerating || (contentGenerationIncomplete && !isContentPaused)) {
-      showToast(isContentGenerating
-        ? '正文生成仍在进行中，请等待任务结束后再预览。'
-        : '请先完成正文生成后再预览 Word。', 'info');
+    if (isContentGenerating) {
+      showToast('正文生成仍在进行中，请等待任务结束后再预览。', 'info');
       return;
     }
     setWordPreviewOpen(true);
@@ -1037,7 +1037,13 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
 
   const saveContentGenerationOptions = async (contentGenerationOptions: ContentGenerationOptions) => {
     const saved = await window.yibiao?.technicalPlan.saveContentGenerationOptions(contentGenerationOptions);
-    setState((prev) => ({ ...prev, ...(saved || {}), contentGenerationOptions }));
+    setState((prev) => ({
+      ...prev,
+      contentGenerationOptions: (saved?.contentGenerationOptions as ContentGenerationOptions | undefined) || contentGenerationOptions,
+      ...(Object.prototype.hasOwnProperty.call(saved || {}, 'contentIllustrationPlan')
+        ? { contentIllustrationPlan: saved?.contentIllustrationPlan }
+        : {}),
+    }));
   };
 
   const saveContentReferenceKnowledge = async (referenceKnowledgeDocumentIds: string[], referenceKnowledgeItemIds: string[]) => {
@@ -1046,7 +1052,6 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
       referenceKnowledgeItemIds,
       outlineExpansionMode: state.outlineExpansionMode,
       mirrorProcurementEnabled: state.mirrorProcurementEnabled,
-      outlineWordControlOptions: state.outlineWordControlOptions,
     };
     const saved = await window.yibiao?.technicalPlan.saveOutlineConfig(payload);
     setState((prev) => ({
@@ -1069,6 +1074,20 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
         return section?.status === 'success' && Boolean(String(section.content || '').trim());
       }).length
     : 0;
+  const wordPreviewTooltip = wordPreviewOrExportTooltip({
+    kind: 'preview',
+    taskStatus: contentTaskStatus,
+    isExporting,
+    inventoryIncomplete: contentGenerationIncomplete,
+    hasGeneratedContent: Boolean(generatedContentCount),
+  });
+  const wordExportTooltip = wordPreviewOrExportTooltip({
+    kind: 'export',
+    taskStatus: contentTaskStatus,
+    isExporting,
+    inventoryIncomplete: contentGenerationIncomplete,
+    hasGeneratedContent: Boolean(generatedContentCount),
+  });
   const workflowSwitchClearText = workflowSwitchRequest?.to === 'technical-plan'
     ? '原方案、目录、全局事实、正文和生成进度'
     : '目录、全局事实、正文和生成进度';
@@ -1087,8 +1106,8 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
         id: 'preview-word',
         label: '预览 Word',
         icon: <ToolbarOutlineIcon />,
-        disabled: isContentGenerating || isExporting || !state.outlineData || (contentGenerationIncomplete && !isContentPaused),
-        tooltip: isContentGenerating ? '正文生成或暂停处理中，完成暂停后再预览' : isExporting ? 'Word 正在导出，请稍候' : isContentPaused ? '正文生成已暂停，可预览当前已完成内容' : contentGenerationIncomplete ? '还有可见正文小节未完成，请先完成后再预览' : generatedContentCount ? '预览即将导出的官方格式 Word，可编辑空白后保存再导出' : '可先预览空目录文档，建议先生成正文',
+        disabled: !canPreviewOrExportWord,
+        tooltip: wordPreviewTooltip,
         onClick: () => { void openWordPreview(); },
       },
       {
@@ -1096,8 +1115,8 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
         label: isExporting ? '导出中...' : '导出 Word',
         icon: <ToolbarDocumentIcon />,
         variant: 'primary' as const,
-        disabled: isContentGenerating || isExporting || !state.outlineData || (contentGenerationIncomplete && !isContentPaused),
-        tooltip: isContentGenerating ? '正文生成或暂停处理中，完成暂停后再导出' : isExporting ? 'Word 正在导出，请稍候' : isContentPaused ? '正文生成已暂停，可导出当前已完成内容' : contentGenerationIncomplete ? '还有可见正文小节未完成，请先完成后再导出' : generatedContentCount ? '若已保存 Word 预览，将导出该预览稿；否则按最新正文编译导出' : '可导出空目录文档，建议先生成正文',
+        disabled: !canPreviewOrExportWord,
+        tooltip: wordExportTooltip,
         onClick: () => { void openExportTemplateDialog(); },
       },
     ]
@@ -1210,22 +1229,12 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
           projectOverview={state.projectOverview}
           techRequirements={state.techRequirements}
           outlineExpansionMode={state.outlineExpansionMode || 'ai-complement'}
-          mirrorProcurementEnabled={state.mirrorProcurementEnabled !== false}
-          outlineWordControlOptions={state.outlineWordControlOptions}
           templateStructure={defaultTemplateStructure}
           referenceKnowledgeDocumentIds={state.referenceKnowledgeDocumentIds}
           referenceKnowledgeItemIds={state.referenceKnowledgeItemIds || []}
           outlineData={state.outlineData}
           task={state.outlineGenerationTask}
           contentTaskStatus={state.contentGenerationTask?.status}
-          onOutlineConfigChange={({ referenceKnowledgeDocumentIds, referenceKnowledgeItemIds, outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions }) => {
-            setState((prev) => ({ ...prev, outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions, referenceKnowledgeDocumentIds, referenceKnowledgeItemIds }));
-            window.yibiao?.technicalPlan.saveOutlineConfig({ referenceKnowledgeDocumentIds, referenceKnowledgeItemIds, outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions }).then((saved) => {
-              setState((prev) => ({ ...prev, ...saved }));
-            }).catch((error) => {
-              showToast(error instanceof Error ? error.message : '保存目录配置失败', 'error');
-            });
-          }}
           onOutlineSaved={saveOutline}
           onSortGuardChange={(guard) => {
             sortGuardRef.current = guard;
@@ -1443,13 +1452,22 @@ function TechnicalPlanHomeContent({ workflowKind, registerLeaveGuard, onSectionC
                 <span style={{ width: `${exportProgress.progress}%` }} />
               </div>
               <p>{exportProgress.message || '正在处理导出任务，请稍候。'}</p>
-              {exportProgress.warnings.length > 0 && (
+              {exportProgress.warnings.length > 0 && (() => {
+                const { incompleteWarnings, otherWarnings } = splitExportWarnings(exportProgress.warnings);
+                return (
                 <div className="export-warning-list">
-                  <strong>需要核对</strong>
-                  {exportProgress.warnings.slice(0, 4).map((warning) => <small key={warning}>{warning}</small>)}
-                  {exportProgress.warnings.length > 4 && <small>还有 {exportProgress.warnings.length - 4} 条图片提示，请打开导出的 Word 核对。</small>}
+                  {incompleteWarnings.map((warning) => (
+                    <div key={warning} className="export-incomplete-banner" role="status">
+                      <strong>未完成稿</strong>
+                      <p>{warning}</p>
+                    </div>
+                  ))}
+                  {otherWarnings.length > 0 ? <strong>需要核对</strong> : null}
+                  {otherWarnings.slice(0, 4).map((warning) => <small key={warning}>{warning}</small>)}
+                  {otherWarnings.length > 4 && <small>还有 {otherWarnings.length - 4} 条提示，请打开导出的 Word 核对。</small>}
                 </div>
-              )}
+                );
+              })()}
             </div>
             {!exportProgress.running && (
               <div className="content-regenerate-actions">

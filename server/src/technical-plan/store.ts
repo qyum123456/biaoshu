@@ -1,3 +1,4 @@
+import { classifyTenderSourceFile, combineTenderSourceMarkdown } from '../document/tenderSourceClassification';
 import { validateOutlineIdentity } from '../../../shared/outlineContract.mjs';
 // 技术方案状态持久化（按用户隔离）。忠实移植自 client/electron/services/technicalPlanStore.cjs
 // 的**纯状态部分**（loadTechnicalPlan 装配 + 12 个写入方法）。
@@ -582,6 +583,11 @@ function combineTenderMarkdown(markdowns: string[]): string {
   return markdowns.map((m) => String(m || '').trim()).filter(Boolean).join('\n\n');
 }
 
+function combineNamedTenderMarkdown(sources: Array<{ fileName?: string; markdown?: string; role?: string }>): string {
+  const labeled = combineTenderSourceMarkdown(sources);
+  return labeled || combineTenderMarkdown(sources.map((source) => String(source.markdown || '')));
+}
+
 // 原子写 markdown（temp + rename，对齐桌面 writeMarkdownFile:619-630）。
 async function writeMarkdownFile(targetPath: string, markdown: string, prefix: string): Promise<void> {
   const targetDir = path.dirname(targetPath);
@@ -669,7 +675,7 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     return {
       task_id: row.taskId,
       type: row.type,
-      status: normalizeStatus(row.status, ['running', 'pausing', 'paused', 'success', 'error'], 'running'),
+      status: normalizeStatus(row.status, ['running', 'pausing', 'paused', 'success', 'error', 'incomplete'], 'running'),
       progress: Number(row.progress || 0),
       logs: readJson<string[]>(row.logsJson, []),
       started_at: row.startedAt,
@@ -1734,13 +1740,15 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     projectId: number,
     payload: { referenceKnowledgeDocumentIds?: unknown; referenceKnowledgeItemIds?: unknown; outlineExpansionMode?: unknown; mirrorProcurementEnabled?: unknown; outlineWordControlOptions?: unknown } | undefined,
   ): Promise<TechnicalPlanState> {
-    const { referenceKnowledgeDocumentIds, referenceKnowledgeItemIds, outlineExpansionMode, mirrorProcurementEnabled, outlineWordControlOptions } = payload || {};
+    const { referenceKnowledgeDocumentIds, referenceKnowledgeItemIds, outlineExpansionMode, mirrorProcurementEnabled } = payload || {};
     return updateTechnicalPlan(projectId, {
       outlineExpansionMode: isValidOutlineExpansionMode(outlineExpansionMode) ? outlineExpansionMode : 'ai-complement',
       mirrorProcurementEnabled: mirrorProcurementEnabled !== false,
-      outlineWordControlOptions: normalizeOutlineWordControlOptions(outlineWordControlOptions),
       referenceKnowledgeDocumentIds,
       referenceKnowledgeItemIds,
+      ...(payload && hasOwn(payload, 'outlineWordControlOptions')
+        ? { outlineWordControlOptions: normalizeOutlineWordControlOptions(payload.outlineWordControlOptions) }
+        : {}),
     });
   }
 
@@ -1797,8 +1805,10 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
     return loadTechnicalPlan(projectId);
   }
 
-  async function saveContentGenerationOptions(projectId: number, options: unknown): Promise<TechnicalPlanState> {
-    return updateTechnicalPlan(projectId, { contentGenerationOptions: options, contentIllustrationPlan: undefined });
+  async function saveContentGenerationOptions(projectId: number, options: unknown): Promise<Pick<TechnicalPlanState, 'contentGenerationOptions' | 'contentIllustrationPlan'>> {
+    // 只写选项字段，不要为了返回值再全量装配目录和正文。
+    await persistTechnicalPlanPatch(projectId, { contentGenerationOptions: options, contentIllustrationPlan: undefined });
+    return { contentGenerationOptions: options as TechnicalPlanState['contentGenerationOptions'], contentIllustrationPlan: undefined };
   }
 
   async function saveChapterContent(projectId: number, payload: { nodeId?: string; content?: unknown }): Promise<TechnicalPlanState> {
@@ -2079,9 +2089,11 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
             : []);
         combinedContentLists.push(...rows);
       }
+      const sourceRole = classifyTenderSourceFile({ fileName: doc.fileName || '招标文件', markdown });
       tenderFilesJson.push({
         id,
         fileName: doc.fileName || '招标文件',
+        role: sourceRole,
         markdownPath: relPath,
         ...(sourceFilePath ? { sourceFilePath, sourceFileHash } : {}),
         ...(mineruZipPath ? { mineruZipPath } : {}),
@@ -2095,7 +2107,13 @@ export function createTechnicalPlanStore(prisma: PrismaClient) {
         updatedAt: now(),
       });
     }
-    combinedMarkdown = combineTenderMarkdown(sourceMarkdowns.length ? sourceMarkdowns : markdowns);
+    combinedMarkdown = combineNamedTenderMarkdown(
+      (tenderFilesJson.length ? tenderFilesJson : docs).map((file, index) => ({
+        fileName: String((file as { fileName?: string }).fileName || docs[index]?.fileName || '招标文件'),
+        markdown: String(sourceMarkdowns[index] || (file as { markdown?: string }).markdown || markdowns[index] || ''),
+        role: String((file as { role?: string }).role || ''),
+      })),
+    );
     const tenderMarkdownPath = paths.resolve(path.join(importDirRelative, 'tender.md'));
     const tenderOriginalPath = paths.resolve(path.join(importDirRelative, 'tender-original.md'));
     await writeMarkdownFile(tenderMarkdownPath, combinedMarkdown, 'tender');

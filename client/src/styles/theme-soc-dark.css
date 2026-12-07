@@ -609,6 +609,7 @@ html[data-theme='soc-dark'] :where(
   .export-template-select-search,
   .content-generation-config-row select,
   .outline-v2-word-control-grid input,
+  .outline-v2-word-stepper,
   .outline-knowledge-search,
   .outline-detail-body textarea,
   .user-mgmt-field select
@@ -642,6 +643,7 @@ html[data-theme='soc-dark'] :where(
   .export-template-select-search,
   .content-generation-config-row select,
   .outline-v2-word-control-grid input,
+  .outline-v2-word-stepper,
   .outline-knowledge-search,
   .outline-detail-body textarea,
   .user-mgmt-field select
@@ -651,6 +653,24 @@ html[data-theme='soc-dark'] .input-with-action:focus-within {
   background-color: rgba(0, 0, 0, 0.3) !important;
   border-color: rgba(53, 216, 131, 0.46) !important;
   box-shadow: 0 0 0 3px rgba(53, 216, 131, 0.08) !important;
+}
+
+html[data-theme='soc-dark'] .outline-v2-word-stepper input,
+html[data-theme='soc-dark'] .outline-v2-word-stepper input:focus {
+  background: transparent !important;
+  background-color: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+html[data-theme='soc-dark'] .outline-v2-word-stepper button {
+  color: var(--yb-text);
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+html[data-theme='soc-dark'] .outline-v2-word-stepper button:hover:not(:disabled) {
+  background: rgba(53, 216, 131, 0.12);
 }
 
 html[data-theme='soc-dark'] :where(

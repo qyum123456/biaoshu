@@ -96,16 +96,29 @@ export function resolveContentProgressView(input = {}) {
   const errorMessage = String(input.errorMessage || '').trim() || '正文生成任务失败';
 
   if (failed || !input.active || !usesRunProgress(input.phase)) {
+    const allDone = visibleTotal > 0 && completedVisible >= visibleTotal;
+    const notStarted = completedVisible <= 0;
+    const wordsSuffix = input.totalWords != null ? `，正文 ${input.totalWords} 字` : '';
+    let label = '已完成';
+    let description = failed
+      ? errorMessage
+      : allDone
+        ? `已完成 ${inventoryCount} 个小节${wordsSuffix}。`
+        : '点击生成正文后，目录会实时显示每个小节状态。';
+    if (!failed && notStarted && !input.incomplete) {
+      label = visibleTotal ? '未开始' : '已完成';
+    } else if (!failed && !allDone) {
+      label = '未完成';
+      description = String(input.stopMessage || '').trim() || (
+        `未完成 ${inventoryCount} 个小节${wordsSuffix}。已按目录停在未完成章节，后面章节可能尚未开始。`
+      );
+    }
     return {
       mode: failed ? 'failed' : 'idle',
-      label: '已完成',
+      label: failed ? '已完成' : label,
       count: inventoryCount,
       percent: inventoryPercent,
-      description: failed
-        ? errorMessage
-        : completedVisible
-          ? `已完成 ${inventoryCount} 个小节${input.totalWords != null ? `，正文 ${input.totalWords} 字` : ''}。`
-          : '点击生成正文后，目录会实时显示每个小节状态。',
+      description,
     };
   }
 

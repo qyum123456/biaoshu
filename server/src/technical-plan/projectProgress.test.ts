@@ -137,3 +137,25 @@ describe('computeProjectProgress', () => {
     assert.equal(effectiveProgressStep(undefined, undefined), '');
   });
 });
+
+describe('list/stats content marker', () => {
+  it('treats the list/stats content marker as filled without needing full chapter bodies', () => {
+    const nodes: OutlineNodeForProgress[] = [
+      node({
+        nodeId: 'chapter-1',
+        title: '服务方案',
+        content: '1',
+        contentMode: 'ai-generate',
+        hiddenFromOutline: false,
+      }),
+      node({
+        nodeId: 'chapter-2',
+        title: '未写章节',
+        content: '',
+        contentMode: 'ai-generate',
+        hiddenFromOutline: false,
+      }),
+    ];
+    assert.deepEqual(summarizeGenerationProgress(nodes), { isComplete: false, leafTotal: 2, leafFilled: 1 });
+  });
+});

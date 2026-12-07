@@ -15,6 +15,7 @@ import {
   buildRejectionInvalidBidPromptDefault,
   type BidAnalysisTaskSpec,
 } from '../tasks/utils/bidAnalysis';
+import { applyBidAnalysisProductPolicy } from '../../../shared/bidAnalysisPolicy.mjs';
 import {
   buildMirrorStructureExtractPromptDefault,
   buildMirrorToneRewritePromptDefault,
@@ -25,10 +26,10 @@ import {
 // 投标分析 task 的显示分组（与 BidAnalysisPage taskGroups 一致）。seed 用。
 const BID_ANALYSIS_GROUP: Record<string, string> = {};
 for (const [groupName, ids] of [
-  ['关键项', ['projectOverview', 'techRequirements', 'projectInfo', 'partAInfo', 'deliveryAndServiceRequirements']],
+  ['关键项', ['projectOverview', 'techRequirements', 'projectInfo', 'partAInfo', 'deliveryAndServiceRequirements', 'technicalRequirements']],
   ['采购与响应', ['procurementList', 'responseFileRequirements', 'responseFormatRules', 'fixedBidDocumentFormat']],
   ['投标流程', ['keyInfo', 'marginInfo', 'openBid']],
-  ['评审要求', ['qualificationReview', 'complianceCheck', 'evaluationBid', 'businessScoring']],
+  ['评审要求', ['qualificationReview', 'complianceCheck', 'evaluationBid', 'businessScoring', 'priceScoring']],
   ['主体与合同', ['agentInfo', 'discardedBids', 'signingProcess', 'terminationCondition']],
 ] as Array<[string, string[]]>) {
   for (const id of ids) BID_ANALYSIS_GROUP[id] = groupName;
@@ -98,6 +99,14 @@ function builtinPromptText(runnerKey: string, itemKey: string): string | null {
 
 // ---- 运行时加载（runner 用） ----
 
+
+function applyProductPolicyToCatalog(tasks: BidAnalysisTaskSpec[]): BidAnalysisTaskSpec[] {
+  return tasks.map((task) => {
+    const next = applyBidAnalysisProductPolicy(task);
+    return { ...task, label: next.label, required: next.required };
+  });
+}
+
 export async function loadBidAnalysisCatalog(
   prisma: PrismaClient,
 ): Promise<{ systemPrompt: string; tasks: BidAnalysisTaskSpec[] }> {
@@ -107,7 +116,7 @@ export async function loadBidAnalysisCatalog(
   };
   try {
     const rows = await prisma.promptTemplate.findMany({ where: { runnerKey: 'bid-analysis' } });
-    if (!rows.length) return fallback;
+    if (!rows.length) return { systemPrompt: fallback.systemPrompt, tasks: applyProductPolicyToCatalog(fallback.tasks) };
 
     const byKey = new Map(rows.map((r) => [r.itemKey, r]));
     const tasks: BidAnalysisTaskSpec[] = [];
@@ -141,10 +150,10 @@ export async function loadBidAnalysisCatalog(
 
     const systemRow = rows.find((r) => r.isSystem);
     const systemPrompt = systemRow && systemRow.enabled ? systemRow.promptText : BUILTIN_SYSTEM_PROMPT;
-    return { systemPrompt, tasks };
+    return { systemPrompt, tasks: applyProductPolicyToCatalog(tasks) };
   } catch (error) {
     console.error('[prompts] loadBidAnalysisCatalog failed, using builtin fallback:', error);
-    return fallback;
+    return { systemPrompt: fallback.systemPrompt, tasks: applyProductPolicyToCatalog(fallback.tasks) };
   }
 }
 
@@ -335,7 +344,13 @@ export async function seedPromptDefaults(prisma: PrismaClient): Promise<void> {
     const task = BUILTIN_BID_ANALYSIS_TASKS[i];
     await prisma.promptTemplate.upsert({
       where: { runnerKey_itemKey: { runnerKey: 'bid-analysis', itemKey: task.id } },
-      update: {},
+      update: {
+        label: task.label,
+        description: task.description,
+        groupName: BID_ANALYSIS_GROUP[task.id] || '其他',
+        required: task.required,
+        sortOrder: i,
+      },
       create: {
         runnerKey: 'bid-analysis',
         itemKey: task.id,

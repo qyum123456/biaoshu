@@ -10,6 +10,7 @@ import { resolveTenderMarkdownForRetrieval } from './contentKnowledgeReference';
 import { describeKnowledgeImagesForPrompt } from '../../export/kbImages';
 import type { PrismaClient } from '@prisma/client';
 import { buildVectorQueryText, formatVectorRetrievalLog, supplementKnowledgeHitsWithVector, type VectorRetrievalStats } from './contentVectorRetrieval';
+import { buildGuaranteedOfficialFormatHits, buildOfficialSectionSkeleton, matchOfficialFormSlotsToSection, renderOfficialSkeletonMarkdown } from './officialSectionFill';
 
 export type SectionFillKind = 'prose' | 'field' | 'table';
 
@@ -23,6 +24,7 @@ export interface OfficialSlotLike {
   nearbyText?: string;
   kind?: string;
   reason?: string;
+  agentEligible?: boolean;
 }
 
 export interface OutlineNodeLike {
@@ -185,7 +187,7 @@ export function deriveSectionFillRequirements(options: {
   const item = options.item || {};
   const parents = options.parents || [];
   const parentTitles = uniqueStrings(parents.map((parent) => parent.title));
-  const officialSlots = matchOfficialSlotsToSection(item, parents, options.officialSlots || []);
+  const officialSlots = matchOfficialFormSlotsToSection(item, parents, options.officialSlots || []);
   const linkedRequirements = options.linkedRequirements || [];
   const kind = inferSectionFillKind(item);
   const tableHeaders = uniqueStrings(officialSlots.flatMap((slot) => slot.tableHeaders || (slot.header ? [slot.header] : [])));
@@ -197,14 +199,21 @@ export function deriveSectionFillRequirements(options: {
     needs.push(tableHeaders.length
       ? `填写本节表格，列包括：${tableHeaders.join('、')}`
       : '填写本节表格中要求的行和列，没有依据的单元格标「待补充」');
+    if (officialSlots.length) needs.push('按官方表骨架填写对应单元格，不得改列、增删行或另造替代表格；没有依据的单元格标「待补充」');
   } else if (kind === 'field') {
-    needs.push('填写本节对应的空白项或固定格式字段');
+    needs.push(officialSlots.length
+      ? '按官方栏位骨架填写对应空位，不得另写替代表格或改字段名；没有依据标「待补充」'
+      : '填写本节对应的空白项或固定格式字段');
+  } else if (officialSlots.some((slot) => slot.tableId)) {
+    needs.push('本节官方表格按原稿骨架填空，表格之外的说明另行撰写，不要混成一次重写');
   } else {
     needs.push(`撰写小节「${title}」的正文，只写有依据的内容`);
   }
-  for (const slot of officialSlots) {
-    const label = String(slot.header || slot.text || slot.location || slot.anchorId).trim();
-    if (label) needs.push(`官方格式要求：${label}${slot.reason ? `（${slot.reason}）` : ''}`);
+  if (!officialSlots.length || kind === 'prose') {
+    for (const slot of officialSlots) {
+      const label = String(slot.header || slot.text || slot.location || slot.anchorId).trim();
+      if (label) needs.push(`官方格式要求：${label}${slot.reason ? `（${slot.reason}）` : ''}`);
+    }
   }
   for (const itemRequirement of linkedRequirements) {
     const label = String(itemRequirement.title || itemRequirement.quote || '').trim();
@@ -436,7 +445,9 @@ export function retrieveSectionEvidence(
       }];
     });
 
+  const officialFormatHits = buildGuaranteedOfficialFormatHits(requirement);
   const hits = mergeHits([
+    officialFormatHits,
     linkedRequirementHits,
     tenderKnowledgeHits,
     lexicalRequirementHits,
@@ -466,6 +477,17 @@ export function retrieveSectionEvidence(
   };
 }
 
+
+function officialRequirementSkeletonMarkdown(requirement: SectionFillRequirement): string {
+  const skeleton = buildOfficialSectionSkeleton(requirement.title, requirement.officialSlots);
+  if (!skeleton) {
+    return requirement.officialSlots.length
+      ? `## 官方格式槽位\n${requirement.officialSlots.map((slot) => `- ${slot.anchorId}: ${slot.header || slot.text || slot.location || ''}`).join('\n')}`
+      : '';
+  }
+  return `## 官方表骨架（结构固定，只填空位）\n${renderOfficialSkeletonMarkdown(skeleton)}`;
+}
+
 export function renderSectionRequirementMarkdown(requirement: SectionFillRequirement): string {
   const lines = [
     `# 本节需要填写的内容`,
@@ -479,7 +501,7 @@ export function renderSectionRequirementMarkdown(requirement: SectionFillRequire
     ...(requirement.needs.length ? requirement.needs.map((need, index) => `${index + 1}. ${need}`) : ['1. 撰写本节正文']),
     '',
     requirement.tableHeaders.length ? `## 表格列\n${requirement.tableHeaders.map((header) => `- ${header}`).join('\n')}` : '',
-    requirement.officialSlots.length ? `## 官方格式槽位\n${requirement.officialSlots.map((slot) => `- ${slot.anchorId}: ${slot.header || slot.text || slot.location || ''}`).join('\n')}` : '',
+    officialRequirementSkeletonMarkdown(requirement),
     '',
     '## 检索查询词',
     requirement.queries.map((query) => `- ${query}`).join('\n') || '- （无）',
@@ -518,9 +540,16 @@ export function renderSectionEvidenceMarkdown(result: SectionRetrievalResult): s
     parts.push('已检索企业知识库，命中 ' + String(result.knowledgeHitCount) + ' 条企业素材。');
     if (result.knowledgeEmptyLog) parts.push(result.knowledgeEmptyLog);
   } else parts.push('本次未选择企业知识库，没有检索企业素材。');
+  const formatHits = result.hits.filter((hit) => hit.role === 'format-instruction');
+  if (formatHits.length) {
+    parts.push('## 投标文件格式原文（已保证纳入）');
+    for (const hit of formatHits) {
+      parts.push(`### ${hit.heading || hit.id}\n来源: ${hit.source} / ${hit.id}\n${describeKnowledgeImagesForPrompt(hit.quote)}`);
+    }
+  }
   for (const source of ['tender-knowledge', 'tender', 'tender-original', 'outline', 'knowledge', 'generated'] as SectionEvidenceSource[]) {
-    const hits = groups.get(source);
-    if (!hits?.length) continue;
+    const hits = (groups.get(source) || []).filter((hit) => hit.role !== 'format-instruction');
+    if (!hits.length) continue;
     parts.push(`## ${labels[source]}`);
     for (const hit of hits) {
       parts.push(`### ${hit.heading || hit.id}\n来源: ${source} / ${hit.id}\n${describeKnowledgeImagesForPrompt(hit.quote)}`);

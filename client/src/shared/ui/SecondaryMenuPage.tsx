@@ -141,7 +141,7 @@ function SecondaryMenuPage({ menuItem, onNavigate }: SecondaryMenuPageProps) {
         onOpenChange={setShowCreate}
         onCreate={async (name, description) => {
           await createAndSwitch(name, description);
-          await qc.invalidateQueries({ queryKey: ['projects', 'stats'] });
+          void qc.invalidateQueries({ queryKey: ['projects', 'stats'] });
           setShowCreate(false);
           showToast('项目已创建', 'success');
           onNavigate('technical-plan');

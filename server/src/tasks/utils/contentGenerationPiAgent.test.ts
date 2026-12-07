@@ -126,3 +126,13 @@ test('未完成小节的错误应写出真实原因，而不是只说扩写检�
   assert.doesNotMatch(message, /format-part-1-node-3/);
   assert.doesNotMatch(message, /format-part-1-node-4/);
 });
+
+test('撰写路径提示词仍要求先检索再写，不把技术方案改成整节填空', () => {
+  const requirement = deriveSectionFillRequirements({
+    item: { id: 's1', title: '项目实施方案', description: '补充实施步骤和质量控制', contentMode: 'ai-generate' },
+  });
+  const prompt = buildContentGenerationAgentPrompt(requirement);
+  assert.match(prompt, /不要改成整节填空/);
+  assert.match(prompt, /evidence.md/);
+  assert.doesNotMatch(prompt, /把填写结果写入 official-fills.json/);
+});

@@ -17,7 +17,7 @@
     "build": "vite build",
     "build:web": "vite build",
     "typecheck": "tsc --noEmit",
-    "test:workflow": "node --test src/features/technical-plan/pages/outlineStructure.test.mjs src/features/technical-plan/pages/contentOutlineSelection.test.mjs && npx tsx --test src/features/technical-plan/utils/contentWordStats.test.ts src/features/technical-plan/utils/wordPreviewPendingSlots.test.ts",
+    "test:workflow": "node --test src/features/technical-plan/pages/outlineStructure.test.mjs src/features/technical-plan/pages/contentOutlineSelection.test.mjs && npx tsx --test src/features/technical-plan/utils/contentWordStats.test.ts src/features/technical-plan/utils/wordPreviewPendingSlots.test.ts src/features/technical-plan/utils/outlineWordControl.test.ts src/features/technical-plan/utils/contentGenerationLaunch.test.ts",
     "preview": "vite preview --host 0.0.0.0 --port 4173"
   },
   "dependencies": {

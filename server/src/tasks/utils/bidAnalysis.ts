@@ -7,6 +7,12 @@
 // 每段独立 AI 调用后用 mergeSegmentedAiResults 再发一次 AI 合并。
 // 常见招标文件 < 128k，通常 1 段直出，走 runSingleBidAnalysisPromptTask。
 import { splitUserTextByContextLimit } from '../../document/userTextSplitter';
+import {
+  expandBidAnalysisTaskIds,
+  isBidAnalysisProductRequired,
+  applyBidAnalysisProductPolicy,
+} from '../../../../shared/bidAnalysisPolicy.mjs';
+import { isToolCallShapedBidAnalysisContent } from '../../../../shared/bidAnalysisContent.mjs';
 import { mergeSegmentedAiResults } from './segmentedAiResultMerger';
 import type { DesktopAiService } from '../types';
 
@@ -16,7 +22,8 @@ export const stableSystemPrompt = `你是专业的投标资料分析助手。请
 1. 保持信息全面、准确，优先使用用户提供上下文中的内容；除非具体任务明确要求或允许根据经验补充，否则不要自行编造
 2. 如果上下文没有提及，明确写“没有提及”
 3. 只输出最终结果，不输出过程、提示语或客套话
-4. 始终使用简体中文`;
+4. 始终使用简体中文
+5. 不要输出工具调用、检索路径、函数调用或 <escape> 包裹；禁止输出 path、/files/search、search_query、api_tool_source 这类内容`;
 
 export interface BidAnalysisTaskSpec {
   id: string;
@@ -92,6 +99,9 @@ function jsonTask(title: string, goals: string, outputJson: string): string {
 1. 输出格式必须为 JSON。
 2. 严格按照以下 JSON 格式输出，只修改 value，禁止修改 key 和结构。
 3. 招标文件中没有的字段填充“没有提及”。
+4. 原文已出现的信息必须写入对应字段；不要把本应写入字段的内容只放进 other_notes、evidence 或其他备注字段后，再把该字段留成“没有提及”。
+5. other_notes / evidence 只用于无法归入既有字段的补充说明或出处摘录，不能替代字段取值。
+6. 不要输出工具调用、检索路径、<escape> 包裹或其他非 JSON 外壳。
 
 JSON 格式：
 ${outputJson}
@@ -99,10 +109,10 @@ ${outputJson}
 仅输出 JSON，不要输出其他内容。`;
 }
 
-// 18 项招标解析任务定义（cjs:70-153 逐字对齐）。projectOverview/techRequirements/projectInfo/partAInfo/deliveryAndServiceRequirements 为必填（required）。
+// 招标解析任务定义。必须项口径由 shared/bidAnalysisPolicy 覆盖：投标文件格式、资格性和符合性审查表、商务/技术/价格评分标准、技术要求；交货服务要求与项目概述等为非必须。
 export const bidAnalysisTasks: BidAnalysisTaskSpec[] = [
   {
-    id: 'projectOverview', label: '项目概述', required: true, output: 'markdown', description: '提取项目基本信息、背景目的、规模预算、时间安排、实施内容和技术特点等。',
+    id: 'projectOverview', label: '项目概述', required: false, output: 'markdown', description: '提取项目基本信息、背景目的、规模预算、时间安排、实施内容和技术特点等。',
     prompt: () => `任务：提取并总结项目概述信息。
 
 请重点关注项目名称、基本信息、背景目的、规模预算、时间安排、实施内容、技术特点和其他关键要求。
@@ -110,7 +120,7 @@ export const bidAnalysisTasks: BidAnalysisTaskSpec[] = [
 工作要求：保持信息全面准确，尽量使用招标文件中的内容；只关注与项目实施有关的内容，不提取商务信息；直接返回整理好的项目概述。`,
   },
   {
-    id: 'techRequirements', label: '技术评分要求', required: true, output: 'markdown', description: '提取技术评分项、权重分值、评分标准和招标文件中的位置。',
+    id: 'techRequirements', label: '技术评分标准', required: true, output: 'markdown', description: '提取技术评分项、权重分值、评分标准和招标文件中的位置。',
     prompt: () => `任务：提取技术评分信息，并按语义区分“技术评分项”和“技术评分要求”。
 
 重点识别“技术评分”“评标方法”“评分标准”“技术参数”“技术要求”“技术方案”“技术部分”“评审要素”相关章节，不要提取商务、价格、资质等无关条目。
@@ -139,9 +149,9 @@ export const bidAnalysisTasks: BidAnalysisTaskSpec[] = [
 
 若某一类没有内容，请保留对应标题并写“未提取到”。直接返回提取结果。`,
   },
-  { id: 'projectInfo', label: '项目信息', required: true, output: 'json', description: '项目名称、编号、类型、预算和地址。', prompt: () => jsonTask('提取项目信息', '提取项目名称、项目编号、项目类型、项目预算、项目地址。', `{"project_name":"项目名称","project_number":"项目编号","project_type":"项目类型","project_budget":"项目预算","project_address":"项目地址"}`) },
-  { id: 'partAInfo', label: '甲方信息', required: true, output: 'json', description: '招标人公司、地址、联系人和电话。', prompt: () => jsonTask('提取甲方信息', '提取公司名称、地址、联系人、联系电话。', `{"company_name":"公司名称","address":"地址","contact_person":"联系人","contact_phone":"联系电话"}`) },
-  { id: 'deliveryAndServiceRequirements', label: '交货和服务要求', required: true, output: 'json', description: '实施周期、交付范围、地点、验收、质保、售后、响应、培训和文档要求。', prompt: () => jsonTask('提取交货和服务要求', '提取实施周期/工期/交付期限、交付范围、交付/实施地点、验收要求、质保期、售后服务要求、响应时限、培训要求、资料/文档交付要求。', `{"implementation_period":"实施周期/工期/交付期限","delivery_scope":"交付范围","delivery_location":"交付/实施地点","acceptance_requirements":"验收要求","warranty_period":"质保期","after_sales_service":"售后服务要求","response_time":"响应时限","training_requirements":"培训要求","documentation_requirements":"资料/文档交付要求"}`) },
+  { id: 'projectInfo', label: '项目信息', required: false, output: 'json', description: '项目名称、编号、类型、预算和地址。', prompt: () => jsonTask('提取项目信息', '提取项目名称、项目编号、项目类型、项目预算、项目地址。', `{"project_name":"项目名称","project_number":"项目编号","project_type":"项目类型","project_budget":"项目预算","project_address":"项目地址"}`) },
+  { id: 'partAInfo', label: '甲方信息', required: false, output: 'json', description: '招标人公司、地址、联系人和电话。', prompt: () => jsonTask('提取甲方信息', '提取公司名称、地址、联系人、联系电话。', `{"company_name":"公司名称","address":"地址","contact_person":"联系人","contact_phone":"联系电话"}`) },
+  { id: 'deliveryAndServiceRequirements', label: '交货和服务要求', required: false, output: 'json', description: '实施周期、交付范围、地点、验收、质保、售后、响应、培训和文档要求。', prompt: () => jsonTask('提取交货和服务要求', '提取实施周期/工期/交付期限、交付范围、交付/实施地点、验收要求、质保期、售后服务要求、响应时限、培训要求、资料/文档交付要求。', `{"implementation_period":"实施周期/工期/交付期限","delivery_scope":"交付范围","delivery_location":"交付/实施地点","acceptance_requirements":"验收要求","warranty_period":"质保期","after_sales_service":"售后服务要求","response_time":"响应时限","training_requirements":"培训要求","documentation_requirements":"资料/文档交付要求"}`) },
   {
     id: 'procurementList', label: '采购清单', required: false, output: 'markdown', description: '采购内容、数量、规格参数、交付和验收要求。',
     prompt: () => `任务：提取招标文件、询比文件或采购文件中的采购清单/采购需求信息。
@@ -174,7 +184,7 @@ export const bidAnalysisTasks: BidAnalysisTaskSpec[] = [
   },
   { id: 'responseFormatRules', label: '标书格式规范（自动）', required: false, output: 'json', description: '从响应文件要求中提取可自动应用到 Word 的纸张、页边距、字体、字号和行距规则。', prompt: () => jsonTask('提取可执行的标书格式规范', '从招标文件中提取投标文件/技术方案的页面、字体、字号、行距、缩进、标题分页、页码和目录编号要求。只提取招标文件明确写出的规则；没有明确规定的字段填“没有提及”。', `{"paper_size":"a4/a3/a5/16k/没有提及","orientation":"portrait/landscape/没有提及","body_font":"正文中文字体或没有提及","body_size":"正文中文字号或没有提及","heading_font":"标题字体或没有提及","heading_size":"标题字号或没有提及","line_spacing_multiple":"行距倍数或没有提及","first_line_indent_chars":"首行缩进字符数或没有提及","margin_top_cm":"上边距厘米或没有提及","margin_bottom_cm":"下边距厘米或没有提及","margin_left_cm":"左边距厘米或没有提及","margin_right_cm":"右边距厘米或没有提及","heading_level1_page_break_before":"true/false/没有提及","page_number_required":"true/false/没有提及","numbering_rule":"编号规则或没有提及","evidence":["对应章节、条款或页码"]}`) },
   {
-    id: 'fixedBidDocumentFormat', label: '固定投标文件格式', required: true, output: 'json', description: '提取投标文件组成、章节顺序、附件模板、表格字段、占位符和填写说明。',
+    id: 'fixedBidDocumentFormat', label: '投标文件格式', required: true, output: 'json', description: '提取投标文件组成、章节顺序、附件模板、表格字段、占位符和填写说明。',
     prompt: () => `任务：从上传的招标文件、采购文件或询比文件中提取“固定投标文件格式/响应文件格式”。这项任务关注文件结构和模板内容，不是字体字号排版设置。
 
 适用范围：固定格式可能出现在文件任意位置，包括“投标文件格式”“响应文件格式”“附件”“投标文件组成”“技术文件格式”“商务文件格式”“报价文件格式”“承诺函”“响应表”“偏离表”等章节，也可能分散在目录、正文和附件中。不要只查找某个固定章节名称。
@@ -218,22 +228,33 @@ export const bidAnalysisTasks: BidAnalysisTaskSpec[] = [
 4. “必须提供”“应附”“须填写”通常标记 required；“如有”“如适用”标记 conditional；原文没有明确说明时标记 unknown。
 5. 固定格式内容可能跨多个页面或章节，要合并同一附件/表格，但保留每个来源依据。
 6. 没有发现固定格式时，返回空数组，并在 unresolved_items 中写“未发现明确固定投标文件格式”。
-7. 只输出 JSON，不要输出 Markdown 代码块、解释或分析过程。`,
+7. 只输出 JSON，不要输出 Markdown 代码块、解释或分析过程。
+8. 不要输出工具调用、检索路径、/files/search、search_query、api_tool_source 或 <escape> 外壳。`,
   },
   { id: 'keyInfo', label: '投标关键节点', required: false, output: 'json', description: '公告、获取文件、递交、截止和开标信息。', prompt: () => jsonTask('提取投标关键节点', '提取招标公告发布日期、招标文件获取方式、售价、获取时间、提交地点、截止时间、开标时间、开标地点和其他注意事项。', `{"bid_announcement_time":"招标公告发布日期","bid_file_get_way":"招标文件获取方式","bid_file_price":"招标文件售价","get_bid_file_time":"获取招标文件时间","bid_document_submission_location":"投标文件提交地点","bid_submission_deadline":"投标截止时间","bid_opening_time":"开标时间","bid_opening_address":"开标地点","other_notes":"其他注意事项"}`) },
   { id: 'marginInfo', label: '投标保证金', required: false, output: 'json', description: '保证金金额、方式、截止和退还条件。', prompt: () => jsonTask('提取投标保证金信息', '提取投标保证金、缴纳方式、截止日期、退还条件、不予退还情形和其他注意事项。', `{"bidding_deposit":"投标保证金","payment_method":"缴纳方式","due_date":"截止日期","refund_conditions":"退还条件","non_refundable_conditions":"不予退还的情形","other_notes":"其他注意事项"}`) },
-  { id: 'qualificationReview', label: '资格性审查', required: false, output: 'markdown', description: '投标人资格条件和资格审查要求。', prompt: () => '任务：提取招标文件中关于投标人资格性审查的信息。整理成方便阅读的 Markdown，不要使用表格；如果招标文件是表格，请转换为列表。仅输出整理结果。' },
-  { id: 'complianceCheck', label: '符合性检查', required: false, output: 'markdown', description: '文件完整性、有效性、规范和偏差处理要求。', prompt: () => '任务：总结招标文件中关于符合性检查的信息，包括文件完整性、文件有效性、文件规范、偏差处理等。整理成 Markdown，不要使用表格。仅输出整理结果。' },
+  { id: 'qualificationReview', label: '资格性审查', required: true, output: 'markdown', description: '投标人资格条件和资格审查要求。', prompt: () => '任务：提取招标文件中关于投标人资格性审查的信息。整理成方便阅读的 Markdown，不要使用表格；如果招标文件是表格，请转换为列表。仅输出整理结果。' },
+  { id: 'complianceCheck', label: '符合性审查', required: true, output: 'markdown', description: '文件完整性、有效性、规范和偏差处理要求。', prompt: () => '任务：总结招标文件中关于符合性检查的信息，包括文件完整性、文件有效性、文件规范、偏差处理等。整理成 Markdown，不要使用表格。仅输出整理结果。' },
   { id: 'openBid', label: '开标要求', required: false, output: 'json', description: '开标时间地点、参与要求、无效标和流程。', prompt: () => jsonTask('提取开标信息', '提取时间地点、参与要求、无效标认定、异议处理、开标流程。', `{"time_place":"时间地点","part_req":"参与要求","invalid_bid":"无效标认定","objection":"异议处理","bid_process":"开标流程"}`) },
   { id: 'evaluationBid', label: '评标要求', required: false, output: 'json', description: '评标委员会、评分构成、方法和原则。', prompt: () => jsonTask('提取评标信息', '提取评标委员会组成、职责、评分构成、评标方法类型、评标原则和方法细节、其他评标相关说明。', `{"committee":"评标委员会组成","duties":"评标委员会职责","scoring":"评分构成","method":"评标方法类型","principles":"评标原则和方法细节","others":"其他和评标相关的说明"}`) },
-  { id: 'businessScoring', label: '商务评分要求', required: false, output: 'markdown', description: '商务评分因素，为商务方案准备。', prompt: () => '任务：提取招标文件中的商务评分因素，为编写投标文件中的商务方案做准备。整理成 Markdown，不要使用表格。仅输出整理结果。' },
+  { id: 'businessScoring', label: '商务评分标准', required: true, output: 'markdown', description: '商务评分因素，为商务方案准备。', prompt: () => '任务：提取招标文件中的商务评分因素，为编写投标文件中的商务方案做准备。整理成 Markdown，不要使用表格。仅输出整理结果。' },
+  { id: 'priceScoring', label: '价格评分标准', required: true, output: 'markdown', description: '提取价格分构成、权重分值、计算公式和评标基准价等价格评审规则。', prompt: () => '任务：提取招标文件中的价格评分标准，包括价格分构成、权重分值、计算公式、评标基准价、偏差计算方法及其他价格评审规则。整理成方便阅读的 Markdown，不要使用表格；如果招标文件是表格，请转换为列表。如果没有提及，写“没有提及”。仅输出整理结果。' },
+  { id: 'technicalRequirements', label: '技术要求', required: true, output: 'markdown', description: '提取技术要求、技术参数、规格指标和响应要求，包含单独成册的技术要求文件。', prompt: () => '任务：提取招标文件中的技术要求，包括技术参数、规格指标、功能性能、接口标准、技术响应和偏离要求。若上下文包含多个来源文件，请把单独的技术要求、技术参数或规格文件与主招标文件中的技术要求一并整理，并注明来源文件名。整理成方便阅读的 Markdown，不要使用表格；如果招标文件是表格，请转换为列表。如果没有提及，写“没有提及”。仅输出整理结果。' },
   { id: 'discardedBids', label: '无效标与废标项', required: false, output: 'markdown', description: '投标无效、废标相关风险项。', prompt: buildInvalidBidAndRejectionItemsPrompt },
   { id: 'signingProcess', label: '合同授予与签订', required: false, output: 'json', description: '中标公示、合同签订、履约保证金和合同文本。', prompt: () => jsonTask('提取合同授予和签订流程', '提取中标公示、合同签订、履约保证金、合同文本等信息。', `{"bid_notice":"中标公示","contract_sign":"合同签订","performance_bond":"履约保证金","contract_text":"合同文本"}`) },
   { id: 'terminationCondition', label: '合同解除和终止', required: false, output: 'json', description: '违约解除、不可抗力、合同终止和争议解决。', prompt: () => jsonTask('提取合同解除和终止条件', '提取违约解除、不可抗力、合同终止、争议解决等信息。', `{"breach_termination":"违约解除","force_majeure":"不可抗力","contract_termination":"合同终止","dispute_resolution":"争议解决"}`) },
 ];
 
+
+export function applyBuiltinProductPolicy(tasks: BidAnalysisTaskSpec[] = bidAnalysisTasks): BidAnalysisTaskSpec[] {
+  return tasks.map((task) => {
+    const next = applyBidAnalysisProductPolicy(task);
+    return { ...task, label: next.label, required: next.required };
+  });
+}
+
 export function getBidAnalysisTasks(mode: 'full' | 'key', tasks: BidAnalysisTaskSpec[] = bidAnalysisTasks): BidAnalysisTaskSpec[] {
-  return mode === 'full' ? tasks : tasks.filter((task) => task.required);
+  return mode === 'full' ? tasks : tasks.filter((task) => isBidAnalysisProductRequired(task.id, true));
 }
 
 export function getBidAnalysisTaskById(taskId: string, tasks: BidAnalysisTaskSpec[] = bidAnalysisTasks): BidAnalysisTaskSpec | undefined {
@@ -245,10 +266,11 @@ export const BUILTIN_BID_ANALYSIS_TASKS = bidAnalysisTasks;
 export const BUILTIN_SYSTEM_PROMPT = stableSystemPrompt;
 
 function normalizeBidAnalysisTaskIds(taskIds: unknown, tasks: BidAnalysisTaskSpec[] = bidAnalysisTasks): string[] {
-  const requestedIds = new Set((Array.isArray(taskIds) ? taskIds : [])
-    .map((taskId) => String(taskId || '').trim())
-    .filter(Boolean));
-  return tasks.filter((task) => requestedIds.has(task.id)).map((task) => task.id);
+  const catalogIds = tasks.map((task) => task.id);
+  return expandBidAnalysisTaskIds(
+    (Array.isArray(taskIds) ? taskIds : []).map((taskId) => String(taskId || '').trim()).filter(Boolean),
+    catalogIds,
+  );
 }
 
 // 对齐桌面 normalizeBidAnalysisConfig（cjs:166-181）：必填恒在；按 mode/选择决定 full/custom/key。
@@ -345,12 +367,35 @@ async function runSingleBidAnalysisPromptTask({
   structuredContext?: string;
   logTitle?: string;
 }): Promise<string> {
-  return aiService.chat({
-    messages: buildMessages(fileContent, task, sectionHint, systemPrompt, structuredContext),
+  const messages = buildMessages(fileContent, task, sectionHint, systemPrompt, structuredContext);
+  return requestBidAnalysisChat(aiService, messages, task, logTitle || `招标解析-${task.label}`);
+}
+
+export const TOOL_CALL_RETRY_INSTRUCTION = '上一次输出不是最终结果，而是工具调用、检索路径或其它外壳。不要输出 path、/files/search、search_query、api_tool_source、<escape> 或任何工具调用。只根据已提供的上下文输出任务要求的最终结果。';
+
+export async function requestBidAnalysisChat(
+  aiService: DesktopAiService,
+  messages: Array<{ role: string; content: string }>,
+  task: Pick<BidAnalysisTaskSpec, 'output' | 'label'>,
+  logTitle: string,
+): Promise<string> {
+  const request: Record<string, unknown> = {
+    messages,
     temperature: 0.1,
     response_format: task.output === 'json' ? { type: 'json_object' } : undefined,
-    logTitle: logTitle || `招标解析-${task.label}`,
-  });
+    logTitle,
+  };
+  const content = String(await aiService.chat(request) || '');
+  if (!isToolCallShapedBidAnalysisContent(content)) return content;
+  return String(await aiService.chat({
+    ...request,
+    logTitle: `${logTitle}-纠偏`,
+    messages: [
+      ...messages,
+      { role: 'assistant', content },
+      { role: 'user', content: TOOL_CALL_RETRY_INSTRUCTION },
+    ],
+  }) || content);
 }
 
 // 对齐桌面 runBidAnalysisPromptTask（bidAnalysisTask.cjs:215-245）。
@@ -394,7 +439,7 @@ export async function runBidAnalysisPromptTask({
     }),
   })));
 
-  return mergeSegmentedAiResults({
+  const merged = await mergeSegmentedAiResults({
     aiService,
     segmentResults,
     taskPrompt: task.prompt(),
@@ -404,6 +449,17 @@ export async function runBidAnalysisPromptTask({
     taskLabel: task.label,
     logTitle: `招标解析合并-${task.label}`,
   });
+  if (!isToolCallShapedBidAnalysisContent(merged)) return merged;
+  return requestBidAnalysisChat(
+    aiService,
+    [
+      { role: 'system', content: effectiveSystemPrompt },
+      ...(sectionHint ? [{ role: 'system', content: sectionHint }] : []),
+      { role: 'user', content: `先前合并结果无效（疑似工具调用泄漏）。请按原始任务要求重新输出最终结果，不要输出工具调用或检索路径。\n\n原始任务要求：\n${task.prompt()}` },
+    ],
+    task,
+    `招标解析合并纠偏-${task.label}`,
+  );
 }
 
 // rejection-items-extraction runner 的默认 prompt：从 buildInvalidBidAndRejectionItemsPrompt 产出

@@ -193,10 +193,38 @@ export function checkExportReadiness(
   if (!incompleteIds.length) {
     return { allowed: true, reason: 'ready', generatedCount, requiredCount: required.length, incompleteIds };
   }
-  if (taskStatus === 'paused' && generatedCount > 0) {
+  if (taskStatus === 'paused') {
     return { allowed: true, reason: 'paused_partial', generatedCount, requiredCount: required.length, incompleteIds };
   }
-  return { allowed: false, reason: 'incomplete_content', generatedCount, requiredCount: required.length, incompleteIds };
+  // idle 未完成、已结束的 incomplete/error/success 都可预览或导出当前已完成内容；只在 running/pausing 或没有目录时拦截。
+  return { allowed: true, reason: 'incomplete_content', generatedCount, requiredCount: required.length, incompleteIds };
+}
+
+export const EXPORT_PARTIAL_CONTENT_NOTICE = '本次仅预览/导出已完成内容，请勿视为整份已完成。';
+
+function collectOutlineTitlesById(items: OutlineItemLike[] | null | undefined, into = new Map<string, string>()): Map<string, string> {
+  for (const item of items || []) {
+    if (item?.id) into.set(item.id, String(item.title || '').trim() || item.id);
+    if (item?.children?.length) collectOutlineTitlesById(item.children, into);
+  }
+  return into;
+}
+
+/** 预览/导出未完成稿时的可见提示，必须写明不是整份已完成。 */
+export function formatExportPartialContentWarning(
+  readiness: ExportReadiness,
+  outline?: OutlineItemLike[] | null,
+): string {
+  if (!readiness.incompleteIds.length) return '';
+  const titles = collectOutlineTitlesById(outline);
+  const labels = readiness.incompleteIds.map((id) => titles.get(id) || id);
+  const sample = labels.slice(0, 8).join('、');
+  const suffix = labels.length > 8 ? '等' : '';
+  return `正文尚未全部完成，仍有 ${readiness.incompleteIds.length} 个小节未完成（${sample}${suffix}）。${EXPORT_PARTIAL_CONTENT_NOTICE}`;
+}
+
+export function isExportPartialContentWarning(value: unknown): boolean {
+  return String(value || '').includes('请勿视为整份已完成');
 }
 
 export interface ExportWordPayload {

@@ -1,5 +1,5 @@
 import * as Dialog from '@radix-ui/react-dialog';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   createWordPreview,
   getWordPreview,
@@ -9,8 +9,8 @@ import {
   type WordPreviewEdit,
   type WordPreviewMeta,
 } from '../../../shared/api/export';
-import { buildPreviewPages } from '../utils/wordPreviewPages';
-import { unresolvedOfficialSlotsSummary } from '../utils/wordPreviewPendingSlots';
+import { buildPreviewPages, estimatePreviewChunkHeight, getVisiblePreviewRange } from '../utils/wordPreviewPages';
+import { splitExportWarnings, unresolvedOfficialSlotsSummary } from '../utils/wordPreviewPendingSlots';
 
 interface WordPreviewDialogProps {
   open: boolean;
@@ -65,6 +65,31 @@ function AutoTextarea({
   );
 }
 
+function PreviewChunk({
+  index,
+  onHeight,
+  children,
+}: {
+  index: number;
+  onHeight: (index: number, height: number) => void;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const node = ref.current;
+    if (!node || typeof ResizeObserver === 'undefined') {
+      if (node) onHeight(index, node.offsetHeight);
+      return undefined;
+    }
+    const report = () => onHeight(index, node.offsetHeight);
+    report();
+    const observer = new ResizeObserver(report);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [index, onHeight]);
+  return <div ref={ref} data-preview-chunk={index}>{children}</div>;
+}
+
 function summarizeMeta(meta: WordPreviewMeta): string {
   if (!meta.usedOfficialTemplate) return '已按当前目录汇总正文。以下为内容校对视图，实际表格合并、分页和版式以下载的 Word 为准。';
   const parts = [
@@ -81,7 +106,12 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
   const [error, setError] = useState('');
   const [staleEditedPreview, setStaleEditedPreview] = useState(false);
   const [state, setState] = useState<PreviewState | null>(null);
-  const [segment, setSegment] = useState(0);
+  const canvasRef = useRef<HTMLDivElement | null>(null);
+  const measuredHeightsRef = useRef<(number | undefined)[]>([]);
+  const heightFrameRef = useRef<number | null>(null);
+  const rangeFrameRef = useRef<number | null>(null);
+  const [heightVersion, setHeightVersion] = useState(0);
+  const [viewport, setViewport] = useState({ scrollTop: 0, height: 0 });
   const [pendingSlotsOpen, setPendingSlotsOpen] = useState(false);
   const [confirm, setConfirm] = useState<{
     title: string;
@@ -117,7 +147,9 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
       const drafts: Record<string, string> = {};
       for (const block of payload.document.blocks) drafts[block.id] = block.text;
       setState({ meta: payload.meta, document: payload.document, drafts });
-      setSegment(0);
+      measuredHeightsRef.current = [];
+      setViewport({ scrollTop: 0, height: canvasRef.current?.clientHeight || 0 });
+      if (canvasRef.current) canvasRef.current.scrollTop = 0;
     } catch (loadError) {
       setStaleEditedPreview(loadError instanceof WordPreviewConflictError && loadError.code === 'preview_stale');
       setError(loadError instanceof Error ? loadError.message : '无法生成 Word 预览');
@@ -183,6 +215,9 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
       const payload = await createWordPreview({ force: true, exportFormat });
       setStaleEditedPreview(false);
       applyPayload(payload);
+      measuredHeightsRef.current = [];
+      setViewport({ scrollTop: 0, height: canvasRef.current?.clientHeight || 0 });
+      if (canvasRef.current) canvasRef.current.scrollTop = 0;
     } catch (regenerateError) {
       if (regenerateError instanceof WordPreviewConflictError) {
         setError(regenerateError.message);
@@ -224,8 +259,60 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
   };
 
   const pages = useMemo(() => buildPreviewPages(state?.document.blocks || []), [state?.document.blocks]);
-  const currentSegment = Math.min(segment, pages.length - 1);
-  const groups = pages[currentSegment];
+  const chunkHeights = useMemo(() => pages.map((groups, index) => measuredHeightsRef.current[index] || estimatePreviewChunkHeight(groups)), [pages, heightVersion]);
+  const visibleRange = useMemo(() => getVisiblePreviewRange({
+    chunkHeights,
+    scrollTop: viewport.scrollTop,
+    viewportHeight: viewport.height,
+  }), [chunkHeights, viewport.height, viewport.scrollTop]);
+
+  const visibleStartRef = useRef(0);
+  visibleStartRef.current = visibleRange.start;
+
+  const setChunkHeight = useCallback((index: number, height: number) => {
+    if (!(height > 0)) return;
+    const previous = measuredHeightsRef.current[index];
+    if (previous != null && Math.abs(previous - height) < 1) return;
+    const delta = height - (previous || estimatePreviewChunkHeight(pages[index] || []));
+    measuredHeightsRef.current[index] = height;
+    const canvas = canvasRef.current;
+    if (canvas && delta && index < visibleStartRef.current) {
+      canvas.scrollTop += delta;
+    }
+    if (heightFrameRef.current != null) return;
+    heightFrameRef.current = window.requestAnimationFrame(() => {
+      heightFrameRef.current = null;
+      setHeightVersion((value) => value + 1);
+      if (canvasRef.current) {
+        setViewport({ scrollTop: canvasRef.current.scrollTop, height: canvasRef.current.clientHeight });
+      }
+    });
+  }, [pages]);
+
+  const syncViewport = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const next = { scrollTop: canvas.scrollTop, height: canvas.clientHeight };
+    setViewport((prev) => (Math.abs(prev.scrollTop - next.scrollTop) < 1 && Math.abs(prev.height - next.height) < 1 ? prev : next));
+  }, []);
+
+  const handleCanvasScroll = useCallback(() => {
+    if (rangeFrameRef.current != null) return;
+    rangeFrameRef.current = window.requestAnimationFrame(() => {
+      rangeFrameRef.current = null;
+      syncViewport();
+    });
+  }, [syncViewport]);
+
+  const hasDocument = Boolean(state);
+  useEffect(() => {
+    syncViewport();
+    const canvas = canvasRef.current;
+    if (!canvas || typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(() => syncViewport());
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [syncViewport, open, loading, hasDocument]);
   const blankCount = state?.document.blocks.filter((block) => {
     const text = state.drafts[block.id] ?? block.text;
     return block.editable && !String(text || '').replace(/\s+/g, '');
@@ -277,12 +364,25 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
                     </ul>
                   </details>
                 )}
-                {state.meta.warnings.length > 0 && (
-                  <div className="export-warning-list">
-                    {state.meta.warnings.slice(0, 4).map((warning) => <small key={warning}>{warning}</small>)}
-                    {state.meta.warnings.length > 4 && <small>还有 {state.meta.warnings.length - 4} 条提示，请在预览中逐项核对。</small>}
-                  </div>
-                )}
+                {state.meta.warnings.length > 0 && (() => {
+                  const { incompleteWarnings, otherWarnings } = splitExportWarnings(state.meta.warnings);
+                  return (
+                    <>
+                      {incompleteWarnings.map((warning) => (
+                        <div key={warning} className="word-preview-incomplete-banner" role="status">
+                          <strong>未完成稿</strong>
+                          <p>{warning}</p>
+                        </div>
+                      ))}
+                      {otherWarnings.length > 0 && (
+                        <div className="export-warning-list">
+                          {otherWarnings.slice(0, 4).map((warning) => <small key={warning}>{warning}</small>)}
+                          {otherWarnings.length > 4 && <small>还有 {otherWarnings.length - 4} 条提示，请在预览中逐项核对。</small>}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             ) : null}
 
@@ -299,7 +399,7 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
               </div>
             ) : null}
 
-            <div className="word-preview-canvas" aria-label="Word 内容预览">
+            <div className="word-preview-canvas" ref={canvasRef} onScroll={handleCanvasScroll} aria-label="Word 内容预览">
               {loading && <div className="export-template-select-empty"><strong>正在生成预览</strong><span>正在汇总当前目录、正文和可用模板。</span></div>}
               {!loading && error && !state && (
                 <div className="export-template-select-empty">
@@ -310,7 +410,13 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
                 </div>
               )}
               {!loading && state && (
-                <div className="word-preview-page">
+                <div className="word-preview-document">
+                  {visibleRange.offsetBefore > 0 ? <div className="word-preview-spacer" style={{ height: visibleRange.offsetBefore }} aria-hidden="true" /> : null}
+                  <div className="word-preview-page">
+                  {pages.slice(Math.max(0, visibleRange.start), visibleRange.end + 1).map((groups, offset) => {
+                    const chunkIndex = visibleRange.start + offset;
+                    return (
+                      <PreviewChunk key={chunkIndex} index={chunkIndex} onHeight={setChunkHeight}>
                   {groups.map((group, index) => {
                     if (group.type === 'paragraph') {
                       const block = group.block;
@@ -360,6 +466,11 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
                       </table>
                     );
                   })}
+                      </PreviewChunk>
+                    );
+                  })}
+                  </div>
+                  {visibleRange.offsetAfter > 0 ? <div className="word-preview-spacer" style={{ height: visibleRange.offsetAfter }} aria-hidden="true" /> : null}
                 </div>
               )}
               {!loading && error && state ? <p className="word-preview-error">{error}</p> : null}
@@ -367,11 +478,6 @@ export default function WordPreviewDialog({ open, onOpenChange, onExport, export
 
             <div className="content-regenerate-actions export-template-select-actions">
               <button type="button" className="secondary-action" onClick={() => { void handleRegenerate(); }} disabled={loading || saving || exporting}>重新生成预览</button>
-              {state && pages.length > 1 && <nav className="word-preview-segments" aria-label="预览内容分段">
-                <button type="button" disabled={currentSegment === 0 || loading} onClick={() => setSegment(currentSegment - 1)}>上一段</button>
-                <span>内容分段 {currentSegment + 1}/{pages.length}（非 Word 页码）</span>
-                <button type="button" disabled={currentSegment === pages.length - 1 || loading} onClick={() => setSegment(currentSegment + 1)}>下一段</button>
-              </nav>}
               <div className="word-preview-actions-right">
                 <button type="button" className="secondary-action" onClick={() => { void handleSave(); }} disabled={!state || !dirty || loading || saving || exporting}>{saving ? '保存中...' : '保存'}</button>
                 <button type="button" className="primary-action" onClick={() => { void handleExport(); }} disabled={!state || loading || saving || exporting}>{exporting ? '导出中...' : '导出 Word'}</button>

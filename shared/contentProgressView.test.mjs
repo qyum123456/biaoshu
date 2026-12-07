@@ -46,7 +46,7 @@ test('空闲时按已完成小节展示，条宽与数字同一口径', () => {
     visibleTotal: 21,
   });
   assert.equal(empty.mode, 'idle');
-  assert.equal(empty.label, '已完成');
+  assert.equal(empty.label, '未开始');
   assert.equal(empty.count, '0/21');
   assert.equal(empty.percent, 0);
 
@@ -56,9 +56,22 @@ test('空闲时按已完成小节展示，条宽与数字同一口径', () => {
     visibleTotal: 21,
     totalWords: 320,
   });
+  assert.equal(partial.label, '未完成');
   assert.equal(partial.count, '1/21');
   assert.equal(partial.percent, Math.round((1 / 21) * 100));
-  assert.match(partial.description, /已完成 1\/21 个小节，正文 320 字/);
+  assert.match(partial.description, /未完成 1\/21 个小节，正文 320 字/);
+  assert.match(partial.description, /后面章节可能尚未开始/);
+
+  const stopped = resolveContentProgressView({
+    active: false,
+    incomplete: true,
+    completedVisible: 8,
+    visibleTotal: 33,
+    totalWords: 4053,
+  });
+  assert.equal(stopped.label, '未完成');
+  assert.equal(stopped.count, '8/33');
+  assert.match(stopped.description, /未完成 8\/33 个小节/);
 
   const full = resolveContentProgressView({
     active: false,

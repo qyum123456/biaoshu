@@ -5,7 +5,7 @@ import type { FastifyInstance, FastifyPluginOptions, FastifyRequest, FastifyRepl
 import { createHash } from 'node:crypto';
 import { getProjectId } from '../auth/middleware';
 import { exportWordToBuffer } from '../export/service';
-import { checkExportReadiness, type ExportWordPayload } from '../export/format';
+import { checkExportReadiness, formatExportPartialContentWarning, type ExportWordPayload } from '../export/format';
 import { eventBus } from '../events/bus';
 import { normalizeSubjectReplacements } from '../tasks/utils/subjectReplacement';
 import { BidDocumentRepository } from '../bid-document/repository';
@@ -16,6 +16,7 @@ import { loadSavedInstructionalFills } from '../bid-document/instructionalSlotPr
 import { registerInstructionalSlotRoutes } from './instructional-slots';
 import { createTechnicalPlanStore } from '../technical-plan/store';
 import { parseMarkdownBlocks } from '../document/parsedBlocks';
+import { isOfficialFormatTemplateCandidate } from '../document/tenderSourceClassification';
 import { collectContentGenerationLeaves } from '../../../shared/outlineContract.mjs';
 import { mergeOutlineWithSectionContent, outlineTitleHasBody, resolveGeneratedAllowedTitles } from '../export/outlineContent';
 import { buildSectionDiagnosticBundle, chooseOfficialTypographyPalette, collectLeafSections, compileDiagnosticSectionWord, findLeafSection, officialTemplateSourceCandidates, rawSectionMarkdownBytes, sectionExportBasename } from '../export/sectionDiagnostic';
@@ -400,9 +401,13 @@ export async function exportRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
     if (!readiness.allowed) {
       const message = readiness.reason === 'generation_in_progress'
         ? '正文生成仍在进行中，请等待任务结束后再导出。'
-        : `仍有 ${readiness.incompleteIds.length} 个正文小节未生成成功，请先完成正文生成后再导出。`;
+        : readiness.reason === 'no_outline'
+          ? '请先生成目录后再预览或导出。'
+          : '当前无法预览或导出。';
       return { ok: false, status: 409, error: message, code: readiness.reason, warnings: [], incompleteSectionIds: readiness.incompleteIds };
     }
+    const partialWarning = formatExportPartialContentWarning(readiness, exportOutline as ExportWordPayload['outline']);
+    if (partialWarning) formatWarnings.unshift(partialWarning);
 
     let projectCode: string | undefined;
     let projectName: string | undefined = body?.project_name;
@@ -581,6 +586,21 @@ export async function exportRoutes(app: FastifyInstance, _opts: FastifyPluginOpt
           const bytes = await technicalPlanStore.readTenderSourceDocx(Number(projectId), candidate.sourceId);
           if (!bytes) continue;
           readableSourceCount += 1;
+          const sourceMeta = sourceFiles.find((file) => String(file.id || file.sourceId || '') === candidate.sourceId)
+            || (legacyTender && candidate.sourceId === 'tender-legacy-01' ? legacyTender : undefined);
+          let sourceMarkdown = '';
+          try {
+            sourceMarkdown = await technicalPlanStore.readTenderSourceMarkdown(Number(projectId), candidate.sourceId);
+          } catch {
+            sourceMarkdown = '';
+          }
+          if (!isOfficialFormatTemplateCandidate({
+            fileName: candidate.fileName,
+            markdown: sourceMarkdown,
+            role: String((sourceMeta as { role?: string } | undefined)?.role || ''),
+          })) {
+            continue;
+          }
           const inspection = inspectDocxTemplate(bytes);
           const matches = inspection.anchors.filter(anchor => anchor.kind === 'paragraph'
             && formatScopeCandidates.some(format => formatHeadingTitlesEquivalent(format.heading, anchor.text)));

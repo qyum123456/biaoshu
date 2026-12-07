@@ -6,8 +6,11 @@ import {
   computeGenerationWordTarget,
   createInitialSections,
   normalizeOutlineWordControlSnapshot,
+  resolveContentGenerationWordControl,
   stripRepeatedChapterTitle,
   buildContentExpansionMessages,
+  formatBidAnalysisFactsForPrompt,
+  formatBidAnalysisFillEvidence,
 } from './contentGenerationHelpers';
 
 test('counts fixed-format fill nodes as generation targets but excludes protected structure nodes', () => {
@@ -117,4 +120,72 @@ test('正文提示词将招标要求与企业素材分开标注', () => {
   assert.doesNotMatch(requirement, /驻场服务/);
   assert.match(company, /驻场服务/);
   assert.doesNotMatch(company, /30 分钟/);
+});
+
+test('正文字数设置优先于旧目录快照，全 0 也不回退快照', () => {
+  const snapshot = { minWords: 30000, maxWords: 40000, wordsPerSection: 2500, forceSectionWords: true };
+  const fromOptions = resolveContentGenerationWordControl({
+    generationOptions: { minWordsWan: 2, maxWordsWan: 3, wordsPerSectionWan: 0.2, forceSectionWords: false },
+    outlineWordControlSnapshot: snapshot,
+  });
+  assert.equal(fromOptions.minimumWords, 20000);
+  assert.equal(fromOptions.maximumWords, 30000);
+  assert.equal(fromOptions.sectionWords, 2000);
+  assert.equal(fromOptions.strictSectionWords, false);
+
+  const disabled = resolveContentGenerationWordControl({
+    generationOptions: { minWordsWan: 0, maxWordsWan: 0, wordsPerSectionWan: 0, forceSectionWords: false },
+    outlineWordControlSnapshot: snapshot,
+  });
+  assert.equal(disabled.enabled, false);
+  assert.equal(disabled.minimumWords, 0);
+  assert.equal(disabled.maximumWords, 0);
+  assert.equal(disabled.sectionWords, 0);
+
+  const fallback = resolveContentGenerationWordControl({
+    generationOptions: { tableRequirement: 'heavy' },
+    storedContentGenerationOptions: { enableConsistencyAudit: false },
+    outlineWordControlSnapshot: snapshot,
+  });
+  assert.equal(fallback.minimumWords, 30000);
+  assert.equal(fallback.maximumWords, 40000);
+  assert.equal(fallback.sectionWords, 2500);
+  assert.equal(fallback.strictSectionWords, true);
+});
+
+test('单节重新生成不套用全文字数控制', () => {
+  const wordControl = resolveContentGenerationWordControl({
+    generationOptions: { minWordsWan: 2, maxWordsWan: 3, wordsPerSectionWan: 0.2, forceSectionWords: true },
+    disableWordControl: true,
+  });
+  assert.equal(wordControl.enabled, false);
+  assert.equal(wordControl.minimumWords, 0);
+  assert.equal(wordControl.sectionWords, 0);
+  assert.equal(wordControl.strictSectionWords, false);
+});
+
+test('填空依据包含项目概述、代理机构、评分和资格审查，不只用窄版关键事实', () => {
+  const storedPlan = {
+    bidAnalysisTasks: {
+      projectInfo: { status: 'success', content: '项目信息已抽出。' },
+      partAInfo: { status: 'success', content: '甲方信息已抽出。' },
+      deliveryAndServiceRequirements: { status: 'success', content: '交货要求已抽出。' },
+      projectOverview: { status: 'success', content: '项目名称与编号已抽出。' },
+      agentInfo: { status: 'success', content: '代理机构信息已抽出。' },
+      businessScoring: { status: 'success', content: '商务评分标准已抽出。' },
+      qualificationReview: { status: 'success', content: '资格性和符合性审查已抽出。' },
+      fixedBidDocumentFormat: { status: 'success', content: '整份格式原文不应进入填空依据。' },
+    },
+  };
+  const narrow = formatBidAnalysisFactsForPrompt(storedPlan);
+  const fill = formatBidAnalysisFillEvidence(storedPlan);
+  assert.match(narrow, /项目信息已抽出/);
+  assert.doesNotMatch(narrow, /商务评分标准已抽出/);
+  assert.doesNotMatch(narrow, /资格性和符合性审查已抽出/);
+  assert.match(fill, /项目名称与编号已抽出/);
+  assert.match(fill, /代理机构信息已抽出/);
+  assert.match(fill, /甲方信息已抽出/);
+  assert.match(fill, /商务评分标准已抽出/);
+  assert.match(fill, /资格性和符合性审查已抽出/);
+  assert.doesNotMatch(fill, /整份格式原文不应进入填空依据/);
 });

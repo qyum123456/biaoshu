@@ -20,10 +20,18 @@ const documentLabels = {
 function DocumentFilePill({ file }: { file: TechnicalPlanTenderFile | TechnicalPlanOriginalPlanFile }) {
   return (
     <div className="technical-document-file-pill">
-      <div className="technical-document-file-icon">MD</div>
+      <div className="technical-document-file-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" focusable="false">
+          <path
+            fill="currentColor"
+            fillRule="evenodd"
+            d="M7 3.25h6.2L18.75 8.8V19A1.75 1.75 0 0 1 17 20.75H7A1.75 1.75 0 0 1 5.25 19V5A1.75 1.75 0 0 1 7 3.25Zm5.7 1.6v4.35h4.35L12.7 4.85Z"
+          />
+        </svg>
+      </div>
       <div className="technical-document-file-info">
         <strong>{file.fileName}</strong>
-        <span>{[file.parserLabel, `${file.markdownChars} 字`].filter(Boolean).join(' · ')}</span>
+        <span>{`${file.markdownChars} 字`}</span>
       </div>
     </div>
   );
@@ -82,11 +90,7 @@ function DocumentAnalysisPage({
 
   const parseStage = !parseStartedAt
     ? '等待选择文件'
-    : parseElapsedSeconds < 3
-    ? '文件已选择，正在上传到服务器'
-    : parseElapsedSeconds < 12
-      ? `正在使用${configuredParserLabel}提取文本和表格`
-      : '正在整理 Markdown 并保存解析结果';
+    : `正在使用${configuredParserLabel}提取文本和表格，并保存解析结果`;
   const parseFilesText = pendingFileNames.length ? pendingFileNames.join('、') : '等待选择文件';
 
   useEffect(() => {
@@ -342,8 +346,12 @@ function DocumentAnalysisPage({
                 <div className="technical-document-parse-progress" role="status" aria-live="polite">
                   <span className="technical-document-parse-spinner" aria-hidden="true" />
                   <div>
-                    <strong>{parseStage}</strong>
-                    <span>{parseFilesText} · 已耗时 {parseElapsedSeconds} 秒</span>
+                    <strong>{busy === 'rebuild' ? '正在补建索引' : '正在上传并解析'}</strong>
+                    {parseStartedAt ? (
+                      <span>{parseFilesText} · 已耗时 {parseElapsedSeconds} 秒</span>
+                    ) : pendingFileNames.length ? (
+                      <span>{parseFilesText}</span>
+                    ) : null}
                   </div>
                 </div>
               ) : tenderFile ? (
@@ -351,13 +359,13 @@ function DocumentAnalysisPage({
               ) : (
                 <div className="technical-document-empty-upload">
                   <strong>等待招标文件</strong>
-                  <span>用于解析项目概况、技术要求、评分项和后续正文约束。</span>
+                  <span>用于解析项目概况、技术要求、评分项和后续正文约束。可一次选择多个文件；若技术要求是单独文件，请与主招标文件一起选中上传，解析时会纳入「技术要求」。单独的技术要求文件不会覆盖主招标文件的投标文件格式套版。</span>
                 </div>
               )}
             </div>
             <div className="technical-document-upload-actions">
-              <button type="button" className="primary-action" onClick={() => void importTenderDocument()} disabled={isBusy}>
-                {busy === 'tender' ? '解析中...' : tenderFile ? '替换' : '上传'}
+              <button type="button" className="primary-action" onClick={() => void importTenderDocument()} disabled={isBusy} title="可一次选择多个文件，主招标文件与单独的技术要求文件请一起选中">
+                {busy === 'tender' ? '上传中...' : tenderFile ? '替换' : '上传'}
               </button>
               {tenderFile ? (
                 <button type="button" className="secondary-action" onClick={() => void rebuildTenderArtifacts()} disabled={isBusy} title="补建索引，保留已有目录和正文">

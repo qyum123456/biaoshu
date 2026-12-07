@@ -1,6 +1,25 @@
-import { isExpandableSection, isFillOnlySection, isProseWriteSection, isTemplateFillNode, isWholeForm, markHiddenDuplicatesAsMirrors } from '../../../../shared/outlineContract.mjs';
+import { inferSectionType, isExpandableSection, isFillOnlySection, isOfficialCrossReferenceOnly, isOfficialFixedTableBodyComplete, isProseWriteSection, isTemplateFillNode, isWholeForm, markHiddenDuplicatesAsMirrors } from '../../../../shared/outlineContract.mjs';
 import { displaySectionTitle } from '../../../../shared/contentProgressView.mjs';
 import { fillSourceForm, sourceFormSlots, sourceFormMessages, normalizeFormFills, validateFormFills } from '../../technical-plan/sourceForm';
+import {
+  OFFICIAL_SECTION_FILLS_FILE,
+  SECTION_EXPLANATION_FILE,
+  applyOfficialSkeletonFills,
+  buildOfficialSectionFillFiles,
+  buildOfficialSectionFillPrompt,
+  buildOfficialSectionSkeleton,
+  buildSectionExplanationPrompt,
+  composeOfficialSectionContent,
+  leftoverAgentEligibleAnchorIds,
+  hasFillableOfficialSkeleton,
+  matchOfficialFormSlotsToSection,
+  needsSeparateExplanation,
+  officialSectionFillMessages,
+  normalizeOfficialFills,
+  renderOfficialFormatExcerpt,
+  renderOfficialSkeletonMarkdown,
+  validateOfficialFills,
+} from '../utils/officialSectionFill';
 // L4 runner: content-generation（技术方案正文生成）编排入口。
 // 移植自 client/electron/services/contentGenerationTask.cjs:2946-6515（runContentGenerationTask）。
 //
@@ -25,7 +44,7 @@ import { getLiveAgentAiConfig } from '../../config/store';
 import { detectFormatScopeCandidates } from '../../bid-document/docxCompiler';
 import { collectOfficialSlots } from '../../bid-document/instructionalSlots';
 import { runInstructionalSlotsWithPiAgent } from '../../bid-document/instructionalSlotAgent';
-import { buildInstructionalSlotContext, fillInstructionalSlotsForGeneratedContent, resolveTenderFormatSource } from '../../bid-document/instructionalSlotProjectService';
+import { buildInstructionalSlotContext, fillInstructionalSlotsForGeneratedContent, loadSavedInstructionalArtifact, persistInstructionalSlotFillResult, resolveTenderFormatSource } from '../../bid-document/instructionalSlotProjectService';
 import { createLegacyInstructionalSlotRunner } from '../../bid-document/legacyInstructionalSlotRunner';
 import { composeKnowledgeMaterials } from '../utils/contentKnowledgeReference';
 import { extractFormatSectionMarkdown, listProjectTenderDocumentIds, loadProjectTenderKnowledgeMaterials, subtractTenderKnowledgeReferences } from '../../knowledge-base/tenderProjectKnowledge';
@@ -48,10 +67,11 @@ import {
 import {
   deriveSectionFillRequirements,
   renderSectionEvidenceMarkdown,
+  renderSectionRequirementMarkdown,
   retrieveSectionEvidenceAsync,
 } from '../utils/contentGenerationRetrieval';
 import { requirementsForSection, type TenderRequirementItem, type TenderStructuredExtract } from '../utils/tenderStructuredExtract';
-import { canEnterBodyExpansion, classifyBodyTargets, listIncompleteBodySections, nextContentPhaseAfterFillWithoutWriteWork, stagesToRun, shouldRunTableCleanup } from '../utils/bodyGenerationPhases';
+import { areFillOnlySectionsComplete, canEnterBodyExpansion, canProceedToNextOutlineChapter, classifyBodyTargets, COMPILER_DEFERRED_OFFICIAL_REASON, groupBodyTargetsByOutlineChapter, hasReusableOfficialSectionBody, isGeneratedSectionComplete, containsInternalOfficialLocationLabel, isOfficialSectionDeferredToCompiler, isUnfilledOfficialPlaceholder, isVisibleOfficialFillStillIncomplete, listIncompleteBodySections, listIncompleteFillSections, nextContentPhaseAfterFillWithoutWriteWork, resolveContentGenerationFinalStatus, shouldRunPostGenerationCheck, stagesToRun, shouldRunTableCleanup } from '../utils/bodyGenerationPhases';
 import { filterSelectedKnowledgeItems } from '../utils/outlineGenerationHelpers';
 import {
   isAiQueueScopePausedError,
@@ -75,11 +95,13 @@ import {
   formatGlobalFactsForPrompt,
   formatGlobalFactTitlesForPrompt,
   formatBidAnalysisFactsForPrompt,
+  formatBidAnalysisFillEvidence,
   splitOriginalPlanSegments,
   normalizeTableRequirement,
   normalizeConsistencyRepairMode,
   normalizeOriginalPlanCoverageRepairMode,
   normalizeOutlineWordControlSnapshot,
+  resolveContentGenerationWordControl,
   computeGenerationWordTarget,
   normalizeContentConcurrency,
   isDeveloperModeEnabled,
@@ -159,6 +181,12 @@ import {
 import { applySubjectReplacement, normalizeSubjectReplacements } from '../utils/subjectReplacement';
 import { sanitizeUngroundedExampleIdentities } from '../utils/ungroundedExampleSanitize';
 import { buildRetrievedFillContext } from '../utils/contentFillRetrieval';
+import {
+  createSectionRetrievalCache,
+  resolveContentFillCurrentTitle,
+  selectRetrievalPrefetchTargets,
+  shouldMarkContentSectionRunning,
+} from '../utils/contentGenerationPrefetch';
 import { buildSectionKnowledgeReferenceAsync, collectTenderRequirementParts, resolveReferenceDocumentIds, resolveReferenceItemIds, restrictKnowledgeContentMap } from '../utils/contentKnowledgeReference';
 import { attachRetrievedKnowledgeImagesToSection } from '../utils/knowledgeImageAttach';
 import { retrieveSharedSectionKnowledge } from '../utils/sectionKnowledgeRetrieval';
@@ -402,6 +430,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
   let officialSlots: any[] = [];
   let officialFormatSource: Buffer | undefined;
   let officialFormatHeadings: any[] = [];
+  const officialSlotLogs: string[] = [];
   const buildTenderContext = (item: any, parents: any[] = []): string => {
     const knowledgeContents = [
       ...((knowledgeItems || []).map((entry: any) => ({
@@ -480,15 +509,25 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
         officialFormatSource = resolved.sourceFile;
         officialFormatHeadings = resolved.formatHeadings || [];
         officialSlots = collectOfficialSlots(resolved.sourceFile, resolved.formatHeadings).slots;
+        officialSlotLogs.push(
+          officialSlots.length
+            ? `已从招标原稿收集 ${officialSlots.length} 个官方表空位。`
+            : '已解析招标原稿「投标文件格式」，但未收集到官方表空位。',
+        );
+      } else {
+        officialSlotLogs.push('未找到可用的招标原稿 Word，或其中没有可识别的「投标文件格式」章节，官方表填空将没有表骨架。');
       }
-    } catch {
+    } catch (error: any) {
       officialSlots = [];
+      officialFormatSource = undefined;
+      officialFormatHeadings = [];
+      officialSlotLogs.push(`收集官方表空位失败：${error?.message || error || '未知错误'}。官方表填空将没有表骨架。`);
     }
 
   const fullRegenerate = regenerate && !targetItemId;
   if (fullRegenerate) {
+    // 重新生成正文只重做需要重做的小节，不能先清空全部已有正文。
     workspaceStore.clearMermaidCache?.();
-    outlineData = { ...outlineData, outline: clearOutlineContent(outlineData.outline) };
   }
   const fillFixedFormatNodes = true;
   if (Array.isArray(outlineData.outline)) {
@@ -509,10 +548,15 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
   const developerModeEnabled = isDeveloperModeEnabled(aiService);
   const tableRequirement = normalizeTableRequirement(generationOptions.tableRequirement ?? generationOptions.table_requirement);
   let maxTables = maxTablesForRequirement(tableRequirement, leaves.length);
-  const outlineWordControl = normalizeOutlineWordControlSnapshot((storedPlan as Record<string, unknown>).outlineWordControlSnapshot);
-  const wordControl: OutlineWordControlSnapshot = targetItemId
-    ? normalizeOutlineWordControlSnapshot(undefined)
-    : outlineWordControl;
+  const storedPlanRecord = storedPlan as Record<string, unknown>;
+  const wordControl: OutlineWordControlSnapshot = resolveContentGenerationWordControl({
+    generationOptions,
+    storedContentGenerationOptions: storedPlanRecord.contentGenerationOptions,
+    outlineWordControlSnapshot: storedPlanRecord.outlineWordControlSnapshot,
+    outlineWordControlOptions: storedPlanRecord.outlineWordControlOptions,
+    outlineData: storedPlanRecord.outlineData as { word_control_snapshot?: unknown; word_control_options?: unknown } | null,
+    disableWordControl: Boolean(targetItemId),
+  });
   const hasLongFormTargets = expandableLeafCount > 0;
   const minimumWords = hasLongFormTargets ? wordControl.minimumWords : 0;
   const maximumWords = wordControl.maximumWords;
@@ -605,19 +649,19 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     regenerate_requirement: regenerateRequirement,
   });
   const contentPlans = new Map<string, any>();
-  let storedContentPlans = pruneContentGenerationPlans(fullRegenerate ? {} : storedPlan.contentGenerationPlans, leaves);
+  let storedContentPlans = pruneContentGenerationPlans(storedPlan.contentGenerationPlans, leaves);
   let knowledgeItems: any[] = [];
   let allowedKnowledgeItemIds = new Set<string>();
   let knowledgeContentMap = new Map<string, { content: string }>();
-  let sections = createInitialSections(leaves, fullRegenerate ? {} : storedPlan.contentGenerationSections);
+  let sections = createInitialSections(leaves, storedPlan.contentGenerationSections);
   const touchedItemIds = new Set<string>(contentRuntime.touched_item_ids);
   let tasksToRun = leaves.filter(({ item }: any) => {
     const section = sections[item.id];
-    const content = section?.content || '';
     const originalState = getOriginalMaterialRuntimeState(item);
-    // 只有明确持久化为 success 的 section 才能复用；目录节点自带的
-    // content 可能是导入占位文本，不能让它跳过正文生成。
-    return regenerate || section?.status !== 'success' || !String(content).trim() || originalState.needsOptimization || originalState.needsRestoreRepair;
+    // 只有明确持久化为 success 且确有实质正文的 section 才能复用。
+    // 「待补充」和未填的官方固定表即使曾被标为 success，也必须重新填写。
+    // 目录节点自带的 content 可能是导入占位文本，不能让它跳过正文生成。
+    return !isGeneratedSectionComplete(section, item) || originalState.needsOptimization || originalState.needsRestoreRepair;
   });
   if (targetItemId) {
     const targetSection = sections[targetItemId];
@@ -688,6 +732,9 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
   if (targetItemId) {
     logs = [`准备重新生成正文小节：${targetItemId}。`];
   }
+  if (officialSlotLogs.length) {
+    logs = [...logs, ...officialSlotLogs];
+  }
   logs = [...logs, `文本模型并发上限：${contentConcurrency}。`];
   logs = [...logs, tableRequirement === 'heavy'
     ? '表格需求：大量，保持现有表格编排逻辑。'
@@ -695,7 +742,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       ? '表格需求：不要，本次正文编排不会安排表格。'
       : `表格需求：${TABLE_REQUIREMENT_LABELS[tableRequirement]}，全文最多 ${maxTables} 个表格，本轮最多新增 ${runLimits.maxTablesForRun} 个。`];
   if (wordControl.enabled) {
-    logs = [...logs, `目录字数配置已生效：最少 ${minimumWords || '不限制'} 字，最多 ${maximumWords || '不限制'} 字，每小节 ${wordControl.sectionWords || '不控制'} 字${wordControl.strictSectionWords ? '（强控）' : ''}。`];
+    logs = [...logs, `正文字数配置已生效：最少 ${minimumWords || '不限制'} 字，最多 ${maximumWords || '不限制'} 字，每小节 ${wordControl.sectionWords || '不控制'} 字${wordControl.strictSectionWords ? '（强控）' : ''}。`];
   }
   if (minimumWords > 0) {
     logs = [...logs, '最低字数来自 STEP03 目录配置；现有小节全部生成成功后，只通过扩写现有小节补足。'];
@@ -975,6 +1022,13 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
 
   async function runQueuedContentAgentTask(options: any): Promise<{ agentResult: any; outputContent: string }> {
     return contentAgentQueue.run(async () => {
+      const headTitle = String(options.sectionTitle || runCurrentTitle || '').trim();
+      if (headTitle) {
+        piQueueHeadTitle = headTitle;
+        runCurrentTitle = headTitle;
+        syncRunStats();
+      }
+      try {
       const started = Date.now();
       const timeout = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 30 * 60 * 1000;
       for (;;) {
@@ -991,6 +1045,9 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
           await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
           await sleepForAgentRetry(1000);
         }
+      }
+      } finally {
+        if (piQueueHeadTitle === headTitle) piQueueHeadTitle = '';
       }
     });
   }
@@ -1062,8 +1119,11 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
   let runCompleted = 0;
   let runStarted = 0;
   let runCurrentTitle = '';
+  let piQueueHeadTitle = '';
   const runStartedIds = new Set<string>();
   const runCompletedIds = new Set<string>();
+  const runInFlightTitles = new Map<string, string>();
+  const sectionRetrievalCache = createSectionRetrievalCache<any>();
 
   function syncRunStats(options: { paused?: boolean } = {}): void {
     contentStats.run_total = runTotal;
@@ -1075,6 +1135,18 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     contentStats.run_current_title = runCurrentTitle;
   }
 
+  function refreshRunCurrentTitle(): void {
+    const nextTitle = resolveContentFillCurrentTitle({
+      piHeadTitle: piQueueHeadTitle,
+      inFlightTitles: runInFlightTitles,
+    });
+    if (nextTitle) {
+      runCurrentTitle = nextTitle;
+      return;
+    }
+    // 没有仍在处理的小节时，保留最后完成的标题，避免进度条空白。
+  }
+
   function beginRunTargets(targets: any[]): void {
     runTotal = Array.isArray(targets) ? targets.length : 0;
     runCompleted = 0;
@@ -1082,12 +1154,14 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     runCurrentTitle = '';
     runStartedIds.clear();
     runCompletedIds.clear();
+    runInFlightTitles.clear();
     syncRunStats();
   }
 
   function markRunSectionStart(item: any, parents: any[] = []): void {
     const itemId = String(item?.id || '');
     runCurrentTitle = displaySectionTitle(item, parents);
+    if (itemId) runInFlightTitles.set(itemId, runCurrentTitle);
     if (itemId && !runStartedIds.has(itemId)) {
       runStartedIds.add(itemId);
       runStarted += 1;
@@ -1097,6 +1171,8 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
 
   function markRunSectionDone(item?: any): void {
     const itemId = String(item?.id || '');
+    if (itemId) runInFlightTitles.delete(itemId);
+    refreshRunCurrentTitle();
     if (itemId && runCompletedIds.has(itemId)) {
       syncRunStats();
       return;
@@ -1660,7 +1736,9 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
   if (!tasksToRun.length) {
     logs = [...logs, retryContentCorrection
       ? '正文已全部生成，将直接重试内容矫正和后续处理。'
-      : '正文已全部生成，将检查最低字数要求。'];
+      : (fullRegenerate
+        ? '已有可复用正文已保留；没有需要重新生成的小节（待补充、含内部标签、失败或未完成），已跳过内容矫正。如需检查与一致性修复，请使用内容矫正入口。'
+        : '正文已全部生成，将检查最低字数要求。')];
   }
 
   async function restoreOriginalMaterialsIfNeeded(targets: any[]): Promise<void> {
@@ -1851,6 +1929,89 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     rememberTouchedItem(item.id);
   }
 
+
+  async function loadSectionRetrieval(context: any): Promise<any> {
+    const { item } = context;
+    const contentPlan = getContentPlanForItem(item.id);
+    const sharedKnowledge = await retrieveSharedSectionKnowledge({
+      chapter: item,
+      parents: context.parentChapters,
+      plannedItemIds: contentPlan.knowledge?.item_ids,
+      knowledgeItems,
+      knowledgeContentMap,
+      prisma: ctx.prisma,
+    });
+    const knowledgeReference = await buildSectionKnowledgeReferenceAsync({
+      chapter: item,
+      parents: context.parentChapters,
+      plannedItemIds: contentPlan.knowledge?.item_ids,
+      knowledgeItems,
+      knowledgeContentMap,
+      tenderMarkdown,
+      tenderFormatMarkdown,
+      tenderKnowledgeMaterials: tenderKnowledge.materials,
+      generatedMaterials: (leaves || []).map(({ item: leaf }: any) => ({
+        id: leaf?.id,
+        title: leaf?.title,
+        content: sections?.[leaf?.id]?.content || '',
+      })),
+      prisma: ctx.prisma,
+      sharedKnowledge,
+    });
+    const knowledgeContents = knowledgeReference.knowledgeContents.map((content: string) => describeKnowledgeImagesForPrompt(content));
+    const tenderContextText = knowledgeReference.tenderContextText;
+    const knowledgeTenderRequirementText = knowledgeReference.tenderRequirementText || '';
+    if (tenderKnowledge.materials.length) {
+      logs = [...logs, knowledgeTenderRequirementText
+        ? `招标要求检索：「${displaySectionTitle(item, context.parentChapters)}」已从本项目招标文件知识库写入相关摘录。`
+        : `招标要求检索：「${displaySectionTitle(item, context.parentChapters)}」已自动检索本项目招标文件知识库，但未命中与本节相关的内容。`];
+    }
+    if (knowledgeReference.poolSize) {
+      logs = [...logs, knowledgeContents.length
+        ? `知识库检索：「${displaySectionTitle(item, context.parentChapters)}」从 ${knowledgeReference.poolSize} 条可用素材中写入 ${knowledgeContents.length} 条（编排指定 ${knowledgeReference.plannedCount} 条）。`
+        : `知识库检索：「${displaySectionTitle(item, context.parentChapters)}」已加载 ${knowledgeReference.poolSize} 条素材，但未检索到与本节相关的内容，将仅依据招标文件和其他上下文生成。`];
+      if (knowledgeReference.vectorLog) {
+        logs = [...logs, knowledgeReference.vectorLog];
+      }
+    }
+    const selectedFactsText = resolveSelectedFactsText(contentPlan, globalFacts);
+    const firstPassRetrieval = await retrieveEvidenceForLeaf(item, context.parentChapters || [], sharedKnowledge);
+    if ((firstPassRetrieval as any).vectorLog) {
+      logs = [...logs, (firstPassRetrieval as any).vectorLog];
+    }
+    if ((firstPassRetrieval as any).knowledgeEmptyLog) {
+      logs = [...logs, `知识库检索：「${displaySectionTitle(item, context.parentChapters)}」${(firstPassRetrieval as any).knowledgeEmptyLog}`];
+    }
+    const evidenceMarkdown = renderSectionEvidenceMarkdown(firstPassRetrieval);
+    const tenderRequirementText = [knowledgeTenderRequirementText, evidenceMarkdown].filter(Boolean).join('\n\n');
+    return {
+      contentPlan,
+      sharedKnowledge,
+      knowledgeReference,
+      knowledgeContents,
+      tenderContextText,
+      knowledgeTenderRequirementText,
+      selectedFactsText,
+      firstPassRetrieval,
+      evidenceMarkdown,
+      tenderRequirementText,
+    };
+  }
+
+  async function ensureSectionRetrieval(context: any): Promise<any> {
+    const id = String(context?.item?.id || '');
+    if (!id) return loadSectionRetrieval(context);
+    return sectionRetrievalCache.remember(id, () => loadSectionRetrieval(context));
+  }
+
+  function prefetchNearbySectionRetrieval(targets: any[], currentIndex: number): void {
+    for (const context of selectRetrievalPrefetchTargets(targets, currentIndex)) {
+      void ensureSectionRetrieval(context).catch(() => {
+        // 失败不占用缓存，轮到该节时再检索。预取过程不把小节标成生成中。
+      });
+    }
+  }
+
   async function runOne(context: any): Promise<void> {
     const { item, parentChapters } = context;
     markRunSectionStart(item, parentChapters);
@@ -1878,67 +2039,29 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
     logs = [...logs, needsRestoredOptimization
       ? `开始基于原方案优化扩写：「${displaySectionTitle(item, context.parentChapters)}」`
       : `开始生成：「${displaySectionTitle(item, context.parentChapters)}」`];
-    await saveSection(item, {
-      status: 'running',
-      content: previousContent || content,
-      error: undefined,
-    }, previousContent || content, { logs });
+    // 只更新队头进度标题；检索完成并真正进入填写后再把本节标成生成中。
+    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
 
     try {
-      contentPlan = getContentPlanForItem(item.id);
+      const retrieval = await ensureSectionRetrieval(context);
+      contentPlan = retrieval.contentPlan;
       originalState = getOriginalMaterialRuntimeState(item);
       originalMaterial = originalState.originalMaterial;
-      const sharedKnowledge = await retrieveSharedSectionKnowledge({
-        chapter: item,
-        parents: context.parentChapters,
-        plannedItemIds: contentPlan.knowledge?.item_ids,
-        knowledgeItems,
-        knowledgeContentMap,
-        prisma: ctx.prisma,
-      });
-      const knowledgeReference = await buildSectionKnowledgeReferenceAsync({
-        chapter: item,
-        parents: context.parentChapters,
-        plannedItemIds: contentPlan.knowledge?.item_ids,
-        knowledgeItems,
-        knowledgeContentMap,
-        tenderMarkdown,
-        tenderFormatMarkdown,
-        tenderKnowledgeMaterials: tenderKnowledge.materials,
-        generatedMaterials: (leaves || []).map(({ item: leaf }: any) => ({
-          id: leaf?.id,
-          title: leaf?.title,
-          content: sections?.[leaf?.id]?.content || '',
-        })),
-        prisma: ctx.prisma,
-        sharedKnowledge,
-      });
-      const knowledgeContents = knowledgeReference.knowledgeContents.map((content) => describeKnowledgeImagesForPrompt(content));
-      const tenderContextText = knowledgeReference.tenderContextText;
-      const knowledgeTenderRequirementText = knowledgeReference.tenderRequirementText || '';
-      if (tenderKnowledge.materials.length) {
-        logs = [...logs, knowledgeTenderRequirementText
-          ? `招标要求检索：「${displaySectionTitle(item, context.parentChapters)}」已从本项目招标文件知识库写入相关摘录。`
-          : `招标要求检索：「${displaySectionTitle(item, context.parentChapters)}」已自动检索本项目招标文件知识库，但未命中与本节相关的内容。`];
+      const {
+        knowledgeContents,
+        tenderContextText,
+        selectedFactsText,
+        tenderRequirementText,
+        firstPassRetrieval,
+        knowledgeReference,
+      } = retrieval;
+      if (shouldMarkContentSectionRunning({ isPrefetchOnly: false })) {
+        await saveSection(item, {
+          status: 'running',
+          content: previousContent || content,
+          error: undefined,
+        }, previousContent || content, { logs });
       }
-      if (knowledgeReference.poolSize) {
-        logs = [...logs, knowledgeContents.length
-          ? `知识库检索：「${displaySectionTitle(item, context.parentChapters)}」从 ${knowledgeReference.poolSize} 条可用素材中写入 ${knowledgeContents.length} 条（编排指定 ${knowledgeReference.plannedCount} 条）。`
-          : `知识库检索：「${displaySectionTitle(item, context.parentChapters)}」已加载 ${knowledgeReference.poolSize} 条素材，但未检索到与本节相关的内容，将仅依据招标文件和其他上下文生成。`];
-        if (knowledgeReference.vectorLog) {
-          logs = [...logs, knowledgeReference.vectorLog];
-        }
-      }
-      const selectedFactsText = resolveSelectedFactsText(contentPlan, globalFacts);
-      const firstPassRetrieval = await retrieveEvidenceForLeaf(item, context.parentChapters || [], sharedKnowledge);
-      if ((firstPassRetrieval as any).vectorLog) {
-        logs = [...logs, (firstPassRetrieval as any).vectorLog];
-      }
-      if ((firstPassRetrieval as any).knowledgeEmptyLog) {
-        logs = [...logs, `知识库检索：「${displaySectionTitle(item, context.parentChapters)}」${(firstPassRetrieval as any).knowledgeEmptyLog}`];
-      }
-      const evidenceMarkdown = renderSectionEvidenceMarkdown(firstPassRetrieval);
-      const tenderRequirementText = [knowledgeTenderRequirementText, evidenceMarkdown].filter(Boolean).join('\n\n');
       const isTemplateFill = isTemplateFillNode(item);
       const generationTarget = isTemplateFill ? 0 : computeGenerationWordTarget(wordControl, generationLeafCount);
       const itemWordControl = isTemplateFill ? normalizeOutlineWordControlSnapshot(undefined) : wordControl;
@@ -1946,14 +2069,32 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
         ? buildRestoredChapterContentMessages({ chapter: item, projectOverview, selectedFactsText, regenerateRequirement, contentPlan, knowledgeContents, restoredContent: previousContent, bidderName: projectBidderName, wordControl: itemWordControl, generationTarget, tenderContextText, tenderRequirementText })
         : buildChapterContentMessages({ chapter: item, projectOverview, selectedFactsText, regenerateRequirement, contentPlan, knowledgeContents, bidderName: projectBidderName, wordControl: itemWordControl, generationTarget, tenderContextText, tenderRequirementText });
 
+      const officialFormSlots = matchOfficialFormSlotsToSection(item, context.parentChapters || [], officialSlots);
+      const hasReusableOfficialBody = hasReusableOfficialSectionBody(previousContent, item);
+      const officialSkeleton = hasReusableOfficialBody
+        ? null
+        : buildOfficialSectionSkeleton(item.title || '', officialFormSlots);
+      const canOfficialFill = hasFillableOfficialSkeleton(officialSkeleton);
+      let deferredToCompiler = false;
       let generatedContent: string;
-      if (isWholeForm(item)) {
+      if (isWholeForm(item) && sourceFormSlots(String(item.sourceTemplate.body)).length) {
         const sourceBody = String(item.sourceTemplate.body);
-        const evidence = [projectBidderName ? `投标人名称：${projectBidderName}` : '', tenderRequirementText ? '【招标要求】\n' + tenderRequirementText : '', selectedFactsText, tenderContextText, knowledgeContents.length ? '【企业素材】\n' + knowledgeContents.join('\n\n') : ''].filter(Boolean).join('\n\n');
-        const messages = sourceFormMessages(item.title || '', sourceBody, evidence);
+        const sourceSlots = sourceFormSlots(sourceBody);
+        const inventableSlots = sourceSlots.filter((slot) => !slot.nonFabricatable);
+        const bidAnalysisFillEvidence = formatBidAnalysisFillEvidence(storedPlan as Record<string, unknown>);
+        const evidence = [
+          projectBidderName ? `投标人名称：${projectBidderName}` : '',
+          bidAnalysisFillEvidence ? `【招标解析】\n${bidAnalysisFillEvidence}` : '',
+          tenderRequirementText ? '【招标要求】\n' + tenderRequirementText : '',
+          selectedFactsText,
+          tenderContextText,
+          knowledgeContents.length ? '【企业素材】\n' + knowledgeContents.join('\n\n') : '',
+        ].filter(Boolean).join('\n\n');
         let values: unknown = { fills: [] };
-        if (sourceFormSlots(sourceBody).length) {
-          if (usePiAgent) {
+        if (!inventableSlots.length) {
+          logs = [...logs, `固定表单 ${item.title}：识别到 ${sourceSlots.length} 个空位，均为签字、盖章、日期、页码或书名号说明等不可编造项，未调用模型，已标记待补充。`];
+        } else if (usePiAgent) {
+            const messages = sourceFormMessages(item.title || '', sourceBody, evidence);
             const result = await runQueuedContentAgentTask({
               title: `固定表单填写-${item.id}`, prompt: `${messages[0].content}\n读取 source-form.md 和 evidence.md，结果写入 form-values.json。`,
               outputFile: 'form-values.json',
@@ -1963,24 +2104,152 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
             });
             values = JSON.parse(String(result.outputContent).trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''));
             validateFormFills(values);
-          } else {
+        } else {
+            const messages = sourceFormMessages(item.title || '', sourceBody, evidence);
             values = await aiService.collectJsonResponse({ messages, temperature: 0.1, logTitle: `固定表单填写-${item.id}`,
               progressLabel: '固定表单填写', failureMessage: '固定表单填写结果格式无效', normalizer: normalizeFormFills, validator: validateFormFills });
-          }
         }
         const filled = fillSourceForm(sourceBody, values, evidence);
         generatedContent = filled.content;
         logs = [...logs, `固定表单 ${item.title}：原文和表格结构保持，已填 ${filled.filled} 个空位，${filled.unresolved} 个空位待补充。`];
+      } else if (canOfficialFill && officialSkeleton) {
+        const skeletonMarkdown = renderOfficialSkeletonMarkdown(officialSkeleton);
+        const formatExcerpt = renderOfficialFormatExcerpt(item.title || '', officialFormSlots);
+        const bidAnalysisFillEvidence = formatBidAnalysisFillEvidence(storedPlan as Record<string, unknown>);
+        const evidence = [
+          projectBidderName ? `投标人名称：${projectBidderName}` : '',
+          bidAnalysisFillEvidence ? `【招标解析】\n${bidAnalysisFillEvidence}` : '',
+          tenderRequirementText || '',
+          selectedFactsText || '',
+          formatExcerpt,
+        ].filter((value) => String(value || '').trim()).join('\n\n');
+        let values: unknown = { fills: [] };
+        if (officialSkeleton.fillableAnchorIds.length) {
+          if (usePiAgent) {
+            const result = await runQueuedContentAgentTask({
+              title: `官方格式空位填写-${item.id}`,
+              prompt: buildOfficialSectionFillPrompt(item.title || ''),
+              outputFile: OFFICIAL_SECTION_FILLS_FILE,
+              files: buildOfficialSectionFillFiles({ skeletonMarkdown, evidenceMarkdown: evidence }),
+              eventPrefix: 'content.official_fill',
+              activityLabel: '正在按官方表骨架填写空位',
+              startPauseMessage: '官方格式空位填写已暂停。',
+              resultPauseMessage: '官方格式空位回写前已暂停。',
+              pausedLogMessage: '官方格式空位填写已暂停，原稿骨架未改动。',
+            });
+            values = JSON.parse(String(result.outputContent).trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '') || '{"fills":[]}');
+            validateOfficialFills(values);
+          } else {
+            const messages = officialSectionFillMessages(item.title || '', skeletonMarkdown, evidence);
+            values = await aiService.collectJsonResponse({
+              messages,
+              temperature: 0.1,
+              logTitle: `官方格式空位填写-${item.id}`,
+              progressLabel: '官方格式空位填写',
+              failureMessage: '官方空位填写结果格式无效',
+              normalizer: normalizeOfficialFills,
+              validator: validateOfficialFills,
+            });
+          }
+        }
+        const filled = applyOfficialSkeletonFills(officialSkeleton, values, evidence);
+        generatedContent = filled.content;
+        logs = [...logs, `「${displaySectionTitle(item, context.parentChapters)}」已按官方表骨架填写：已填 ${filled.filled} 个空位，${filled.unresolved} 个空位待补充，未另造表格。`];
+        if (officialFormatSource && filled.grounded.length) {
+          try {
+            await persistInstructionalSlotFillResult({
+              projectId: ctx.projectId,
+              merge: true,
+              replaceAnchorIds: filled.grounded.map((entry) => entry.anchorId),
+              result: {
+                ok: true,
+                collected: {
+                  slots: officialFormSlots as any,
+                  blankCount: officialFormSlots.filter((slot: any) => slot.kind === 'blank' && !slot.agentEligible).length,
+                  instructionalCount: officialFormSlots.filter((slot: any) => slot.kind === 'instructional').length,
+                  judgementTableCellCount: officialFormSlots.filter((slot: any) => slot.agentEligible && slot.kind !== 'instructional').length,
+                },
+                fills: filled.fills,
+                grounded: filled.grounded,
+                skippedBlankCount: officialFormSlots.filter((slot: any) => slot.kind === 'blank' && !slot.agentEligible).length,
+                agentInvoked: officialSkeleton.fillableAnchorIds.length > 0,
+              },
+            });
+          } catch (persistError: any) {
+            logs = [...logs, `官方空位已套回本节正文，但保存填写结果文件未成功：${persistError?.message || persistError}。预览或导出时将尽量使用已有结果。`];
+          }
+        }
+        if (needsSeparateExplanation(item, officialFormSlots)) {
+          logs = [...logs, `「${displaySectionTitle(item, context.parentChapters)}」官方表已填空，开始单独撰写表外说明。`];
+          await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+          let explanation = '';
+          if (usePiAgent) {
+            const requirement = deriveSectionFillRequirements({
+              item,
+              parents: context.parentChapters,
+              officialSlots,
+              linkedRequirements: linkedRequirementsForItem(item),
+            });
+            const { outputContent } = await runQueuedContentAgentTask({
+              title: `正文说明撰写-${item.id}`,
+              prompt: buildSectionExplanationPrompt(item.title || ''),
+              outputFile: SECTION_EXPLANATION_FILE,
+              files: [
+                { path: 'official-filled.md', content: filled.content },
+                { path: 'section-requirement.md', content: renderSectionRequirementMarkdown(requirement) },
+                { path: 'evidence.md', content: renderSectionEvidenceMarkdown(firstPassRetrieval) },
+                { path: SECTION_EXPLANATION_FILE, content: '' },
+              ],
+              eventPrefix: 'content.section_notes',
+              activityLabel: 'Pi Agent 正在撰写表外说明',
+              startPauseMessage: '表外说明撰写已在开始前暂停，本次 Agent 未启动；继续后将重新执行。',
+              resultPauseMessage: '表外说明回写前已暂停，本次 Agent 输出未回写；继续后将重新执行。',
+              pausedLogMessage: '表外说明撰写已暂停：本轮 Agent 已取消并清理，继续后将重新执行。',
+            });
+            explanation = groundGeneratedSectionContent(outputContent, firstPassRetrieval);
+          } else {
+            explanation = groundGeneratedSectionContent(String(await aiService.chat({
+              messages: [
+                { role: 'user', content: buildSectionExplanationPrompt(item.title || '') },
+                { role: 'user', content: `已填写的官方表（不要修改）：\n${filled.content}` },
+                { role: 'user', content: `填写依据：\n${renderSectionEvidenceMarkdown(firstPassRetrieval)}` },
+              ],
+              temperature: 0.7,
+              logTitle: `正文生成-${item.id}-${item.title || '未命名章节'}`,
+            }) || ''), firstPassRetrieval);
+          }
+          generatedContent = composeOfficialSectionContent(filled.content, explanation);
+        }
+      } else if (isWholeForm(item)) {
+        generatedContent = String(previousContent || '').trim() || String(item.sourceTemplate.body);
+        const stillIncomplete = isVisibleOfficialFillStillIncomplete(item, { content: generatedContent });
+        deferredToCompiler = !stillIncomplete;
+        logs = [...logs, stillIncomplete
+          ? `固定表单 ${item.title}：没有识别到可填空位，但本节官方表尚未填写完成，不得交由编译器留白，已保持原稿且不进入撰写。`
+          : `固定表单 ${item.title}：没有可填空位，保持原稿，交由编译器按原稿留白，不标已生成。`];
       } else if (isFillOnlySection(item) && !isWholeForm(item) && (
         item.isMirror === true
         || item.hiddenFromOutline === true
-        || Boolean(String(previousContent || '').trim())
+        || hasReusableOfficialBody
       )) {
         const existing = String(previousContent || '').trim();
         generatedContent = existing;
         logs = [...logs, existing
           ? `「${displaySectionTitle(item, context.parentChapters)}」为官方填空栏，已保留已有正文，不另写全文；官方空位将在填写阶段套入。`
           : `「${displaySectionTitle(item, context.parentChapters)}」为官方填空栏，将根据已结构化的投标人信息和企业库填写官方空位，不另写全文。`];
+      } else if (isFillOnlySection(item) && !isWholeForm(item)) {
+        const existing = String(previousContent || '').trim();
+        generatedContent = (
+          existing
+          && !isUnfilledOfficialPlaceholder(existing)
+          && !containsInternalOfficialLocationLabel(existing)
+          && !isOfficialCrossReferenceOnly(existing)
+        ) ? existing : '';
+        const stillIncomplete = isVisibleOfficialFillStillIncomplete(item, { content: generatedContent });
+        deferredToCompiler = !stillIncomplete;
+        logs = [...logs, stillIncomplete
+          ? `「${displaySectionTitle(item, context.parentChapters)}」没有匹配到官方表空位，但本节仍须填写，不得交由编译器留白放行。`
+          : `「${displaySectionTitle(item, context.parentChapters)}」没有可填的官方表空位，交由编译器按原稿留白，不写入「待补充」，不标已生成。`];
       } else if (usePiAgent) {
         const requirement = deriveSectionFillRequirements({
           item,
@@ -2096,18 +2365,41 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
         }
       }
       if (!content.trim() && !(
-        isFillOnlySection(item)
-        && !isWholeForm(item)
-        && (item.isMirror === true || item.hiddenFromOutline === true)
+        deferredToCompiler
+        || isVisibleOfficialFillStillIncomplete(item, { content })
+        || (
+          isFillOnlySection(item)
+          && !isWholeForm(item)
+          && (item.isMirror === true || item.hiddenFromOutline === true)
+        )
       )) {
         throw new Error('模型输出清理后为空，请重试该小节');
       }
+      const unfilledOfficialPlaceholder = isUnfilledOfficialPlaceholder(content);
+      const unfilledOfficialTable = isFillOnlySection(item)
+        && inferSectionType(item) === 'fixed-table'
+        && !isOfficialFixedTableBodyComplete(content);
+      deferredToCompiler = isOfficialSectionDeferredToCompiler(item, { content, deferredToCompiler }, {
+        hasOfficialSkeleton: canOfficialFill,
+        fillableSlotCount: canOfficialFill ? officialSkeleton?.fillableAnchorIds.length : (isWholeForm(item) ? sourceFormSlots(String(item.sourceTemplate?.body || '')).length : 0),
+      });
+      const officialFillComplete = !deferredToCompiler && !unfilledOfficialPlaceholder && !unfilledOfficialTable;
       logs = [...logs, needsRestoredOptimization
         ? `原方案优化扩写完成：「${displaySectionTitle(item, context.parentChapters)}」`
-        : `生成完成：「${displaySectionTitle(item, context.parentChapters)}」`];
+        : officialFillComplete
+          ? `生成完成：「${displaySectionTitle(item, context.parentChapters)}」`
+          : deferredToCompiler
+            ? `「${displaySectionTitle(item, context.parentChapters)}」交由编译器按原稿留白，不计入已生成。`
+            : `「${displaySectionTitle(item, context.parentChapters)}」尚未填写完成，不计入已完成填空。`];
       rememberTouchedItem(item.id);
+      const sectionStatus = officialFillComplete ? 'success' : 'idle';
+      const sectionError = officialFillComplete ? undefined : (
+        deferredToCompiler
+          ? COMPILER_DEFERRED_OFFICIAL_REASON
+          : '官方表尚未填写'
+      );
       if (needsRestoredOptimization) {
-        await saveSectionAndContentPlan(item, { status: 'success', content, error: undefined }, content, {
+        await saveSectionAndContentPlan(item, { status: sectionStatus, content, error: sectionError, deferredToCompiler }, content, {
           ...contentPlan,
           original_material: normalizeOriginalMaterial({
             ...originalMaterial,
@@ -2116,7 +2408,7 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
           }),
         }, { logs });
       } else {
-        await saveSection(item, { status: 'success', content, error: undefined }, content, { logs });
+        await saveSection(item, { status: sectionStatus, content, error: sectionError, deferredToCompiler }, content, { logs });
       }
     } catch (error: any) {
       if (isPauseLikeError(error)) {
@@ -2179,6 +2471,10 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       warmupContexts.add(context);
     }
 
+    const remainingTargets = targets.filter((context: any) => !warmupContexts.has(context));
+    // 预热当前节时，重叠预取剩余队列队头附近 1–2 节检索；不要把整队打满，也不要等到轮到该节再检索。
+    prefetchNearbySectionRetrieval(remainingTargets, -1);
+
     for (const { key, context } of warmups) {
       logs = [...logs, `开始${label}预热（${formatContentPromptWarmupLabel(key)}）：「${displaySectionTitle(context.item, context.parentChapters)}」。`];
       await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
@@ -2187,17 +2483,22 @@ export const runContentGenerationTask: TaskRunner = async (ctx) => {
       await pauseIfRequested(`正文生成已在${label}预热后暂停，可导出当前已完成内容，稍后继续。`);
     }
 
-    const remainingTargets = targets.filter((context: any) => !warmupContexts.has(context));
-
     if (remainingTargets.length) {
       if (warmups.length) {
-        await startFanoutAfterWarmup(`${label}分组预热完成，开始并发生成剩余 ${remainingTargets.length} 个小节。`);
+        await startFanoutAfterWarmup(`${label}分组预热完成，开始按队列处理剩余 ${remainingTargets.length} 个小节，并预取队头附近 1–2 节检索。`);
       }
       logs = [...logs, warmups.length
-        ? `开始并发生成剩余 ${remainingTargets.length} 个小节。`
-        : `${label}无需分组预热，开始并发生成 ${remainingTargets.length} 个小节。`];
+        ? `开始按队列处理剩余 ${remainingTargets.length} 个小节，并预取队头附近 1–2 节检索。`
+        : `${label}无需分组预热，开始按队列处理 ${remainingTargets.length} 个小节，并预取队头附近 1–2 节检索。`];
       await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
-      await runItemsWithWorkerPool(remainingTargets, contentConcurrency, runOne, isPauseRequested);
+      for (let index = 0; index < remainingTargets.length; index += 1) {
+        if (isPauseRequested()) {
+          throw createContentGenerationPausedError();
+        }
+        prefetchNearbySectionRetrieval(remainingTargets, index);
+        await runOne(remainingTargets[index]);
+        await pauseIfRequested(`正文生成已在${label}阶段暂停，可导出当前已完成内容，稍后继续。`);
+      }
     }
   }
 
@@ -4200,8 +4501,6 @@ workspace 文件说明：
   }
 
   async function runInstructionalSlotFillPhase(): Promise<void> {
-    logs = [...logs, '开始根据已结构化的投标人信息和企业库填写招标原稿「投标文件格式」中的官方空位，没有依据的空位将在预览中列出待补，不编造事实。'];
-    await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
     if (!officialFormatSource) {
       logs = [...logs, '未找到可用的招标原稿 Word 或「投标文件格式」，已跳过填写要求判断。纯空白栏位仍由编译器按既有规则填写。'];
       await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
@@ -4209,6 +4508,18 @@ workspace 文件说明：
     }
     try {
       await pauseIfRequested('正文生成已在填写要求判断前暂停，本次判断未开始；继续后将重新执行。');
+      const previousArtifact = await loadSavedInstructionalArtifact(ctx.projectId);
+      const leftoverIds = leftoverAgentEligibleAnchorIds(officialSlots, previousArtifact?.grounded);
+      if (!leftoverIds.length) {
+        const hadEligible = officialSlots.some((slot: any) => slot.agentEligible);
+        logs = [...logs, hadEligible
+          ? '官方空位已在各节填空阶段写入，无需再对已填对的空位做填写要求判断。纯空白仍由编译器按既有规则填写。'
+          : '没有需要模型判断的填写要求槽位，纯空白仍由编译器按既有规则填写。'];
+        await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+        return;
+      }
+      logs = [...logs, `开始判断尚未在本节填空中落位的 ${leftoverIds.length} 个填写要求槽位；已填对的空位将保留，没有依据的空位标待补充，纯空白仍由编译器按既有规则填写。`];
+      await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
       const knowledgeSelected = Array.isArray(referenceKnowledgeDocumentIds) && referenceKnowledgeDocumentIds.length > 0;
       const knowledgeMarkdown = knowledgeSelected
         ? [...knowledgeContentMap.entries()]
@@ -4233,6 +4544,8 @@ workspace 文件说明：
         context,
         agentService,
         isModelConfigured: (ctx as any).isModelConfigured,
+        onlyAnchorIds: leftoverIds,
+        merge: true,
         runAgent: usePiAgent && agentService?.runTask
           ? (input) => runInstructionalSlotsWithPiAgent(agentService, input, { projectId: ctx.projectId })
           : createLegacyInstructionalSlotRunner(aiService),
@@ -4256,11 +4569,13 @@ workspace 文件说明：
     const leftoverTargets = tasksToRun.filter(({ item }: any) => !isFillOnlySection(item) && !isProseWriteSection(item));
     void classifyBodyTargets(leaves);
 
-    async function runStageTargets(targets: any[], phase: string, label: string): Promise<void> {
+    async function runStageTargets(targets: any[], phase: string, label: string, options: { resetRunCounters?: boolean } = {}): Promise<void> {
       if (!targets.length) return;
       contentStats.phase = phase;
-      contentStats.generation_total = targets.length;
-      beginRunTargets(targets);
+      if (options.resetRunCounters !== false) {
+        contentStats.generation_total = targets.length;
+        beginRunTargets(targets);
+      }
       if (targetItemId) {
         if (!usePiAgent) {
           await prepareSingleSectionPlan();
@@ -4296,27 +4611,75 @@ workspace 文件说明：
         const label = phase === 'filling' ? '填空' : '撰写';
         await runStageTargets(targetLeaves, phase, label);
       } else {
-        if (runStages.includes('fill')) await runStageTargets(fillTargets, 'filling', '填空');
-        if (runStages.includes('write')) {
-          if (writeTargets.length) await runStageTargets(writeTargets, 'writing', '撰写');
-          if (leftoverTargets.length) await runStageTargets(leftoverTargets, 'writing', '正文生成');
-          if (!writeTargets.length && !leftoverTargets.length && contentStats.phase === 'filling') {
-            const nextPhase = nextContentPhaseAfterFillWithoutWriteWork({
-              currentPhase: contentStats.phase,
-              canEnterExpansion: canEnterBodyExpansion(leaves, sections),
-              willRunExpand: runStages.includes('expand'),
-              willRunCheck: runStages.includes('check'),
-            });
-            if (nextPhase) {
-              contentStats.phase = nextPhase;
-              await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
-            }
+        const chapters = groupBodyTargetsByOutlineChapter(leaves);
+        const stagedTargets = [
+          ...(runStages.includes('fill') ? fillTargets : []),
+          ...(runStages.includes('write') ? [...writeTargets, ...leftoverTargets] : []),
+        ];
+        const seenStagedIds = new Set<string>();
+        const uniqueStagedTargets = stagedTargets.filter(({ item }: any) => {
+          const id = String(item?.id || '');
+          if (!id || seenStagedIds.has(id)) return false;
+          seenStagedIds.add(id);
+          return true;
+        });
+        if (uniqueStagedTargets.length) {
+          beginRunTargets(uniqueStagedTargets);
+          contentStats.generation_total = uniqueStagedTargets.length;
+        }
+        let stoppedAtIncompleteChapter = false;
+        for (const chapter of chapters) {
+          const chapterIds = new Set(chapter.targets.map((leaf) => String(leaf.item?.id || '')));
+          const chapterFillTargets = fillTargets.filter(({ item }: any) => chapterIds.has(String(item.id)));
+          const chapterWriteTargets = writeTargets.filter(({ item }: any) => chapterIds.has(String(item.id)));
+          const chapterLeftoverTargets = leftoverTargets.filter(({ item }: any) => chapterIds.has(String(item.id)));
+          if (runStages.includes('fill') && chapterFillTargets.length) {
+            logs = [...logs, `开始按目录填写「${chapter.title || '未命名章节'}」下的官方表和短栏位。`];
+            await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+            await runStageTargets(chapterFillTargets, 'filling', '填空', { resetRunCounters: false });
+          }
+          const chapterFillComplete = areFillOnlySectionsComplete(chapter.targets, sections);
+          if (!chapterFillComplete) {
+            const unfinished = listIncompleteFillSections(chapter.targets, sections);
+            logs = [...logs, `「${chapter.title || '未命名章节'}」的官方表格尚未填写完成（${unfinished.length} 节仍为未完成或「待补充」），已跳过本章撰写，且不继续后面章节。`];
+            await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+            stoppedAtIncompleteChapter = true;
+            break;
+          }
+          if (runStages.includes('write')) {
+            if (chapterWriteTargets.length) await runStageTargets(chapterWriteTargets, 'writing', '撰写', { resetRunCounters: false });
+            if (chapterLeftoverTargets.length) await runStageTargets(chapterLeftoverTargets, 'writing', '正文生成', { resetRunCounters: false });
+          }
+          if (!canProceedToNextOutlineChapter(chapter.targets, sections)) {
+            logs = [...logs, `「${chapter.title || '未命名章节'}」尚未全部生成完毕，不继续后面章节。`];
+            await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
+            stoppedAtIncompleteChapter = true;
+            break;
+          }
+        }
+        if (!stoppedAtIncompleteChapter && runStages.includes('write') && !writeTargets.length && !leftoverTargets.length && contentStats.phase === 'filling') {
+          const nextPhase = nextContentPhaseAfterFillWithoutWriteWork({
+            currentPhase: contentStats.phase,
+            canEnterExpansion: canEnterBodyExpansion(leaves, sections),
+            willRunExpand: runStages.includes('expand'),
+            willRunCheck: runStages.includes('check'),
+          });
+          if (nextPhase) {
+            contentStats.phase = nextPhase;
+            await updateTask({ status: 'running', progress: currentTaskProgress(), logs, stats: statsSnapshot() }, technicalPlan as unknown as boolean);
           }
         }
       }
     }
 
-    if (!targetItemId) {
+    const fillCompleteForLaterStages = areFillOnlySectionsComplete(leaves, sections);
+    const shouldRunCheckOrExpand = shouldRunPostGenerationCheck({
+      retryContentCorrection,
+      regenerate,
+      targetItemId,
+      bodyTaskCount: tasksToRun.length,
+    });
+    if (!targetItemId && fillCompleteForLaterStages && shouldRunCheckOrExpand) {
       if (runStages.includes('expand')) {
         if (!canEnterBodyExpansion(leaves, sections)) {
           assertAllSectionsGenerated('字数扩写');
@@ -4351,7 +4714,7 @@ workspace 文件说明：
         }
         // 检查开始后不再回头扩写或精简，也不去表格，避免把正式格式改写成散文。
       }
-    } else if (runStages.includes('check')) {
+    } else if (targetItemId && runStages.includes('check')) {
       contentStats.phase = 'checking';
       await runOriginalPlanCoverageAuditIfEnabled({ targetItemId });
       await pauseIfRequested('正文生成已在原方案覆盖检查后暂停，可导出当前已完成内容，稍后继续。');
@@ -4371,11 +4734,21 @@ workspace 文件说明：
     const completedTargets = targetItemId ? leaves.filter(({ item }: any) => item.id === targetItemId) : leaves;
     const failedCount = completedTargets.filter(({ item }: any) => sections[item.id]?.status === 'error').length;
     const finalProgress = progressFor(leaves, sections);
-    const finalStatus = taskStatusFor(completedTargets, sections);
+    const fillCompleteAtEnd = areFillOnlySectionsComplete(leaves, sections);
+    const incompleteRequiredCount = listIncompleteBodySections(targetItemId ? completedTargets : leaves, sections).length;
+    const finalStatus = failedCount
+      ? 'error'
+      : resolveContentGenerationFinalStatus({ failedCount, incompleteRequiredCount });
     contentStats.phase = 'done';
     logs = [...logs, targetItemId
       ? (failedCount ? `小节重新生成结束，当前整体进度 ${finalProgress}%，${failedCount} 个小节失败。` : `小节重新生成完成，当前整体进度 ${finalProgress}%。`)
-      : (failedCount ? `正文生成完成，${failedCount} 个小节失败。` : '正文生成完成。')];
+      : failedCount
+        ? `正文生成完成，${failedCount} 个小节失败。`
+        : (incompleteRequiredCount
+          ? (fillCompleteAtEnd
+            ? '本章或后续章节尚未全部生成完毕，已按目录停下，后面章节未开始。'
+            : '官方表格尚未填写完成，已按目录停在未完成章节，后面章节未开始。请重新生成未完成或「待补充」的官方表后再继续。')
+          : '正文生成完成。')];
     writeDeveloperLog('content.task.completed', {
       status: finalStatus,
       progress: finalProgress,

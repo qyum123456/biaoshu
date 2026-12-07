@@ -104,8 +104,8 @@ function DashboardPage({ onSectionChange }: DashboardPageProps) {
 
   const handleCreate = async (name: string, description: string) => {
     await createAndSwitch(name, description);
-    await qc.invalidateQueries({ queryKey: ['projects'] });
-    await qc.invalidateQueries({ queryKey: ['projects', 'stats'] });
+    // 列表已在 createAndSwitch 里乐观写入；统计后台刷新，勿挡住「创建中…」。
+    void qc.invalidateQueries({ queryKey: ['projects', 'stats'] });
     setCreateOpen(false);
     showToast('项目已创建', 'success');
     onSectionChange('technical-plan');

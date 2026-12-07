@@ -5,6 +5,7 @@ import {
   formatWordControlTargetLabel,
   officialSlotTitleKey,
   resolveDisplayWordCount,
+  hasWordControlSettings,
   resolveWordControlTargets,
   sumExpandableLeafWords,
   sumOfficialSlotWords,
@@ -89,6 +90,8 @@ test('字数目标标签使用配置中的实际区间，没有配置时不显�
   assert.equal(formatWordControlTargetLabel(0, 40000), '≤40000');
   assert.equal(formatWordControlTargetLabel(0, 0), null);
   assert.deepEqual(resolveWordControlTargets({ minWordsWan: 3, maxWordsWan: 4 }), { minimumWords: 30000, maximumWords: 40000 });
+  assert.equal(hasWordControlSettings({ tableRequirement: 'heavy' }), false);
+  assert.equal(hasWordControlSettings({ minWordsWan: 0, maxWordsWan: 0 }), true);
   assert.deepEqual(resolveWordControlTargets({
     statsMinimumWords: 0,
     statsMaximumWords: 0,
@@ -97,10 +100,19 @@ test('字数目标标签使用配置中的实际区间，没有配置时不显�
     maxWordsWan: 3,
   }), { minimumWords: 30000, maximumWords: 40000 });
   assert.deepEqual(resolveWordControlTargets({
+    statsMinimumWords: 0,
+    statsMaximumWords: 0,
+    currentSettings: { minWordsWan: 2, maxWordsWan: 3 },
+    snapshot: { minimumWords: 30000, maximumWords: 40000 },
+  }), { minimumWords: 20000, maximumWords: 30000 });
+  assert.deepEqual(resolveWordControlTargets({
+    currentSettings: { minWordsWan: 0, maxWordsWan: 0, wordsPerSectionWan: 0, forceSectionWords: false },
+    snapshot: { minimumWords: 30000, maximumWords: 40000 },
+  }), { minimumWords: 0, maximumWords: 0 });
+  assert.deepEqual(resolveWordControlTargets({
     statsMinimumWords: 28000,
     statsMaximumWords: 35000,
-    minWordsWan: 3,
-    maxWordsWan: 4,
+    currentSettings: { minWordsWan: 3, maxWordsWan: 4 },
   }), { minimumWords: 28000, maximumWords: 35000 });
 });
 

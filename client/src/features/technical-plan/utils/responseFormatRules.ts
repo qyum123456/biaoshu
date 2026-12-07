@@ -1,4 +1,5 @@
 import type { ExportFormatConfig, HeadingStyleConfig } from '../../../shared/types/exportFormat';
+import { parseBidAnalysisJsonObject, unwrapBidAnalysisContent } from '../../../../../shared/bidAnalysisContent.mjs';
 
 export interface ResponseFormatRules {
   sourceAvailable: boolean;
@@ -41,20 +42,16 @@ export function extractResponseFormatRules(content: string): ResponseFormatRules
   const source = String(content || '').trim();
   const result: ResponseFormatRules = {
     sourceAvailable: Boolean(source),
-    sourcePreview: source.slice(0, 220),
+    sourcePreview: (unwrapBidAnalysisContent(source) || source).slice(0, 220),
     applied: [],
     unresolved: [],
     patch: {},
   };
   if (!source) return result;
 
-  let structured: Record<string, unknown> | null = null;
-  try {
-    const parsed = JSON.parse(source);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) structured = parsed as Record<string, unknown>;
-  } catch {
-    // Older projects may only have the Markdown response-file extraction.
-  }
+  // 先去 <escape>/代码块外壳再解析 JSON，避免把字段名误当成排版规则。
+  const unwrapped = unwrapBidAnalysisContent(source);
+  let structured: Record<string, unknown> | null = parseBidAnalysisJsonObject(unwrapped);
   if (structured) {
     const page: Record<string, unknown> = {};
     const body: Record<string, unknown> = {};
@@ -98,7 +95,7 @@ export function extractResponseFormatRules(content: string): ResponseFormatRules
   const root: Record<string, unknown> = {};
   const headingOverride: Partial<HeadingStyleConfig> = {};
 
-  const paper = firstMatch(source, [/(?:纸张|页面尺寸|用纸)[^\n，。；;:：]*?(A3|A4|A5|B4|B5|16开|16K|Letter|Legal)/i]);
+  const paper = firstMatch(unwrapped, [/(?:纸张|页面尺寸|用纸)[^\n，。；;:：]*?(A3|A4|A5|B4|B5|16开|16K|Letter|Legal)/i]);
   if (paper) {
     const normalized = paper.toLowerCase() === '16k' ? '16k' : paper.toLowerCase();
     if (['a3', 'a4', 'a5', 'b4', 'b5', 'letter', 'legal', '16k'].includes(normalized)) {
@@ -107,10 +104,10 @@ export function extractResponseFormatRules(content: string): ResponseFormatRules
     }
   }
 
-  if (/(横向|横版|landscape)/i.test(source) && /(?:页面|纸张|排版|版式)/i.test(source)) {
+  if (/(横向|横版|landscape)/i.test(unwrapped) && /(?:页面|纸张|排版|版式)/i.test(unwrapped)) {
     page.orientation = 'landscape';
     result.applied.push('页面方向：横向');
-  } else if (/(纵向|竖版|portrait)/i.test(source) && /(?:页面|纸张|排版|版式)/i.test(source)) {
+  } else if (/(纵向|竖版|portrait)/i.test(unwrapped) && /(?:页面|纸张|排版|版式)/i.test(unwrapped)) {
     page.orientation = 'portrait';
     result.applied.push('页面方向：纵向');
   }
@@ -122,55 +119,55 @@ export function extractResponseFormatRules(content: string): ResponseFormatRules
     ['margin_right_cm', [/(?:右|右侧|右边)[^\n，。；;:：]{0,12}(\d+(?:\.\d+)?)\s*(cm|厘米|mm|毫米)/i]],
   ];
   for (const [key, patterns] of marginPatterns) {
-    const value = cmValue(source, patterns);
+    const value = cmValue(unwrapped, patterns);
     if (value !== null && value >= 0 && value <= 10) {
       page[key] = value;
       result.applied.push(`${String(key).replace('margin_', '').replace('_cm', '')}边距：${value}厘米`);
     }
   }
 
-  const bodyFont = FONT_NAMES.find((font) => new RegExp(`(?:正文|文字|内容)[^\\n]{0,30}${font}`).test(source));
+  const bodyFont = FONT_NAMES.find((font) => new RegExp(`(?:正文|文字|内容)[^\\n]{0,30}${font}`).test(unwrapped));
   if (bodyFont) {
     body.font = bodyFont;
     result.applied.push(`正文：${bodyFont}`);
   }
-  const bodySize = SIZE_NAMES.find((size) => new RegExp(`(?:正文|文字|内容)[^\\n]{0,30}${size}`).test(source));
+  const bodySize = SIZE_NAMES.find((size) => new RegExp(`(?:正文|文字|内容)[^\\n]{0,30}${size}`).test(unwrapped));
   if (bodySize) {
     body.size = bodySize;
     result.applied.push(`正文：${bodySize}`);
   }
-  const lineSpacing = numberMatch(source, [/(?:正文|行距|行间距)[^\n]{0,20}(\d+(?:\.\d+)?)\s*倍/]);
+  const lineSpacing = numberMatch(unwrapped, [/(?:正文|行距|行间距)[^\n]{0,20}(\d+(?:\.\d+)?)\s*倍/]);
   if (lineSpacing !== null && lineSpacing >= 0.5 && lineSpacing <= 5) {
     body.line_spacing_multiple = lineSpacing;
     result.applied.push(`正文行距：${lineSpacing}倍`);
   }
-  const indent = numberMatch(source, [/(?:首行缩进|首行)[^\n]{0,15}(\d+(?:\.\d+)?)\s*(?:个)?字符/]);
+  const indent = numberMatch(unwrapped, [/(?:首行缩进|首行)[^\n]{0,15}(\d+(?:\.\d+)?)\s*(?:个)?字符/]);
   if (indent !== null && indent >= 0 && indent <= 10) {
     body.first_line_indent_chars = indent;
     result.applied.push(`首行缩进：${indent}字符`);
   }
 
-  const headingFont = FONT_NAMES.find((font) => new RegExp(`(?:标题|一级标题|章节标题)[^\\n]{0,30}${font}`).test(source));
-  const headingSize = SIZE_NAMES.find((size) => new RegExp(`(?:标题|一级标题|章节标题)[^\\n]{0,30}${size}`).test(source));
+  const headingFont = FONT_NAMES.find((font) => new RegExp(`(?:标题|一级标题|章节标题)[^\\n]{0,30}${font}`).test(unwrapped));
+  const headingSize = SIZE_NAMES.find((size) => new RegExp(`(?:标题|一级标题|章节标题)[^\\n]{0,30}${size}`).test(unwrapped));
   if (headingFont || headingSize) {
     if (headingFont) headingOverride.font = headingFont;
     if (headingSize) headingOverride.size = headingSize;
     result.applied.push(`标题：${[headingFont, headingSize].filter(Boolean).join('、')}`);
   }
 
-  if (/(?:一级标题|章标题)[^\n]{0,30}(?:另起一页|分页|新页)/.test(source)) {
+  if (/(?:一级标题|章标题)[^\n]{0,30}(?:另起一页|分页|新页)/.test(unwrapped)) {
     root.heading_level1_page_break_before = true;
     result.applied.push('一级标题：另起一页');
   }
-  if (/(?:页码|页脚)[^\n]{0,20}(?:显示|设置|添加|需要)/.test(source)) {
+  if (/(?:页码|页脚)[^\n]{0,20}(?:显示|设置|添加|需要)/.test(unwrapped)) {
     page.page_number_enabled = true;
     result.applied.push('页码：启用');
   }
 
-  if (/(?:签字|盖章|签章|骑缝章|密封|装订|固定格式|附件格式|空白表格)/.test(source)) {
+  if (/(?:签字|盖章|签章|骑缝章|密封|装订|固定格式|附件格式|空白表格)/.test(unwrapped)) {
     result.unresolved.push('签字、盖章、密封、装订或固定附件表格需要导出后人工核对。');
   }
-  if (/(?:目录|章节顺序|文件组成|响应文件应包括|投标文件应包括)/.test(source)) {
+  if (/(?:目录|章节顺序|文件组成|响应文件应包括|投标文件应包括)/.test(unwrapped)) {
     result.unresolved.push('响应文件组成和附件顺序已识别为内容要求，需检查生成目录与附件顺序是否一致。');
   }
   if (!result.applied.length) {

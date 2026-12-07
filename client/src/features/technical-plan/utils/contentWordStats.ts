@@ -114,24 +114,50 @@ function positiveInt(value: unknown): number {
   return Number.isFinite(number) && number > 0 ? Math.round(number) : 0;
 }
 
+const WORD_CONTROL_SETTING_KEYS = ['minWordsWan', 'maxWordsWan', 'wordsPerSectionWan', 'forceSectionWords'] as const;
+
+/** 正文生成配置里是否已写入字数设置（含全部为 0 / 不控制）。 */
+export function hasWordControlSettings(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const source = value as Record<string, unknown>;
+  return WORD_CONTROL_SETTING_KEYS.some((key) => key in source);
+}
+
+function wordsFromSettings(source: Record<string, unknown> | null | undefined, minKey: 'minWordsWan', maxKey: 'maxWordsWan'): { minimumWords: number; maximumWords: number } {
+  if (!source) return { minimumWords: 0, maximumWords: 0 };
+  return {
+    minimumWords: wordsFromWan(source[minKey]),
+    maximumWords: wordsFromWan(source[maxKey]),
+  };
+}
+
 /**
- * 字数目标优先用当前任务已上报的区间，其次用目录生成时锁定的快照，最后用 STEP 03 配置。
+ * 字数目标优先用当前任务已上报的区间，其次用正文生成当前设置；
+ * 仅当正文生成配置尚未写入字数项时，才回退到旧目录快照或历史配置。
  */
 export function resolveWordControlTargets(input: {
   statsMinimumWords?: number;
   statsMaximumWords?: number;
   minWordsWan?: number;
   maxWordsWan?: number;
+  currentSettings?: Record<string, unknown> | null;
   snapshot?: Record<string, unknown> | null;
+  fallbackMinWordsWan?: number;
+  fallbackMaxWordsWan?: number;
 } = {}): { minimumWords: number; maximumWords: number } {
   const snapshot = input.snapshot && typeof input.snapshot === 'object' ? input.snapshot : {};
   const snapshotMin = positiveInt(snapshot.minimumWords ?? snapshot.minWords ?? snapshot.minimum_words)
     || wordsFromWan(snapshot.minWordsWan);
   const snapshotMax = positiveInt(snapshot.maximumWords ?? snapshot.maxWords ?? snapshot.maximum_words)
     || wordsFromWan(snapshot.maxWordsWan);
+  const current = input.currentSettings && typeof input.currentSettings === 'object' ? input.currentSettings : null;
+  const useCurrent = hasWordControlSettings(current);
+  const currentWords = useCurrent ? wordsFromSettings(current, 'minWordsWan', 'maxWordsWan') : { minimumWords: 0, maximumWords: 0 };
+  const fallbackMin = wordsFromWan(input.fallbackMinWordsWan ?? (useCurrent ? undefined : input.minWordsWan));
+  const fallbackMax = wordsFromWan(input.fallbackMaxWordsWan ?? (useCurrent ? undefined : input.maxWordsWan));
   return {
-    minimumWords: positiveInt(input.statsMinimumWords) || snapshotMin || wordsFromWan(input.minWordsWan),
-    maximumWords: positiveInt(input.statsMaximumWords) || snapshotMax || wordsFromWan(input.maxWordsWan),
+    minimumWords: positiveInt(input.statsMinimumWords) || (useCurrent ? currentWords.minimumWords : (snapshotMin || fallbackMin)),
+    maximumWords: positiveInt(input.statsMaximumWords) || (useCurrent ? currentWords.maximumWords : (snapshotMax || fallbackMax)),
   };
 }
 

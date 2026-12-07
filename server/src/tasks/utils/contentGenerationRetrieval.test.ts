@@ -4,6 +4,7 @@ import {
   buildSectionQueries,
   deriveSectionFillRequirements,
   renderSectionEvidenceMarkdown,
+  renderSectionRequirementMarkdown,
   retrieveSectionEvidence,
 } from './contentGenerationRetrieval';
 
@@ -256,4 +257,39 @@ test('选择企业知识库时与招标文件知识库的命中分源列出，�
   assert.match(evidence, /企业素材/);
   assert.match(evidence, /故障响应不超过 30 分钟/);
   assert.match(evidence, /15 分钟内应急响应/);
+});
+
+test('官方表骨架和表前说明会写入要求，投标文件格式原文即使未检索到也会进入依据', () => {
+  const requirement = deriveSectionFillRequirements({
+    item: { id: 'format-part-1-table-1', title: '开标一览表', description: '按招标要求填写报价', templateFillKind: 'table' },
+    officialSlots: officialSlots.map((slot) => ({
+      ...slot,
+      nearbyText: '开标一览表应对照招标文件填写投标总价和交货期。',
+      agentEligible: slot.header === '投标总价',
+      kind: slot.header === '投标总价' ? 'instructional' : slot.kind,
+    })),
+  });
+  const requirementMd = renderSectionRequirementMarkdown(requirement);
+  assert.match(requirementMd, /官方表骨架/);
+  assert.match(requirementMd, /开标一览表应对照招标文件填写投标总价和交货期/);
+  assert.match(requirementMd, /不得改列|另造替代表格/);
+  const result = retrieveSectionEvidence(requirement, {
+    tenderMarkdown: '# 其他章节\n\n本节与开标表格无关的质量保障要求。\n',
+    knowledgeSelected: false,
+  });
+  assert.ok(result.hits.some((hit) => hit.role === 'format-instruction' && hit.quote.includes('开标一览表应对照招标文件填写投标总价和交货期')));
+  const evidence = renderSectionEvidenceMarkdown(result);
+  assert.match(evidence, /投标文件格式原文（已保证纳入）/);
+  assert.match(evidence, /开标一览表应对照招标文件填写投标总价和交货期/);
+});
+
+test('撰写类小节仍按正文检索撰写，不因无官方表而改成填空骨架', () => {
+  const requirement = deriveSectionFillRequirements({
+    item: { id: 's-plan', title: '项目实施方案', description: '说明实施步骤和质量控制', contentMode: 'ai-generate' },
+  });
+  assert.equal(requirement.kind, 'prose');
+  assert.equal(requirement.officialSlots.length, 0);
+  const requirementMd = renderSectionRequirementMarkdown(requirement);
+  assert.doesNotMatch(requirementMd, /官方表骨架/);
+  assert.match(requirementMd, /撰写小节「项目实施方案」的正文/);
 });

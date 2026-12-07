@@ -7,7 +7,7 @@ export type BidAnalysisTaskStatus = 'idle' | 'running' | 'success' | 'error';
 export type BidSectionMode = 'single' | 'multiple';
 export type BidSectionExtractionStatus = 'idle' | 'running' | 'success' | 'error';
 export type BackgroundTaskType = 'bid-section-extraction' | 'bid-analysis' | 'extract-bid-document-structure' | 'outline-generation' | 'global-facts-generation' | 'content-generation';
-export type BackgroundTaskStatus = 'running' | 'pausing' | 'paused' | 'success' | 'error';
+export type BackgroundTaskStatus = 'running' | 'pausing' | 'paused' | 'success' | 'error' | 'incomplete';
 export type ContentGenerationSectionStatus = 'idle' | 'running' | 'success' | 'error';
 export type ContentTableRequirement = 'none' | 'light' | 'moderate' | 'heavy';
 export type ConsistencyRepairMode = 'agent' | 'normal';
@@ -30,6 +30,10 @@ export interface ContentGenerationOptions {
   tableRequirement: ContentTableRequirement;
   fillFixedFormatNodes?: boolean;
   minimumWords?: number;
+  minWordsWan?: number;
+  maxWordsWan?: number;
+  wordsPerSectionWan?: number;
+  forceSectionWords?: boolean;
   enableConsistencyAudit: boolean;
   consistencyRepairMode: ConsistencyRepairMode;
   enableOriginalPlanCoverageAudit: boolean;
@@ -240,6 +244,7 @@ export interface TechnicalPlanTenderFile {
 export interface TechnicalPlanTenderSourceFile {
   id: string;
   fileName: string;
+  role?: string;
   markdownPath: string;
   markdownChars: number;
   contentHash: string;

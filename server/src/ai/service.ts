@@ -434,6 +434,9 @@ function attachDiagnosticError(error: any, request: any, issue: any): any {
 
 // ---------- 文本 chat ----------
 
+// 不把 tool_choice / tools / disable_tools 发往网关。
+// 部分自定义网关对 tool_choice 不会返回可识别的「参数不支持」，而是在流式过程中给出
+// Upstream service temporarily unavailable，降级循环捕捉不到，runWithAiRetry 还会把同一请求体再打最多 3 次。
 function createChatRequestBody(config: any, request: any, options: { stream?: boolean; omitResponseFormat?: boolean } = {}): any {
   const body: any = { model: config.model_name, messages: request.messages };
   if (options.stream) body.stream = true;
@@ -441,6 +444,10 @@ function createChatRequestBody(config: any, request: any, options: { stream?: bo
     body.response_format = request.response_format;
   }
   return body;
+}
+
+export function createChatRequestBodyForTest(config: any, request: any, options: { stream?: boolean; omitResponseFormat?: boolean } = {}) {
+  return createChatRequestBody(config, request, options);
 }
 
 async function fetchChatCompletion(_app: any, config: any, body: any, options: { signal?: AbortSignal } = {}): Promise<any> {
